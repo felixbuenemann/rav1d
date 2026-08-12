@@ -375,7 +375,11 @@ fn merge_pending(c: &Rav1dContext) -> c_int {
     return res;
 }
 
-fn create_filter_sbrow(fc: &Rav1dFrameContext, f: &Rav1dFrameData, pass: c_int) -> Rav1dResult {
+fn create_filter_sbrow(
+    fc: &Rav1dFrameContext,
+    f: &Rav1dFrameData,
+    pass: c_int,
+) -> Rav1dResult<Rav1dTask> {
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
     let has_deblock = (frame_hdr.loopfilter.level_y != [0; 2]) as c_int;
     let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
@@ -417,8 +421,7 @@ fn create_filter_sbrow(fc: &Rav1dFrameContext, f: &Rav1dFrameData, pass: c_int) 
         deblock_progress: 0,
         ..Default::default()
     };
-    fc.task_thread.tasks.add_pending(t);
-    Ok(())
+    Ok(t)
 }
 
 pub(crate) fn rav1d_task_create_tile_sbrow(
@@ -431,9 +434,10 @@ pub(crate) fn rav1d_task_create_tile_sbrow(
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
     let num_tasks = frame_hdr.tiling.cols as usize * frame_hdr.tiling.rows as usize;
     fc.task_thread.done[(pass & 1) as usize].store(0, Ordering::SeqCst);
-    create_filter_sbrow(fc, f, pass)?;
+    let filter_task = create_filter_sbrow(fc, f, pass)?;
     {
         let mut pending_tasks = tasks.pending_tasks.lock();
+        pending_tasks.push(filter_task);
         for tile_idx in 0..num_tasks {
             let ts = &f.ts[tile_idx];
             let t = Rav1dTask {
@@ -452,9 +456,14 @@ pub(crate) fn rav1d_task_create_tile_sbrow(
             };
             pending_tasks.push(t);
         }
+        // In frame-threaded mode pass 1 must remain invisible until pass 2
+        // has been created. This lets the scheduler merge both passes at
+        // once, matching dav1d's all-passes-at-once task publication.
+        if pass != 1 {
+            fc.task_thread.init_done.store(1, Ordering::SeqCst);
+            tasks.pending_tasks_merge.store(true, Ordering::SeqCst);
+        }
     }
-    tasks.pending_tasks_merge.store(true, Ordering::SeqCst);
-    fc.task_thread.init_done.store(1, Ordering::SeqCst);
     Ok(())
 }
 
