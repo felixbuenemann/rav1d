@@ -37,7 +37,7 @@ use crate::loopfilter::Rav1dLoopFilterDSPContext;
 use crate::looprestoration::Rav1dLoopRestorationDSPContext;
 use crate::lr_apply::LrRestorePlanes;
 use crate::mc::Rav1dMCDSPContext;
-use crate::msac::{MsacContext, Rav1dMsacDSPContext};
+use crate::msac::MsacContext;
 use crate::pal::Rav1dPalDSPContext;
 use crate::picture::{PictureFlags, Rav1dThreadPicture};
 use crate::pool::MemPool;
@@ -56,7 +56,6 @@ use crate::thread_task::{Rav1dTaskIndex, Rav1dTasks};
 pub struct Rav1dDSPContext {
     pub pal: Rav1dPalDSPContext,
     pub refmvs: Rav1dRefmvsDSPContext,
-    pub msac: Rav1dMsacDSPContext,
 }
 
 impl Rav1dDSPContext {
@@ -64,7 +63,6 @@ impl Rav1dDSPContext {
         Self {
             pal: Rav1dPalDSPContext::default(),
             refmvs: Rav1dRefmvsDSPContext::default(),
-            msac: Rav1dMsacDSPContext::default(),
         }
     }
 
@@ -72,7 +70,6 @@ impl Rav1dDSPContext {
         Self {
             pal: Rav1dPalDSPContext::new(flags),
             refmvs: Rav1dRefmvsDSPContext::new(flags),
-            msac: Rav1dMsacDSPContext::new(flags),
         }
     }
 

@@ -2,146 +2,11 @@
 
 use std::ffi::{c_int, c_uint};
 use std::ops::{Deref, DerefMut, Range};
-use std::{mem, ptr, slice};
-
-use cfg_if::cfg_if;
+use std::{mem, ptr};
 
 use crate::c_arc::CArc;
-use crate::cpu::CpuFlags;
 use crate::include::common::attributes::clz;
 use crate::include::common::intops::{inv_recenter, ulog2};
-
-#[cfg(all(feature = "asm", target_feature = "sse2"))]
-extern "C" {
-    fn dav1d_msac_decode_hi_tok_sse2(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
-    fn dav1d_msac_decode_bool_sse2(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
-    fn dav1d_msac_decode_bool_equi_sse2(s: *mut MsacAsmContext) -> c_uint;
-    fn dav1d_msac_decode_bool_adapt_sse2(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt16_sse2(
-        s: &mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-        _cdf_len: usize,
-    ) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt8_sse2(
-        s: *mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-    ) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt4_sse2(
-        s: *mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-    ) -> c_uint;
-}
-
-#[cfg(all(feature = "asm", target_arch = "x86_64"))]
-extern "C" {
-    fn dav1d_msac_decode_symbol_adapt16_avx2(
-        s: &mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-        _cdf_len: usize,
-    ) -> c_uint;
-}
-
-#[cfg(all(feature = "asm", target_feature = "neon"))]
-extern "C" {
-    fn dav1d_msac_decode_hi_tok_neon(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
-    fn dav1d_msac_decode_bool_neon(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
-    fn dav1d_msac_decode_bool_equi_neon(s: *mut MsacAsmContext) -> c_uint;
-    fn dav1d_msac_decode_bool_adapt_neon(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt16_neon(
-        s: *mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-    ) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt8_neon(
-        s: *mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-    ) -> c_uint;
-    fn dav1d_msac_decode_symbol_adapt4_neon(
-        s: *mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-    ) -> c_uint;
-}
-
-pub struct Rav1dMsacDSPContext {
-    symbol_adapt16: unsafe extern "C" fn(
-        s: &mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-        _cdf_len: usize,
-    ) -> c_uint,
-}
-
-impl Rav1dMsacDSPContext {
-    pub const fn default() -> Self {
-        Self {
-            symbol_adapt16: rav1d_msac_decode_symbol_adapt_c,
-        }
-    }
-
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-    #[inline(always)]
-    const fn init_x86(mut self, flags: CpuFlags) -> Self {
-        if !flags.contains(CpuFlags::SSE2) {
-            return self;
-        }
-
-        self.symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_sse2;
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_avx2;
-        }
-
-        self
-    }
-
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-    #[inline(always)]
-    const fn init_arm(self, _flags: CpuFlags) -> Self {
-        self
-    }
-
-    #[inline(always)]
-    const fn init(self, flags: CpuFlags) -> Self {
-        #[cfg(feature = "asm")]
-        {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                return self.init_x86(flags);
-            }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-            {
-                return self.init_arm(flags);
-            }
-        }
-
-        #[allow(unreachable_code)] // Reachable on some #[cfg]s.
-        {
-            let _ = flags;
-            self
-        }
-    }
-
-    pub const fn new(flags: CpuFlags) -> Self {
-        Self::default().init(flags)
-    }
-}
-
-impl Default for Rav1dMsacDSPContext {
-    fn default() -> Self {
-        Self::default()
-    }
-}
 
 pub type EcWin = usize;
 
@@ -195,13 +60,6 @@ pub struct MsacAsmContext {
     pub rng: c_uint,
     pub cnt: c_int,
     allow_update_cdf: c_int,
-    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
-    symbol_adapt16: unsafe extern "C" fn(
-        s: &mut MsacAsmContext,
-        cdf: *mut u16,
-        n_symbols: usize,
-        _cdf_len: usize,
-    ) -> c_uint,
 }
 
 impl Default for MsacAsmContext {
@@ -212,9 +70,6 @@ impl Default for MsacAsmContext {
             rng: Default::default(),
             cnt: Default::default(),
             allow_update_cdf: Default::default(),
-
-            #[cfg(all(feature = "asm", target_arch = "x86_64"))]
-            symbol_adapt16: Rav1dMsacDSPContext::default().symbol_adapt16,
         }
     }
 }
@@ -334,10 +189,6 @@ fn ctx_norm(s: &mut MsacContext, dif: EcWin, rng: c_uint) {
     }
 }
 
-#[cfg_attr(
-    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
-    allow(dead_code)
-)]
 fn rav1d_msac_decode_bool_equi_rust(s: &mut MsacContext) -> bool {
     let r = s.rng;
     let mut dif = s.dif;
@@ -351,10 +202,6 @@ fn rav1d_msac_decode_bool_equi_rust(s: &mut MsacContext) -> bool {
     !ret
 }
 
-#[cfg_attr(
-    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
-    allow(dead_code)
-)]
 fn rav1d_msac_decode_bool_rust(s: &mut MsacContext, f: c_uint) -> bool {
     let r = s.rng;
     let mut dif = s.dif;
@@ -428,41 +275,315 @@ fn rav1d_msac_decode_symbol_adapt_rust(s: &mut MsacContext, cdf: &mut [u16], n_s
     val as u8
 }
 
-/// # Safety
-///
-/// Must be called through [`Rav1dMsacDSPContext::symbol_adapt16`]
-/// in [`rav1d_msac_decode_symbol_adapt16`].
-#[cfg_attr(not(all(feature = "asm", target_arch = "x86_64")), allow(dead_code))]
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 #[deny(unsafe_op_in_unsafe_fn)]
-unsafe extern "C" fn rav1d_msac_decode_symbol_adapt_c(
-    s: &mut MsacAsmContext,
-    cdf: *mut u16,
-    n_symbols: usize,
-    cdf_len: usize,
-) -> c_uint {
-    // SAFETY: In the `rav1d_msac_decode_symbol_adapt16` caller,
-    // `&mut s.asm` is passed, so we can reverse this to get back `s`.
-    // The `.sub` is safe since were are subtracting the offset of `asm` within `s`,
-    // so that will stay in bounds of the `s: MsacContext` allocated object.
-    let s = unsafe {
-        &mut *ptr::from_mut(s)
-            .sub(mem::offset_of!(MsacContext, asm))
-            .cast::<MsacContext>()
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16,
+        _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_mul_epu32,
+        _mm_mulhi_epu16, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128, _mm_sll_epi16,
+        _mm_sll_epi32, _mm_sra_epi16, _mm_sra_epi32, _mm_srl_epi16, _mm_srli_epi32,
+        _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_subs_epu16,
     };
 
-    // SAFETY: This is only called from [`dav1d_msac_decode_symbol_adapt16`],
-    // where it comes from `cdf.len()`.
-    let cdf = unsafe { slice::from_raw_parts_mut(cdf, cdf_len) };
+    use super::{ctx_norm, EcWin, MsacContext, EC_MIN_PROB, EC_PROB_SHIFT, EC_WIN_SIZE};
 
-    rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols as u8) as c_uint
+    /// SSE2 port of the adaptive-symbol CDF threshold and update kernel.
+    ///
+    /// Refill and normalization deliberately stay in the shared Rust control path;
+    /// they are scalar in the original assembly as well. The CDF threshold search
+    /// and all CDF updates execute in sixteen 16-bit SIMD lanes.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn decode_symbol_adapt_sse2(
+        s: &mut MsacContext,
+        cdf: &mut [u16],
+        n_symbols: u8,
+    ) -> u8 {
+        let n = n_symbols as usize;
+        assert!(n_symbols < 16);
+        assert!(cdf[n] <= 32);
+
+        // CDF slices are not guaranteed to have the padding that the old assembly
+        // ABI required, so copy only their defined entries before vector loading.
+        let cdf_lanes: [u16; 16] = core::array::from_fn(|i| cdf.get(i).copied().unwrap_or(0));
+        let cdf0 = unsafe { _mm_loadu_si128(cdf_lanes[..8].as_ptr().cast::<__m128i>()) };
+        let cdf1 = unsafe { _mm_loadu_si128(cdf_lanes[8..].as_ptr().cast::<__m128i>()) };
+        let rng = _mm_set1_epi16((s.rng & 0xff00) as i16);
+        let shift_probability = _mm_cvtsi32_si128(EC_PROB_SHIFT as i32);
+        let shift_scale = _mm_cvtsi32_si128(7);
+        let threshold = |cdf: __m128i| {
+            let cdf = _mm_srl_epi16(cdf, shift_probability);
+            let cdf = _mm_sll_epi16(cdf, shift_scale);
+            _mm_mulhi_epu16(cdf, rng)
+        };
+        // The per-symbol minimum probability term decreases by four for each
+        // following CDF entry, exactly as the assembly's `min_prob` lookup table.
+        let bias: [i16; 16] = core::array::from_fn(|i| {
+            if i <= n {
+                (EC_MIN_PROB * (n - i) as u32) as i16
+            } else {
+                0
+            }
+        });
+        let first_bias = unsafe { _mm_loadu_si128(bias[..8].as_ptr().cast::<__m128i>()) };
+        let second_bias = unsafe { _mm_loadu_si128(bias[8..].as_ptr().cast::<__m128i>()) };
+        let threshold0 = _mm_add_epi16(threshold(cdf0), first_bias);
+        let threshold1 = _mm_add_epi16(threshold(cdf1), second_bias);
+        let mut thresholds = [0u16; 16];
+        unsafe {
+            _mm_storeu_si128(thresholds[..8].as_mut_ptr().cast::<__m128i>(), threshold0);
+            _mm_storeu_si128(thresholds[8..].as_mut_ptr().cast::<__m128i>(), threshold1);
+        }
+
+        let c = (s.dif >> (EC_WIN_SIZE - 16)) as u16;
+        let comparison = _mm_set1_epi16(c as i16);
+        let matches = |threshold: __m128i| {
+            _mm_movemask_epi8(_mm_cmpeq_epi16(
+                _mm_subs_epu16(threshold, comparison),
+                _mm_setzero_si128(),
+            )) as u32
+        };
+        // Each matching 16-bit lane produces two set bits. This is the
+        // `pmovmskb`/`tzcnt` selection sequence from the original assembly.
+        let first_matches = matches(threshold0);
+        let val = if first_matches != 0 {
+            (first_matches.trailing_zeros() / 2) as usize
+        } else {
+            8 + (matches(threshold1).trailing_zeros() / 2) as usize
+        };
+        debug_assert!(val <= n);
+        let u = if val == 0 {
+            s.rng
+        } else {
+            thresholds[val - 1] as u32
+        };
+        let v = thresholds[val] as u32;
+        assert!(u <= s.rng);
+        ctx_norm(
+            s,
+            s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
+            u - v,
+        );
+
+        if s.allow_update_cdf() {
+            let count = cdf[n];
+            let rate = 4 + (count >> 4) + (n_symbols > 2) as u16;
+            let zero = _mm_setzero_si128();
+            let ones = _mm_cmpeq_epi16(zero, zero);
+            let rate = _mm_cvtsi32_si128(rate as i32);
+            let update = |cdf: __m128i, threshold: __m128i| {
+                // `mask` is all ones where `c >= v` (the lower CDF portion).
+                let mask = _mm_cmpeq_epi16(_mm_subs_epu16(threshold, comparison), zero);
+                let delta = _mm_sra_epi16(_mm_sub_epi16(_mm_avg_epu16(ones, mask), cdf), rate);
+                _mm_add_epi16(_mm_sub_epi16(cdf, mask), delta)
+            };
+            let updated0 = update(cdf0, threshold0);
+            let updated1 = update(cdf1, threshold1);
+            let mut updated = [0u16; 16];
+            unsafe {
+                _mm_storeu_si128(updated[..8].as_mut_ptr().cast::<__m128i>(), updated0);
+                _mm_storeu_si128(updated[8..].as_mut_ptr().cast::<__m128i>(), updated1);
+            }
+            cdf[..n].copy_from_slice(&updated[..n]);
+            cdf[n] = count + (count < 32) as u16;
+        }
+        val as u8
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn decode_bool_equi_sse2(s: &mut MsacContext) -> bool {
+        let r = _mm_cvtsi32_si128(s.rng as i32);
+        let v = _mm_sll_epi32(_mm_srli_epi32::<8>(r), _mm_cvtsi32_si128(7));
+        let v = _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_set1_epi32(4))) as u32;
+        let vw = (v as EcWin) << (EC_WIN_SIZE - 16);
+        let ret = s.dif >= vw;
+        let dif = s.dif.wrapping_sub((ret as EcWin) * vw);
+        let range = v.wrapping_add((ret as u32) * (s.rng.wrapping_sub(2 * v)));
+        ctx_norm(s, dif, range);
+        !ret
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn decode_bool_sse2(s: &mut MsacContext, f: u32) -> bool {
+        let probability = _mm_cvtsi32_si128((f >> EC_PROB_SHIFT) as i32);
+        let range = _mm_cvtsi32_si128((s.rng >> 8) as i32);
+        let product = _mm_mul_epu32(range, probability);
+        let v =
+            _mm_cvtsi128_si32(_mm_srli_epi32::<1>(product)).wrapping_add(EC_MIN_PROB as i32) as u32;
+        let vw = (v as EcWin) << (EC_WIN_SIZE - 16);
+        let ret = s.dif >= vw;
+        let dif = s.dif.wrapping_sub((ret as EcWin) * vw);
+        let range = v.wrapping_add((ret as u32) * (s.rng.wrapping_sub(2 * v)));
+        ctx_norm(s, dif, range);
+        !ret
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn decode_bool_adapt_sse2(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
+        let bit = unsafe { decode_bool_sse2(s, cdf[0] as u32) };
+        if s.allow_update_cdf() {
+            let count = cdf[1];
+            let rate = _mm_cvtsi32_si128((4 + (count >> 4)) as i32);
+            let cdf_v = _mm_cvtsi32_si128(cdf[0] as i32);
+            let zero = _mm_setzero_si128();
+            let bit_v = _mm_cvtsi32_si128(bit as i32);
+            let bit_mask = if bit {
+                _mm_cmpeq_epi16(zero, zero)
+            } else {
+                zero
+            };
+            // This is the assembly's signed 32-bit form of the specialized
+            // boolean CDF update. `bit` selects -32769 before the arithmetic
+            // right shift, which gives the exact Q15 rounding behavior.
+            let signed_bit = _mm_and_si128(bit_mask, _mm_set1_epi32(-32_769));
+            let delta = _mm_sra_epi32(_mm_add_epi32(cdf_v, signed_bit), rate);
+            let base = _mm_sub_epi32(cdf_v, bit_v);
+            cdf[0] = _mm_cvtsi128_si32(_mm_sub_epi32(base, delta)) as u16;
+            cdf[1] = count + (count < 32) as u16;
+        }
+        bit
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn decode_hi_tok_sse2(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
+        let mut tok_br = unsafe { decode_symbol_adapt_sse2(s, cdf, 3) };
+        let mut tok = 3 + tok_br;
+        if tok_br == 3 {
+            tok_br = unsafe { decode_symbol_adapt_sse2(s, cdf, 3) };
+            tok = 6 + tok_br;
+            if tok_br == 3 {
+                tok_br = unsafe { decode_symbol_adapt_sse2(s, cdf, 3) };
+                tok = 9 + tok_br;
+                if tok_br == 3 {
+                    tok = 12 + unsafe { decode_symbol_adapt_sse2(s, cdf, 3) };
+                }
+            }
+        }
+        tok
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::c_arc::CArc;
+
+        fn assert_same_state(simd: &MsacContext, scalar: &MsacContext, context: &str) {
+            assert_eq!(simd.dif, scalar.dif, "{context}: dif");
+            assert_eq!(simd.rng, scalar.rng, "{context}: rng");
+            assert_eq!(simd.cnt, scalar.cnt, "{context}: cnt");
+            assert_eq!(simd.buf_index(), scalar.buf_index(), "{context}: buf index");
+        }
+
+        #[test]
+        fn symbol_adapt_sse2_matches_scalar_state_and_cdf_updates() {
+            if !is_x86_feature_detected!("sse2") {
+                return;
+            }
+            for n_symbols in [1u8, 2, 3, 4, 7, 10, 15] {
+                let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+                let mut scalar = MsacContext::new(data.clone(), false);
+                let mut simd = MsacContext::new(data, false);
+                let mut scalar_cdf: Vec<u16> = (0..=n_symbols as usize)
+                    .map(|i| {
+                        if i == n_symbols as usize {
+                            0
+                        } else {
+                            ((n_symbols as u32 - i as u32) * 32_767 / n_symbols as u32) as u16
+                        }
+                    })
+                    .collect();
+                let mut simd_cdf = scalar_cdf.clone();
+
+                for step in 0..64 {
+                    let expected = super::super::rav1d_msac_decode_symbol_adapt_rust(
+                        &mut scalar,
+                        &mut scalar_cdf,
+                        n_symbols,
+                    );
+                    // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                    let actual =
+                        unsafe { decode_symbol_adapt_sse2(&mut simd, &mut simd_cdf, n_symbols) };
+                    assert_eq!(actual, expected, "n={n_symbols}, step={step}");
+                    assert_eq!(simd_cdf, scalar_cdf, "n={n_symbols}, step={step}");
+                    assert_same_state(&simd, &scalar, &format!("n={n_symbols}, step={step}"));
+                }
+            }
+        }
+
+        #[test]
+        fn bool_sse2_matches_scalar_state_and_cdf_updates() {
+            if !is_x86_feature_detected!("sse2") {
+                return;
+            }
+
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            for (step, probability) in [4u32, 128, 1_024, 8_192, 16_384, 32_704]
+                .into_iter()
+                .cycle()
+                .take(64)
+                .enumerate()
+            {
+                let expected = super::super::rav1d_msac_decode_bool_rust(&mut scalar, probability);
+                // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                let actual = unsafe { decode_bool_sse2(&mut simd, probability) };
+                assert_eq!(actual, expected, "step={step}");
+                assert_same_state(&simd, &scalar, &format!("step={step}"));
+            }
+
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            for step in 0..64 {
+                let expected = super::super::rav1d_msac_decode_bool_equi_rust(&mut scalar);
+                // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                let actual = unsafe { decode_bool_equi_sse2(&mut simd) };
+                assert_eq!(actual, expected, "equi step={step}");
+                assert_same_state(&simd, &scalar, &format!("equi step={step}"));
+            }
+
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            let mut scalar_cdf = [16_000, 0];
+            let mut simd_cdf = scalar_cdf;
+            for step in 0..64 {
+                let expected =
+                    super::super::rav1d_msac_decode_bool_adapt_rust(&mut scalar, &mut scalar_cdf);
+                // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                let actual = unsafe { decode_bool_adapt_sse2(&mut simd, &mut simd_cdf) };
+                assert_eq!(actual, expected, "adaptive step={step}");
+                assert_eq!(simd_cdf, scalar_cdf, "adaptive step={step}");
+                assert_same_state(&simd, &scalar, &format!("adaptive step={step}"));
+            }
+        }
+
+        #[test]
+        fn hi_tok_sse2_matches_scalar_state_and_cdf_updates() {
+            if !is_x86_feature_detected!("sse2") {
+                return;
+            }
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            let mut scalar_cdf = [24_000, 16_000, 8_000, 0];
+            let mut simd_cdf = scalar_cdf;
+            for step in 0..64 {
+                let expected =
+                    super::super::rav1d_msac_decode_hi_tok_rust(&mut scalar, &mut scalar_cdf);
+                // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                let actual = unsafe { decode_hi_tok_sse2(&mut simd, &mut simd_cdf) };
+                assert_eq!(actual, expected, "step={step}");
+                assert_eq!(simd_cdf, scalar_cdf, "step={step}");
+                assert_same_state(&simd, &scalar, &format!("step={step}"));
+            }
+        }
+    }
 }
 
-#[cfg_attr(
-    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
-    allow(dead_code)
-)]
 fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
-    let bit = rav1d_msac_decode_bool(s, cdf[0] as c_uint);
+    let bit = rav1d_msac_decode_bool_rust(s, cdf[0] as c_uint);
     if s.allow_update_cdf() {
         let count = cdf[1];
         let rate = 4 + (count >> 4);
@@ -477,21 +598,17 @@ fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) ->
 }
 
 /// Return value is in the range `0..=15`.
-#[cfg_attr(
-    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
-    allow(dead_code)
-)]
 fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
-    let mut tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
+    let mut tok_br = rav1d_msac_decode_symbol_adapt_rust(s, cdf, 3);
     let mut tok = 3 + tok_br;
     if tok_br == 3 {
-        tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
+        tok_br = rav1d_msac_decode_symbol_adapt_rust(s, cdf, 3);
         tok = 6 + tok_br;
         if tok_br == 3 {
-            tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
+            tok_br = rav1d_msac_decode_symbol_adapt_rust(s, cdf, 3);
             tok = 9 + tok_br;
             if tok_br == 3 {
-                tok = 12 + rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
+                tok = 12 + rav1d_msac_decode_symbol_adapt_rust(s, cdf, 3);
             }
         }
     }
@@ -499,21 +616,18 @@ fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 
 }
 
 impl MsacContext {
-    pub fn new(data: CArc<[u8]>, disable_cdf_update_flag: bool, dsp: &Rav1dMsacDSPContext) -> Self {
+    pub fn new(data: CArc<[u8]>, disable_cdf_update_flag: bool) -> Self {
         let asm = MsacAsmContext {
             buf: data.as_ref().into(),
             dif: 0,
             rng: 0x8000,
             cnt: -15,
             allow_update_cdf: (!disable_cdf_update_flag).into(),
-            #[cfg(all(feature = "asm", target_arch = "x86_64"))]
-            symbol_adapt16: dsp.symbol_adapt16,
         };
         let mut s = Self {
             asm,
             data: Some(data),
         };
-        let _ = dsp.symbol_adapt16; // Silence unused warnings.
         ctx_refill(&mut s);
         s
     }
@@ -525,22 +639,14 @@ impl MsacContext {
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 4);
-    let ret;
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt4_sse2(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
-            };
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt4_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
-            };
-        } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
+        debug_assert!(ret < 4);
+        return ret % 4;
     }
+    let ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
     debug_assert!(ret < 4);
     ret as u8 % 4
 }
@@ -551,22 +657,14 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 8);
-    let ret;
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt8_sse2(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
-            };
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt8_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
-            };
-        } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
+        debug_assert!(ret < 8);
+        return ret % 8;
     }
+    let ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
     debug_assert!(ret < 8);
     ret as u8 % 8
 }
@@ -577,104 +675,56 @@ pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 16);
-    let ret;
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_arch = "x86_64"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                (s.symbol_adapt16)(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize, cdf.len())
-            };
-        } else if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt16_sse2(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize, cdf.len())
-            };
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_symbol_adapt16_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
-            };
-        } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
+        debug_assert!(ret < 16);
+        return ret % 16;
     }
+    let ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
     debug_assert!(ret < 16);
     ret as u8 % 16
 }
 
 pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_adapt_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_adapt_sse2(&mut s.asm, cdf.as_mut_ptr()) != 0
-            }
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_adapt_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_adapt_neon(&mut s.asm, cdf.as_mut_ptr()) != 0
-            }
-        } else {
-            rav1d_msac_decode_bool_adapt_rust(s, cdf)
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        return unsafe { sse2::decode_bool_adapt_sse2(s, cdf) };
     }
+    rav1d_msac_decode_bool_adapt_rust(s, cdf)
 }
 
 pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_equi_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_equi_sse2(&mut s.asm) != 0
-            }
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_equi_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_equi_neon(&mut s.asm) != 0
-            }
-        } else {
-            rav1d_msac_decode_bool_equi_rust(s)
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        return unsafe { sse2::decode_bool_equi_sse2(s) };
     }
+    rav1d_msac_decode_bool_equi_rust(s)
 }
 
 pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_sse2(&mut s.asm, f) != 0
-            }
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_rust`].
-            unsafe {
-                dav1d_msac_decode_bool_neon(&mut s.asm, f) != 0
-            }
-        } else {
-            rav1d_msac_decode_bool_rust(s, f)
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        return unsafe { sse2::decode_bool_sse2(s, f) };
     }
+    rav1d_msac_decode_bool_rust(s, f)
 }
 
 /// Return value is in the range `0..16`.
 #[inline(always)]
 pub fn rav1d_msac_decode_hi_tok(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
-    let ret;
-    cfg_if! {
-        if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_hi_tok_rust`].
-            ret = (unsafe {
-                dav1d_msac_decode_hi_tok_sse2(&mut s.asm, cdf.as_mut_ptr())
-            }) as u8;
-        } else if #[cfg(all(feature = "asm", target_feature = "neon"))] {
-            // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_hi_tok_rust`].
-            ret = unsafe {
-                dav1d_msac_decode_hi_tok_neon(&mut s.asm, cdf.as_mut_ptr())
-            } as u8;
-        } else {
-            ret = rav1d_msac_decode_hi_tok_rust(s, cdf);
-        }
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("sse2") {
+        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+        let ret = unsafe { sse2::decode_hi_tok_sse2(s, cdf) };
+        debug_assert!(ret < 16);
+        return ret % 16;
     }
+    let ret = rav1d_msac_decode_hi_tok_rust(s, cdf);
     debug_assert!(ret < 16);
     ret % 16
 }
