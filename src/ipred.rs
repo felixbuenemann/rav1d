@@ -555,6 +555,181 @@ unsafe extern "C" fn ipred_h_c_erased<BD: BitDepth>(
     ipred_h_rust::<BD>(dst, topleft, topleft_off, width, height)
 }
 
+#[deny(unsafe_op_in_unsafe_fn)]
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_maskmoveu_si128, _mm_setr_epi8,
+        _mm_shuffle_epi8, _mm_storel_epi64, _mm_storeu_si128,
+    };
+
+    use super::*;
+
+    // Rust does not expose a direct `movd xmm, m32` store intrinsic.  This is
+    // the four-byte vector store used by the SSSE3 8-bit width-four paths.
+    #[target_feature(enable = "ssse3")]
+    unsafe fn store_4_ssse3<BD: BitDepth>(row: *mut BD::Pixel, values: __m128i) {
+        let mask = _mm_setr_epi8(-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // SAFETY: `row` has four writable 8-bit pixels and the mask enables
+        // exactly those four bytes.
+        unsafe { _mm_maskmoveu_si128(values, mask, row.cast()) };
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn store_h_8bpc_ssse3<BD: BitDepth>(row: *mut BD::Pixel, width: usize, values: __m128i) {
+        if width == 4 {
+            // SAFETY: Width-four intra blocks provide four output bytes.
+            unsafe { store_4_ssse3::<BD>(row, values) };
+        } else if width == 8 {
+            // SAFETY: Width-eight intra blocks provide eight output bytes.
+            unsafe { _mm_storel_epi64(row.cast(), values) };
+        } else {
+            for x in (0..width).step_by(16) {
+                // SAFETY: Width is a multiple of 16 in this branch.
+                unsafe { _mm_storeu_si128(row.add(x).cast(), values) };
+            }
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn store_h_16bpc_ssse3<BD: BitDepth>(row: *mut BD::Pixel, width: usize, values: __m128i) {
+        if width == 4 {
+            // SAFETY: Width-four high-bit-depth intra blocks provide eight bytes.
+            unsafe { _mm_storel_epi64(row.cast(), values) };
+        } else {
+            for x in (0..width).step_by(8) {
+                // SAFETY: All remaining high-bit-depth widths are multiples of eight.
+                unsafe { _mm_storeu_si128(row.add(x).cast(), values) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn ipred_v_ssse3_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        let width = width as usize;
+        let height = height as usize;
+        let src = topleft[topleft_off + 1..].as_ptr();
+
+        for y in 0..height {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            let mut x = 0;
+            let lanes = if matches!(BD::BPC, BPC::BPC8) { 16 } else { 8 };
+            while width - x >= lanes {
+                // SAFETY: Both source and destination have `lanes` pixels remaining.
+                let values = unsafe { _mm_loadu_si128(src.add(x).cast::<__m128i>()) };
+                // SAFETY: Both source and destination have `lanes` pixels remaining.
+                unsafe { _mm_storeu_si128(row.add(x).cast::<__m128i>(), values) };
+                x += lanes;
+            }
+            let tail_lanes = if matches!(BD::BPC, BPC::BPC8) { 8 } else { 4 };
+            if width - x >= tail_lanes {
+                // SAFETY: The remaining block is at least four 16-bit pixels or eight 8-bit pixels.
+                let values = unsafe { _mm_loadl_epi64(src.add(x).cast::<__m128i>()) };
+                // SAFETY: The remaining block is at least four 16-bit pixels or eight 8-bit pixels.
+                unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), values) };
+                x += tail_lanes;
+            }
+            if x != width {
+                // The only remaining shape is 8-bit width four. Keep this as
+                // a packed vector load and masked vector store, rather than a
+                // scalar copy fallback.
+                let values = unsafe { _mm_loadu_si128(src.add(x).cast::<__m128i>()) };
+                // SAFETY: Four 8-bit output pixels remain in this shape.
+                unsafe { store_4_ssse3::<BD>(row.add(x), values) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn ipred_h_ssse3_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        let width = width as usize;
+        let height = height as usize;
+
+        let masks_8bpc = [
+            _mm_setr_epi8(3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3),
+            _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2),
+            _mm_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
+            _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        ];
+        let masks_16bpc = [
+            _mm_setr_epi8(6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7),
+            _mm_setr_epi8(4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5),
+            _mm_setr_epi8(2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3),
+            _mm_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1),
+        ];
+
+        // The source and stores follow the assembly's four-row cadence. Each
+        // left-edge load is shuffled entirely in SIMD; no pixel is extracted
+        // into scalar code.
+        for y in (0..height).step_by(4) {
+            let left = unsafe { topleft.as_ptr().add(topleft_off - y - 4) };
+            let values = unsafe { _mm_loadl_epi64(left.cast::<__m128i>()) };
+            let masks = if matches!(BD::BPC, BPC::BPC8) {
+                &masks_8bpc
+            } else {
+                &masks_16bpc
+            };
+            let values = masks.map(|mask| _mm_shuffle_epi8(values, mask));
+            let rows = [
+                (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>(),
+                (dst + ((y + 1) as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>(),
+                (dst + ((y + 2) as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>(),
+                (dst + ((y + 3) as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>(),
+            ];
+            if matches!(BD::BPC, BPC::BPC8) {
+                for (row, values) in rows.into_iter().zip(values) {
+                    // SAFETY: Each row has the requested 8-bit block width.
+                    unsafe { store_h_8bpc_ssse3::<BD>(row, width, values) };
+                }
+            } else {
+                for (row, values) in rows.into_iter().zip(values) {
+                    // SAFETY: Each row has the requested high-bit-depth block width.
+                    unsafe { store_h_16bpc_ssse3::<BD>(row, width, values) };
+                }
+            }
+        }
+    }
+}
+
 fn ipred_paeth_rust<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
     tl: &[BD::Pixel; SCRATCH_EDGE_LEN],
@@ -2219,19 +2394,38 @@ impl Rav1dIntraPredDSPContext {
         self
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::SSSE3) {
+            self.intra_pred[HOR_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_h_ssse3_erased::<BD>);
+            self.intra_pred[VERT_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_v_ssse3_erased::<BD>);
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return self.init_x86::<BD>(flags);
+                let context = self.init_x86::<BD>(flags);
+                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                return context.init_rust_simd_x86_64::<BD>(flags);
+                #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
+                return context;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 return self.init_arm::<BD>(flags);
             }
         }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        return self.init_rust_simd_x86_64::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
         {
