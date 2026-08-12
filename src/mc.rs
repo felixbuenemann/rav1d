@@ -643,19 +643,21 @@ mod neon {
         vcombine_u8, vdup_n_s16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
         vdupq_n_u16, vdupq_n_u8, vget_high_u8, vget_lane_u32, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_lane_u16, vld1_lane_u32, vld1_s16, vld1_u8, vld2_dup_u8,
+        vld1q_dup_u8,
         vld1q_s16, vld1q_u8, vmlal_n_s16, vmlal_s16, vmlal_u8, vmovl_u8, vmull_n_s16,
         vmull_s16, vmull_u8, vmulq_u8, vnegq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16,
         vqmovun_s16, vqrshrun_n_s16, vreinterpret_s16_u16, vreinterpret_u16_u8,
         vreinterpret_u32_u8, vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16,
         vreinterpretq_u32_u8, vrshrn_n_u16, vshll_n_u8, vshlq_n_s16, vshrq_n_s32,
-        vshrq_n_u16, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u8, vst1q_lane_u32,
+        vshrq_n_s16, vshrq_n_u16, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u8, vst1q_lane_u32,
         vst1q_u8, vsub_s16, vsub_u8, vsubq_s16, vsubq_u8, vext_u8, vextq_u8, vzip_u8,
     };
     use std::ffi::c_int;
 
     use super::{
-        dav1d_obmc_masks, DynPixel, FFISafeRav1dPictureDataComponentOffset, COMPINTER_LEN,
-        SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN,
+        dav1d_obmc_masks, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
+        Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, SCRATCH_INTER_INTRA_BUF_LEN,
+        SCRATCH_LAP_LEN,
     };
 
     /// Direct translation of the AArch64 `avg` macro: load two vectors from
@@ -1768,6 +1770,144 @@ mod neon {
         // SAFETY: forwards the validated dimensions and DSP contract.
         unsafe { blend_h_8bpc_neon_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize) };
     }
+
+    #[target_feature(enable = "neon")]
+    /// Direct `ld1 {q0, q1}` / `st1 {q0, q1}` translation used by the
+    /// AArch64 edge-emulation center and row-replication loops.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn copy_32_bytes_neon(dst: *mut u8, src: *const u8) {
+        let lo = unsafe { vld1q_u8(src) };
+        let hi = unsafe { vld1q_u8(src.add(16)) };
+        unsafe { vst1q_u8(dst, lo) };
+        unsafe { vst1q_u8(dst.add(16), hi) };
+    }
+
+    /// Direct `ld1r {v0.16b}` translation used by the AArch64
+    /// edge-emulation left and right extension loops. The caller keeps the
+    /// loaded vector live for each of the loop's stores, as the assembly does.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_repeated_16_bytes_neon(src: *const u8) -> uint8x16_t {
+        unsafe { vld1q_dup_u8(src) }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same byte-level memory contract as the 8-bit `emu_edge` DSP
+    /// function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn emu_edge_8bpc_neon_inner(
+        bw: usize,
+        bh: usize,
+        iw: usize,
+        ih: usize,
+        x: isize,
+        y: isize,
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+    ) {
+        let ref_x = x.clamp(0, iw as isize - 1);
+        let ref_y = y.clamp(0, ih as isize - 1);
+        // SAFETY: the DSP contract guarantees this reference position is valid.
+        let src = unsafe { src.offset(ref_y * src_stride + ref_x) };
+
+        let left_ext = (-x).clamp(0, bw as isize - 1) as usize;
+        let right_ext = (x + bw as isize - iw as isize).clamp(0, bw as isize - 1) as usize;
+        let top_ext = (-y).clamp(0, bh as isize - 1) as usize;
+        let bottom_ext = (y + bh as isize - ih as isize).clamp(0, bh as isize - 1) as usize;
+        let center_w = bw - left_ext - right_ext;
+        let center_h = bh - top_ext - bottom_ext;
+
+        // This is the assembly's `v_loop` body. Its do-while loops deliberately
+        // operate on full 16- and 32-byte vectors even for narrow legal blocks,
+        // relying on the DSP contract's horizontal padding.
+        let center_dst = unsafe { dst.offset(top_ext as isize * dst_stride) };
+        for row in 0..center_h {
+            let dst_row = unsafe { center_dst.offset(row as isize * dst_stride) };
+            let src_row = unsafe { src.offset(row as isize * src_stride) };
+            if left_ext != 0 {
+                let pixels = unsafe { load_repeated_16_bytes_neon(src_row) };
+                for offset in (0..left_ext).step_by(16) {
+                    unsafe { vst1q_u8(dst_row.add(offset), pixels) };
+                }
+            }
+            for offset in (0..center_w).step_by(32) {
+                unsafe { copy_32_bytes_neon(dst_row.add(left_ext + offset), src_row.add(offset)) };
+            }
+            if right_ext != 0 {
+                let edge = unsafe { src_row.add(center_w - 1) };
+                let pixels = unsafe { load_repeated_16_bytes_neon(edge) };
+                for offset in (0..right_ext).step_by(16) {
+                    unsafe { vst1q_u8(dst_row.add(left_ext + center_w + offset), pixels) };
+                }
+            }
+        }
+
+        // The assembly replicates the last populated row into the bottom
+        // extension first, then the first populated row into the top extension.
+        // Each 32-byte horizontal chunk is loaded once and stored to every row.
+        let last_row = unsafe { center_dst.offset((center_h - 1) as isize * dst_stride) };
+        let bottom_dst = unsafe { center_dst.offset(center_h as isize * dst_stride) };
+        for offset in (0..bw).step_by(32) {
+            let lo = unsafe { vld1q_u8(last_row.add(offset)) };
+            let hi = unsafe { vld1q_u8(last_row.add(offset + 16)) };
+            for row in 0..bottom_ext {
+                let dst_row = unsafe { bottom_dst.offset(row as isize * dst_stride).add(offset) };
+                unsafe { vst1q_u8(dst_row, lo) };
+                unsafe { vst1q_u8(dst_row.add(16), hi) };
+            }
+        }
+        let top_dst = unsafe { center_dst.offset(-(top_ext as isize * dst_stride)) };
+        for offset in (0..bw).step_by(32) {
+            let lo = unsafe { vld1q_u8(center_dst.add(offset)) };
+            let hi = unsafe { vld1q_u8(center_dst.add(offset + 16)) };
+            for row in 0..top_ext {
+                let dst_row = unsafe { top_dst.offset(row as isize * dst_stride).add(offset) };
+                unsafe { vst1q_u8(dst_row, lo) };
+                unsafe { vst1q_u8(dst_row.add(16), hi) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `emu_edge` DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn emu_edge_8bpc_neon(
+        bw: isize,
+        bh: isize,
+        iw: isize,
+        ih: isize,
+        x: isize,
+        y: isize,
+        dst: *mut [DynPixel; EMU_EDGE_LEN],
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        _src: *const FFISafe<Rav1dPictureDataComponent>,
+    ) {
+        assert!(bw > 0 && bh > 0 && iw > 0 && ih > 0);
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            emu_edge_8bpc_neon_inner(
+                bw as usize,
+                bh as usize,
+                iw as usize,
+                ih as usize,
+                x,
+                y,
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+            )
+        };
+    }
 }
 
 #[cfg(all(test, feature = "rust_simd", target_arch = "aarch64"))]
@@ -1971,6 +2111,53 @@ mod neon_tests {
             // SAFETY: every row has the vector padding used by its assembly path.
             unsafe { neon::blend_h_8bpc_neon_inner(got.as_mut_ptr(), STRIDE as isize, &tmp, w, H) };
             assert_eq!(got, expected, "{w}x{H}");
+        }
+    }
+
+    #[test]
+    fn emu_edge_8bpc_neon_matches_clamped_source() {
+        // The assembly always loads and stores complete 32-byte vectors, even
+        // for the 23-pixel logical block used here; provide matching padding.
+        const SRC_STRIDE: usize = 64;
+        const DST_STRIDE: usize = 64;
+        const IW: usize = 19;
+        const IH: usize = 11;
+        const BW: usize = 23;
+        const BH: usize = 15;
+        let src = (0..SRC_STRIDE * IH)
+            .map(|i| (i * 97) as u8)
+            .collect::<Vec<_>>();
+        for (x, y) in [(-5, -4), (6, 3)] {
+            let mut got = vec![0xa5; DST_STRIDE * BH];
+            let mut expected = got.clone();
+            for row in 0..BH {
+                for col in 0..BW {
+                    let src_y = (y + row as isize).clamp(0, IH as isize - 1) as usize;
+                    let src_x = (x + col as isize).clamp(0, IW as isize - 1) as usize;
+                    expected[row * DST_STRIDE + col] = src[src_y * SRC_STRIDE + src_x];
+                }
+            }
+            // SAFETY: all dimensions and strides describe the allocated test buffers.
+            unsafe {
+                neon::emu_edge_8bpc_neon_inner(
+                    BW,
+                    BH,
+                    IW,
+                    IH,
+                    x,
+                    y,
+                    got.as_mut_ptr(),
+                    DST_STRIDE as isize,
+                    src.as_ptr(),
+                    SRC_STRIDE as isize,
+                )
+            };
+            for row in 0..BH {
+                assert_eq!(
+                    &got[row * DST_STRIDE..row * DST_STRIDE + BW],
+                    &expected[row * DST_STRIDE..row * DST_STRIDE + BW],
+                );
+            }
         }
     }
 }
@@ -3712,6 +3899,7 @@ impl Rav1dMCDSPContext {
             self.blend = blend::Fn::new(neon::blend_8bpc_neon);
             self.blend_v = blend_dir::Fn::new(neon::blend_v_8bpc_neon);
             self.blend_h = blend_dir::Fn::new(neon::blend_h_8bpc_neon);
+            self.emu_edge = emu_edge::Fn::new(neon::emu_edge_8bpc_neon);
         }
         self
     }
