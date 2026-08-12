@@ -329,10 +329,22 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse2 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        __m128i, _mm_shuffle_epi32, _mm_add_epi16, _mm_add_epi32, _mm_loadl_epi64, _mm_loadu_si128, _mm_max_epi16,
+        _mm_min_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
+        _mm_slli_epi32, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi32,
+        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+        _mm_unpacklo_epi8,
+    };
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
-        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_loadl_epi64, _mm_loadu_si128, _mm_max_epi16,
+        __m128i, _mm_shuffle_epi32, _mm_add_epi16, _mm_add_epi32, _mm_loadl_epi64, _mm_loadu_si128, _mm_max_epi16,
         _mm_min_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
         _mm_slli_epi32, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi32,
         _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
@@ -589,10 +601,10 @@ mod sse2 {
 
     #[target_feature(enable = "sse2")]
     unsafe fn wht4_sse2(values: __m128i) -> __m128i {
-        let in0 = std::arch::x86_64::_mm_shuffle_epi32::<0x00>(values);
-        let in1 = std::arch::x86_64::_mm_shuffle_epi32::<0x55>(values);
-        let in2 = std::arch::x86_64::_mm_shuffle_epi32::<0xaa>(values);
-        let in3 = std::arch::x86_64::_mm_shuffle_epi32::<0xff>(values);
+        let in0 = _mm_shuffle_epi32::<0x00>(values);
+        let in1 = _mm_shuffle_epi32::<0x55>(values);
+        let in2 = _mm_shuffle_epi32::<0xaa>(values);
+        let in3 = _mm_shuffle_epi32::<0xff>(values);
         let t0 = _mm_add_epi32(in0, in1);
         let t2 = _mm_sub_epi32(in2, in3);
         let t4 = _mm_srai_epi32::<1>(_mm_sub_epi32(t0, t2));
@@ -1241,7 +1253,10 @@ impl Rav1dInvTxfmDSPContext {
         assign::<BD>(self)
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
@@ -1306,11 +1321,13 @@ impl Rav1dInvTxfmDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                let context = self.init_x86::<BD>(flags, bpc);
-                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
-                return context.init_rust_simd_x86_64::<BD>(flags);
+                #[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+                return self.init_rust_simd_x86_64::<BD>(flags);
                 #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
-                return context;
+                return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
