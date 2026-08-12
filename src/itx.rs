@@ -423,6 +423,39 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn add_dc_16bpc_sse2<const W: usize, const H: usize>(
+        dst: Rav1dPictureDataComponentOffset,
+        dc_value: i32,
+        bitdepth_max: i32,
+    ) {
+        let dc = _mm_set1_epi16(dc_value as i16);
+        let zero = _mm_setzero_si128();
+        let max = _mm_set1_epi16(bitdepth_max as i16);
+        for y in 0..H {
+            let row = dst
+                + (y as isize * dst.pixel_stride::<crate::include::common::bitdepth::BitDepth16>());
+            let row = row.as_mut_ptr::<crate::include::common::bitdepth::BitDepth16>();
+            let mut x = 0;
+            while x + 8 <= W {
+                // SAFETY: The 16-bit transform row has eight readable and writable pixels.
+                let pixels = unsafe { _mm_loadu_si128(row.add(x).cast::<__m128i>()) };
+                let pixels = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(pixels, dc), zero), max);
+                // SAFETY: The 16-bit transform row has eight writable pixels.
+                unsafe { _mm_storeu_si128(row.add(x).cast::<__m128i>(), pixels) };
+                x += 8;
+            }
+            while x < W {
+                // SAFETY: `x < W` is a row-local destination store.
+                unsafe {
+                    row.add(x)
+                        .write((i32::from(*row.add(x)) + dc_value).clamp(0, bitdepth_max) as u16)
+                };
+                x += 1;
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
@@ -446,7 +479,7 @@ mod sse2 {
         let coeff =
             unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
         let bd = BD::from_c(bitdepth_max);
-        if eob >= 1 || BD::BITDEPTH != 8 {
+        if eob >= 1 {
             inv_txfm_add_rust::<W, H, DCT_DCT, BD>(dst, coeff, eob, bd);
             return;
         }
@@ -473,9 +506,20 @@ mod sse2 {
         dc = dc * 181 + 128 >> 8;
         dc = dc + ((1 << shift) >> 1) >> shift;
         dc = dc * 181 + 128 + 2048 >> 12;
-        if (-32768..=32512).contains(&dc) {
-            // SAFETY: This branch is restricted to the 8-bit pixel representation.
-            unsafe { add_dc_8bpc_sse2::<W, H>(dst, dc) };
+        let dc_max = i16::MAX as i32
+            - if BD::BITDEPTH == 8 {
+                u8::MAX as i32
+            } else {
+                bitdepth_max
+            };
+        if (i16::MIN as i32..=dc_max).contains(&dc) {
+            if BD::BITDEPTH == 8 {
+                // SAFETY: This branch is restricted to the 8-bit pixel representation.
+                unsafe { add_dc_8bpc_sse2::<W, H>(dst, dc) };
+            } else {
+                // SAFETY: This branch is restricted to the 16-bit pixel representation.
+                unsafe { add_dc_16bpc_sse2::<W, H>(dst, dc, bitdepth_max) };
+            }
         } else {
             for y in 0..H {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>());
@@ -825,6 +869,52 @@ mod sse2 {
                 check_16bpc::<32, 8>(bitdepth_max);
                 check_16bpc::<32, 16>(bitdepth_max);
                 check_16bpc::<32, 32>(bitdepth_max);
+            }
+        }
+
+        #[test]
+        fn dct_dc_16bpc_sse2_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned([u16; 1024]);
+
+            fn check<const W: usize, const H: usize>(bitdepth_max: u16, dc: i32) {
+                let mut scalar_pixels = Aligned(core::array::from_fn(|i| {
+                    (i as u16 * 37 + 13) & bitdepth_max
+                }));
+                let mut simd_pixels = Aligned(scalar_pixels.0);
+                let scalar_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+                let simd_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut simd_pixels.0, W);
+                let mut scalar_coeff = [0i32; 1024];
+                scalar_coeff[0] = dc;
+                let mut simd_coeff = scalar_coeff;
+                let bd = BitDepth16::new(bitdepth_max);
+
+                inv_txfm_add_rust::<W, H, DCT_DCT, BitDepth16>(
+                    scalar_dst.with_offset::<BitDepth16>(),
+                    &mut scalar_coeff,
+                    0,
+                    bd,
+                );
+                itxfm::Fn::new(inv_txfm_add_dct_dct_sse2_erased::<W, H, BitDepth16>)
+                    .call::<BitDepth16>(
+                        simd_dst.with_offset::<BitDepth16>(),
+                        &mut simd_coeff,
+                        0,
+                        bd,
+                    );
+
+                assert_eq!(scalar_pixels.0, simd_pixels.0, "{W}x{H}, dc={dc}");
+                assert_eq!(scalar_coeff, simd_coeff, "{W}x{H}, dc={dc}");
+            }
+
+            for bitdepth_max in [1023, 4095] {
+                for dc in [-1_000_000, -1_024, 1_024, 1_000_000] {
+                    check::<4, 4>(bitdepth_max, dc);
+                    check::<8, 8>(bitdepth_max, dc);
+                    check::<16, 32>(bitdepth_max, dc);
+                }
             }
         }
     }
