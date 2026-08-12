@@ -664,7 +664,6 @@ mod sse2 {
         _mm_sub_epi8,
         _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
         _mm_unpacklo_epi64, _mm_unpacklo_epi8,
-        _mm_xor_si128,
     };
     use crate::strided::Strided as _;
 
@@ -4793,6 +4792,129 @@ mod sse2 {
         };
     }
 
+    /// Direct `psubw; pmullw pw_m512; pmulhrsw; paddw` translation.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn blend_16bpc_ssse3_8px(a: __m128i, b: __m128i, mask: __m128i) -> __m128i {
+        let weights = _mm_mullo_epi16(
+            _mm_unpacklo_epi8(mask, _mm_setzero_si128()),
+            _mm_set1_epi16(-512),
+        );
+        _mm_add_epi16(
+            a,
+            _mm_mulhrs_epi16(_mm_sub_epi16(a, b), weights),
+        )
+    }
+
+    /// # Safety
+    ///
+    /// Has the 16-bit inter/intra blend memory contract.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn blend_16bpc_ssse3_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp: &[u16],
+        w: usize,
+        h: usize,
+        mask: &[u8],
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32));
+        let row = |y| unsafe {
+            dst.cast::<u8>()
+                .offset(y as isize * dst_stride)
+                .cast::<u16>()
+        };
+        match w {
+            4 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    for y in [y, y + 2] {
+                        let dst0 = row(y);
+                        let dst1 = row(y + 1);
+                        let a = _mm_unpacklo_epi64(
+                            unsafe { _mm_loadl_epi64(dst0.cast()) },
+                            unsafe { _mm_loadl_epi64(dst1.cast()) },
+                        );
+                        let b = unsafe { _mm_loadu_si128(tmp.as_ptr().add(y * w).cast()) };
+                        let weights = unsafe { _mm_loadl_epi64(mask.as_ptr().add(y * w).cast()) };
+                        let pixels = unsafe { blend_16bpc_ssse3_8px(a, b, weights) };
+                        // SAFETY: `dst0` and `dst1` each point to four writable pixels.
+                        unsafe {
+                            _mm_storel_epi64(dst0.cast(), pixels);
+                            _mm_storel_epi64(dst1.cast(), _mm_srli_si128::<8>(pixels));
+                        }
+                    }
+                }
+            }
+            8 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let weights = unsafe { _mm_loadu_si128(mask.as_ptr().add(y * w).cast()) };
+                    for (row_idx, weights) in [(y, weights), (y + 1, _mm_srli_si128::<8>(weights))] {
+                        let dst = row(row_idx);
+                        let offset = row_idx * w;
+                        let pixels = unsafe {
+                            blend_16bpc_ssse3_8px(
+                                _mm_loadu_si128(dst.cast()),
+                                _mm_loadu_si128(tmp.as_ptr().add(offset).cast()),
+                                weights,
+                            )
+                        };
+                        // SAFETY: an eight-pixel row is 16 writable bytes.
+                        unsafe { _mm_storeu_si128(dst.cast(), pixels) };
+                    }
+                }
+            }
+            16 | 32 => {
+                for y in 0..h {
+                    let dst = row(y);
+                    let offset = y * w;
+                    for x in (0..w).step_by(16) {
+                        let weights = unsafe { _mm_loadu_si128(mask.as_ptr().add(offset + x).cast()) };
+                        for (lane, weights) in [(0, weights), (8, _mm_srli_si128::<8>(weights))] {
+                            let pixels = unsafe {
+                                blend_16bpc_ssse3_8px(
+                                    _mm_loadu_si128(dst.add(x + lane).cast()),
+                                    _mm_loadu_si128(tmp.as_ptr().add(offset + x + lane).cast()),
+                                    weights,
+                                )
+                            };
+                            // SAFETY: each iteration writes one eight-pixel vector.
+                            unsafe { _mm_storeu_si128(dst.add(x + lane).cast(), pixels) };
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `blend` DSP raw function pointer at
+    /// 16-bit pixel depth.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn blend_16bpc_ssse3(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp: *const [DynPixel; SCRATCH_INTER_INTRA_BUF_LEN],
+        w: i32,
+        h: i32,
+        mask: *const u8,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        let len = w as usize * h as usize;
+        // SAFETY: guaranteed by the raw DSP contract.
+        let tmp = unsafe { std::slice::from_raw_parts(tmp.cast(), len) };
+        // SAFETY: guaranteed by the raw DSP contract.
+        let mask = unsafe { std::slice::from_raw_parts(mask, len) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            blend_16bpc_ssse3_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize, mask)
+        };
+    }
+
     // `src/x86/mc_sse.asm` stores `(64 - mask, mask)` byte pairs for the
     // directional OBMC kernels. Keep this layout so the Rust code can map
     // `BLEND_64M` directly to `punpck*; pmaddubsw; pmulhrsw; packuswb`.
@@ -5639,6 +5761,43 @@ mod sse2 {
                 // SAFETY: `got` has `h` rows of at least `w` bytes at the given stride.
                 unsafe { blend_8bpc_ssse3_inner(got.as_mut_ptr(), STRIDE as isize, &tmp, w, h, &mask) };
                 assert_eq!(got, expected, "{w}x{h}");
+            }
+        }
+
+        #[test]
+        fn blend_16bpc_ssse3_matches_scalar_formula() {
+            const STRIDE: usize = 40;
+            const H: usize = 8;
+            for w in [4, 8, 16, 32] {
+                let tmp = (0..w * H).map(|i| (i * 977 & 4095) as u16).collect::<Vec<_>>();
+                let mask = (0..w * H).map(|i| (i * 29 % 65) as u8).collect::<Vec<_>>();
+                let mut got = (0..STRIDE * H)
+                    .map(|i| (i * 379 & 4095) as u16)
+                    .collect::<Vec<_>>();
+                let mut expected = got.clone();
+                for y in 0..H {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let weight = u32::from(mask[i]);
+                        expected[y * STRIDE + x] = ((u32::from(expected[y * STRIDE + x])
+                            * (64 - weight)
+                            + u32::from(tmp[i]) * weight
+                            + 32)
+                            >> 6) as u16;
+                    }
+                }
+                // SAFETY: `got` has H rows of w writable u16 pixels at the byte stride.
+                unsafe {
+                    blend_16bpc_ssse3_inner(
+                        got.as_mut_ptr(),
+                        (STRIDE * size_of::<u16>()) as isize,
+                        &tmp,
+                        w,
+                        H,
+                        &mask,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{H}");
             }
         }
 
@@ -11461,10 +11620,12 @@ impl Rav1dMCDSPContext {
                 I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_sse2),
                 I444 => w_mask::Fn::new(sse2::w_mask_444_16bpc_sse2),
             });
-            self.blend = blend::Fn::new(sse2::blend_16bpc_sse2);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_sse2);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_sse2);
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
+        }
+        if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
+            self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
         }
         if flags.contains(CpuFlags::SSE2) {
             self.resize = resize::Fn::new(sse2::resize_sse2_erased::<BD>);
@@ -11479,6 +11640,10 @@ impl Rav1dMCDSPContext {
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
+        }
+        if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
+            self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
+        }
         }
         self
     }
