@@ -649,15 +649,15 @@ mod neon {
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
         vld1_u16, vld1_u8, vld2_dup_u8,
         vld1q_dup_u8, vld1q_dup_u16,
-        vld1q_s16, vld1q_u16, vld1q_u8, vmin_u16, vminq_s16, vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmovl_u8,
+        vld1q_s16, vld1q_u16, vld1q_u8, vmaxq_s16, vmin_u16, vminq_s16, vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmovl_u8,
         vmull_n_s16,
         vmovl_s8, vmull_s16, vmull_u16, vmull_u8, vmulq_u8, vneg_s8, vnegq_s16, vqdmulhq_s16,
         vqrdmulh_s16, vqrdmulhq_s16, vqmovn_s32, vqmovn_u16, vqmovn_u32,
-        vqmovun_s16, vqrshrun_n_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
+        vqaddq_s16, vqmovun_s16, vqrshrun_n_s16, vqsubq_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
         vreinterpret_u16_u8, vreinterpret_u16_u32, vreinterpret_u32_u16, vreinterpret_u32_u8,
         vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
         vreinterpretq_u16_u64, vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshrn_n_u16,
-        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
+        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
         vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_lane_u32, vst1q_s16,
         vst1q_u8, vsub_s16, vsub_u8, vsubq_s16, vsubq_u16, vsubq_u8, vext_u8, vextq_u8,
         vzip_u8, vtrn1q_u64, vtrn2q_u64, vhsub_u8, vmovn_u16, vpaddq_u16, vqsubq_u16, vst1q_u16,
@@ -2058,6 +2058,206 @@ mod neon {
     w_mask_8bpc_neon!(w_mask_422_8bpc_neon, true, false);
     w_mask_8bpc_neon!(w_mask_420_8bpc_neon, true, true);
 
+    /// Direct translation of the `avg` macro's saturating add, clamp,
+    /// saturating subtraction, and signed variable shift sequence.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn avg_16bpc_8px_neon(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        floor: int16x8_t,
+        shift: int16x8_t,
+    ) -> int16x8_t {
+        let sum = vqaddq_s16(unsafe { vld1q_s16(tmp1) }, unsafe { vld1q_s16(tmp2) });
+        let sum = vmaxq_s16(sum, floor);
+        vshlq_s16(vqsubq_s16(sum, floor), shift)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn avg_16bpc_16px_neon(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        floor: int16x8_t,
+        shift: int16x8_t,
+    ) -> (int16x8_t, int16x8_t) {
+        unsafe {
+            (
+                avg_16bpc_8px_neon(tmp1, tmp2, floor, shift),
+                avg_16bpc_8px_neon(tmp1.add(8), tmp2.add(8), floor, shift),
+            )
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `dst` must address `h` rows of `w` writable u16 pixels at the given
+    /// byte stride, and both temporary buffers must contain `w * h` entries.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn avg_16bpc_neon_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: usize,
+        h: usize,
+        bitdepth_max: u16,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        let intermediate_bits = if bitdepth_max == 1023 { 4 } else { 2 };
+        let floor = vdupq_n_s16(-16_384 - (1 << intermediate_bits));
+        let shift = vdupq_n_s16(-(intermediate_bits + 1));
+        let tmp1 = tmp1.as_ptr();
+        let tmp2 = tmp2.as_ptr();
+        macro_rules! avg {
+            ($offset:expr) => {{
+                unsafe { avg_16bpc_16px_neon(tmp1.add($offset), tmp2.add($offset), floor, shift) }
+            }};
+        }
+        macro_rules! row {
+            ($y:expr) => {{ dst.cast::<u8>().offset($y as isize * dst_stride).cast::<u16>() }};
+        }
+
+        match w {
+            4 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let (pixels0, pixels1) = avg!(y * w);
+                    unsafe {
+                        vst1_s16(row!(y).cast(), vget_low_s16(pixels0));
+                        vst1_s16(row!(y + 1).cast(), vget_high_s16(pixels0));
+                        vst1_s16(row!(y + 2).cast(), vget_low_s16(pixels1));
+                        vst1_s16(row!(y + 3).cast(), vget_high_s16(pixels1));
+                    }
+                }
+            }
+            8 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let (pixels0, pixels1) = avg!(y * w);
+                    unsafe {
+                        vst1q_s16(row!(y).cast(), pixels0);
+                        vst1q_s16(row!(y + 1).cast(), pixels1);
+                    }
+                }
+            }
+            16 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let (pixels0, pixels1) = avg!(y * w);
+                    let (pixels2, pixels3) = avg!((y + 1) * w);
+                    unsafe {
+                        vst1q_s16(row!(y).cast(), pixels0);
+                        vst1q_s16(row!(y).add(8).cast(), pixels1);
+                        vst1q_s16(row!(y + 1).cast(), pixels2);
+                        vst1q_s16(row!(y + 1).add(8).cast(), pixels3);
+                    }
+                }
+            }
+            32 => {
+                for y in 0..h {
+                    let (pixels0, pixels1) = avg!(y * w);
+                    let (pixels2, pixels3) = avg!(y * w + 16);
+                    unsafe {
+                        vst1q_s16(row!(y).cast(), pixels0);
+                        vst1q_s16(row!(y).add(8).cast(), pixels1);
+                        vst1q_s16(row!(y).add(16).cast(), pixels2);
+                        vst1q_s16(row!(y).add(24).cast(), pixels3);
+                    }
+                }
+            }
+            64 => {
+                for y in 0..h {
+                    let dst = unsafe { row!(y) };
+                    let (pixels0, pixels1) = avg!(y * w);
+                    let (pixels2, pixels3) = avg!(y * w + 16);
+                    let (pixels4, pixels5) = avg!(y * w + 32);
+                    unsafe {
+                        vst1q_s16(dst.cast(), pixels0);
+                        vst1q_s16(dst.add(8).cast(), pixels1);
+                        vst1q_s16(dst.add(16).cast(), pixels2);
+                        vst1q_s16(dst.add(24).cast(), pixels3);
+                    }
+                    let (pixels6, pixels7) = avg!(y * w + 48);
+                    unsafe {
+                        vst1q_s16(dst.add(32).cast(), pixels4);
+                        vst1q_s16(dst.add(40).cast(), pixels5);
+                        vst1q_s16(dst.add(48).cast(), pixels6);
+                        vst1q_s16(dst.add(56).cast(), pixels7);
+                    }
+                }
+            }
+            128 => {
+                for y in 0..h {
+                    let dst = unsafe { row!(y) };
+                    let (pixels0, pixels1) = avg!(y * w);
+                    let (pixels2, pixels3) = avg!(y * w + 16);
+                    let (pixels4, pixels5) = avg!(y * w + 32);
+                    unsafe {
+                        vst1q_s16(dst.cast(), pixels0);
+                        vst1q_s16(dst.add(8).cast(), pixels1);
+                        vst1q_s16(dst.add(16).cast(), pixels2);
+                        vst1q_s16(dst.add(24).cast(), pixels3);
+                    }
+                    let (pixels6, pixels7) = avg!(y * w + 48);
+                    unsafe {
+                        vst1q_s16(dst.add(32).cast(), pixels4);
+                        vst1q_s16(dst.add(40).cast(), pixels5);
+                        vst1q_s16(dst.add(48).cast(), pixels6);
+                        vst1q_s16(dst.add(56).cast(), pixels7);
+                    }
+                    let (pixels8, pixels9) = avg!(y * w + 64);
+                    let (pixels10, pixels11) = avg!(y * w + 80);
+                    let (pixels12, pixels13) = avg!(y * w + 96);
+                    unsafe {
+                        vst1q_s16(dst.add(64).cast(), pixels8);
+                        vst1q_s16(dst.add(72).cast(), pixels9);
+                        vst1q_s16(dst.add(80).cast(), pixels10);
+                        vst1q_s16(dst.add(88).cast(), pixels11);
+                    }
+                    let (pixels14, pixels15) = avg!(y * w + 112);
+                    unsafe {
+                        vst1q_s16(dst.add(96).cast(), pixels12);
+                        vst1q_s16(dst.add(104).cast(), pixels13);
+                        vst1q_s16(dst.add(112).cast(), pixels14);
+                        vst1q_s16(dst.add(120).cast(), pixels15);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `avg` DSP raw function pointer at 16-bit
+    /// pixel depth.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn avg_16bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: i32,
+        h: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && matches!(bitdepth_max, 1023 | 4095));
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            avg_16bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                tmp1,
+                tmp2,
+                w as usize,
+                h as usize,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
     /// Direct `sub; sqrdmulh; add` translation of the high-bit-depth blend
     /// arithmetic. `mask` is retained as bytes until the signed widening step.
     #[inline]
@@ -2881,6 +3081,49 @@ mod neon_tests {
                 neon::avg_8bpc_neon_inner(got.as_mut_ptr(), STRIDE as isize, &tmp1, &tmp2, w, h)
             };
             assert_eq!(got, expected, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn avg_16bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 128;
+        for (w, h) in [(4, 4), (8, 8), (16, 4), (32, 4), (64, 4), (128, 4)] {
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            for i in 0..w * h {
+                tmp1[i] = ((i * 191 % 57_572) as i32 - 28_780) as i16;
+                tmp2[i] = ((i * 457 % 57_572) as i32 - 28_780) as i16;
+            }
+            for bitdepth_max in [1023u16, 4095] {
+                let mut got = vec![0xa5a5; STRIDE * h];
+                let mut expected = got.clone();
+                let (round, shift) = if bitdepth_max == 1023 {
+                    (16_400, 5)
+                } else {
+                    (16_388, 3)
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        expected[y * STRIDE + x] =
+                            ((i32::from(tmp1[i]) + i32::from(tmp2[i]) + round) >> shift)
+                                .clamp(0, i32::from(bitdepth_max)) as u16;
+                    }
+                }
+                // SAFETY: `got` has h rows of w writable u16 pixels at the byte stride.
+                unsafe {
+                    neon::avg_16bpc_neon_inner(
+                        got.as_mut_ptr(),
+                        (STRIDE * size_of::<u16>()) as isize,
+                        &tmp1,
+                        &tmp2,
+                        w,
+                        h,
+                        bitdepth_max,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{h}, bitdepth_max={bitdepth_max}");
+            }
         }
     }
 
@@ -5011,6 +5254,7 @@ impl Rav1dMCDSPContext {
             self.emu_edge = emu_edge::Fn::new(neon::emu_edge_8bpc_neon);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::NEON) {
+            self.avg = avg::Fn::new(neon::avg_16bpc_neon);
             self.blend = blend::Fn::new(neon::blend_16bpc_neon);
             self.blend_v = blend_dir::Fn::new(neon::blend_v_16bpc_neon);
             self.blend_h = blend_dir::Fn::new(neon::blend_h_16bpc_neon);
