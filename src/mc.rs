@@ -645,18 +645,20 @@ mod neon {
         vaddq_s32, vaddq_u16, vaddw_s16,
         vaddq_u32, vcombine_s16, vcombine_u16,
         vcombine_u8, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
-        vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_s16, vget_high_u16, vget_high_u8, vget_lane_u32, vget_low_s16,
-        vget_low_u16, vget_low_u8,
+        vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_s16, vget_high_s8, vget_high_u16,
+        vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
         vld1_u16, vld1_u8, vld2_dup_u8,
         vld1q_dup_u8, vld1q_dup_u16,
         vld1q_s16, vld1q_u16, vld1q_u8, vmaxq_s16, vmin_u16, vminq_s16, vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmovl_u8,
         vmull_n_s16,
-        vmovl_s8, vmull_s16, vmull_u16, vmull_u8, vmulq_u8, vneg_s8, vnegq_s16, vqdmulhq_s16,
+        vmovl_s16, vmovl_s8, vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8, vneg_s8,
+        vnegq_s16, vnegq_s8, vqdmulhq_s16,
         vmovn_s32, vqrdmulh_s16, vqrdmulhq_s16, vqmovn_s32, vqmovn_u16, vqmovn_u32,
         vqaddq_s16, vqmovun_s16, vqrshrun_n_s16, vqsubq_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
         vreinterpret_u16_u8, vreinterpret_u16_u32, vreinterpret_u32_u16, vreinterpret_u32_u8,
-        vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
+        vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s8_u8,
+        vreinterpretq_u16_s16,
         vreinterpretq_u16_u64, vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16,
         vrshrn_n_u16,
         vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
@@ -2511,6 +2513,278 @@ mod neon {
         };
     }
 
+    /// Direct translation of the `mask` macro in `arm/64/mc16.S`.
+    ///
+    /// It operates on exactly 16 temporary pixels: load one 16-byte mask,
+    /// negate and sign-widen its weights, form four signed 32-bit products,
+    /// then narrow, round, and clip the two eight-pixel outputs. The caller
+    /// preserves the assembly jump table's 4/8/16/32/64/128-pixel schedules.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn mask_16bpc_16px_neon(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        mask: *const u8,
+        right_shift: int16x8_t,
+        bias: int16x8_t,
+        bitdepth_max: int16x8_t,
+    ) -> (uint16x8_t, uint16x8_t) {
+        // `ld1 {v27.16b}`; `ld1 {t0.8h, t1.8h}`; `neg`; `ld1 {t2.8h, t3.8h}`.
+        let weights = unsafe { vld1q_u8(mask) };
+        let tmp1_lo = unsafe { vld1q_s16(tmp1) };
+        let tmp1_hi = unsafe { vld1q_s16(tmp1.add(8)) };
+        let negative_weights = vnegq_s8(vreinterpretq_s8_u8(weights));
+        let tmp2_lo = unsafe { vld1q_s16(tmp2) };
+        let tmp2_hi = unsafe { vld1q_s16(tmp2.add(8)) };
+
+        // `sxtl`, `sxtl2`, then their four 16-bit-to-32-bit widening steps.
+        let weights_lo = vmovl_s8(vget_low_s8(negative_weights));
+        let weights_hi = vmovl_s8(vget_high_s8(negative_weights));
+        let weights_0 = vmovl_s16(vget_low_s16(weights_lo));
+        let weights_1 = vmovl_s16(vget_high_s16(weights_lo));
+        let weights_2 = vmovl_s16(vget_low_s16(weights_hi));
+        let weights_3 = vmovl_s16(vget_high_s16(weights_hi));
+
+        // `ssubl{,2}`, `mul`, `sshr #6`, and `saddw{,2}` for 16 lanes.
+        let sum_0 = vaddw_s16(
+            vshrq_n_s32::<6>(vmulq_s32(
+                vsubl_s16(vget_low_s16(tmp2_lo), vget_low_s16(tmp1_lo)),
+                weights_0,
+            )),
+            vget_low_s16(tmp2_lo),
+        );
+        let sum_1 = vaddw_s16(
+            vshrq_n_s32::<6>(vmulq_s32(
+                vsubl_s16(vget_high_s16(tmp2_lo), vget_high_s16(tmp1_lo)),
+                weights_1,
+            )),
+            vget_high_s16(tmp2_lo),
+        );
+        let sum_2 = vaddw_s16(
+            vshrq_n_s32::<6>(vmulq_s32(
+                vsubl_s16(vget_low_s16(tmp2_hi), vget_low_s16(tmp1_hi)),
+                weights_2,
+            )),
+            vget_low_s16(tmp2_hi),
+        );
+        let sum_3 = vaddw_s16(
+            vshrq_n_s32::<6>(vmulq_s32(
+                vsubl_s16(vget_high_s16(tmp2_hi), vget_high_s16(tmp1_hi)),
+                weights_3,
+            )),
+            vget_high_s16(tmp2_hi),
+        );
+
+        // `uzp1` is the `xtn`/`xtn2` equivalent used by the assembly macro.
+        let pixels_lo = vcombine_s16(vmovn_s32(sum_0), vmovn_s32(sum_1));
+        let pixels_hi = vcombine_s16(vmovn_s32(sum_2), vmovn_s32(sum_3));
+        let pixels_lo = vaddq_s16(vrshlq_s16(pixels_lo, right_shift), bias);
+        let pixels_hi = vaddq_s16(vrshlq_s16(pixels_hi, right_shift), bias);
+        let zero = vdupq_n_s16(0);
+
+        // `smin` followed by `smax`; values are non-negative after clipping.
+        (
+            vreinterpretq_u16_s16(vmaxq_s16(vminq_s16(pixels_lo, bitdepth_max), zero)),
+            vreinterpretq_u16_s16(vmaxq_s16(vminq_s16(pixels_hi, bitdepth_max), zero)),
+        )
+    }
+
+    /// # Safety
+    ///
+    /// `dst` must address `h` rows of `w` writable u16 pixels at the given
+    /// byte stride; source buffers and `mask` must contain `w * h` entries.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn mask_16bpc_neon_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: usize,
+        h: usize,
+        mask: &[u8],
+        bitdepth_max: u16,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128);
+        assert!(
+            (w == 4 && h % 4 == 0) || (matches!(w, 8 | 16) && h % 2 == 0) || w >= 32
+        );
+        let intermediate_bits = if bitdepth_max == 1023 {
+            4
+        } else {
+            debug_assert_eq!(bitdepth_max, 4095);
+            2
+        };
+        let right_shift = vdupq_n_s16(-intermediate_bits);
+        let bias = vdupq_n_s16(8192 >> intermediate_bits);
+        let bitdepth_max = vdupq_n_s16(bitdepth_max as i16);
+
+        match w {
+            // The assembly's 4-wide path computes four rows at once and
+            // stores the low/high halves of each 8-lane result separately.
+            4 => {
+                for y in (0..h).step_by(4) {
+                    let offset = y * w;
+                    let (pixels_lo, pixels_hi) = unsafe {
+                        mask_16bpc_16px_neon(
+                            tmp1.as_ptr().add(offset),
+                            tmp2.as_ptr().add(offset),
+                            mask.as_ptr().add(offset),
+                            right_shift,
+                            bias,
+                            bitdepth_max,
+                        )
+                    };
+                    unsafe {
+                        vst1_u16(
+                            dst.cast::<u8>().offset(y as isize * dst_stride).cast(),
+                            vget_low_u16(pixels_lo),
+                        );
+                        vst1_u16(
+                            dst.cast::<u8>().offset((y + 1) as isize * dst_stride).cast(),
+                            vget_high_u16(pixels_lo),
+                        );
+                        vst1_u16(
+                            dst.cast::<u8>().offset((y + 2) as isize * dst_stride).cast(),
+                            vget_low_u16(pixels_hi),
+                        );
+                        vst1_u16(
+                            dst.cast::<u8>().offset((y + 3) as isize * dst_stride).cast(),
+                            vget_high_u16(pixels_hi),
+                        );
+                    }
+                }
+            }
+            // The 8-wide jump-table entry processes two rows per macro call.
+            8 => {
+                for y in (0..h).step_by(2) {
+                    let offset = y * w;
+                    let (pixels_lo, pixels_hi) = unsafe {
+                        mask_16bpc_16px_neon(
+                            tmp1.as_ptr().add(offset),
+                            tmp2.as_ptr().add(offset),
+                            mask.as_ptr().add(offset),
+                            right_shift,
+                            bias,
+                            bitdepth_max,
+                        )
+                    };
+                    unsafe {
+                        vst1q_u16(
+                            dst.cast::<u8>().offset(y as isize * dst_stride).cast(),
+                            pixels_lo,
+                        );
+                        vst1q_u16(
+                            dst.cast::<u8>().offset((y + 1) as isize * dst_stride).cast(),
+                            pixels_hi,
+                        );
+                    }
+                }
+            }
+            // The 16-wide entry primes a second macro invocation before
+            // storing its two rows.
+            16 => {
+                for y in (0..h).step_by(2) {
+                    let offset = y * w;
+                    let (row0_lo, row0_hi) = unsafe {
+                        mask_16bpc_16px_neon(
+                            tmp1.as_ptr().add(offset),
+                            tmp2.as_ptr().add(offset),
+                            mask.as_ptr().add(offset),
+                            right_shift,
+                            bias,
+                            bitdepth_max,
+                        )
+                    };
+                    let (row1_lo, row1_hi) = unsafe {
+                        mask_16bpc_16px_neon(
+                            tmp1.as_ptr().add(offset + 16),
+                            tmp2.as_ptr().add(offset + 16),
+                            mask.as_ptr().add(offset + 16),
+                            right_shift,
+                            bias,
+                            bitdepth_max,
+                        )
+                    };
+                    unsafe {
+                        let dst0 = dst.cast::<u8>().offset(y as isize * dst_stride).cast();
+                        let dst1 = dst
+                            .cast::<u8>()
+                            .offset((y + 1) as isize * dst_stride)
+                            .cast();
+                        vst1q_u16(dst0, row0_lo);
+                        vst1q_u16(dst0.add(8), row0_hi);
+                        vst1q_u16(dst1, row1_lo);
+                        vst1q_u16(dst1.add(8), row1_hi);
+                    }
+                }
+            }
+            // The wider entries apply the same 16-pixel macro independently
+            // across one output row; there is no scalar tail.
+            32 | 64 | 128 => {
+                for y in 0..h {
+                    let dst_row = unsafe {
+                        dst.cast::<u8>()
+                            .offset(y as isize * dst_stride)
+                            .cast::<u16>()
+                    };
+                    for x in (0..w).step_by(16) {
+                        let offset = y * w + x;
+                        let (pixels_lo, pixels_hi) = unsafe {
+                            mask_16bpc_16px_neon(
+                                tmp1.as_ptr().add(offset),
+                                tmp2.as_ptr().add(offset),
+                                mask.as_ptr().add(offset),
+                                right_shift,
+                                bias,
+                                bitdepth_max,
+                            )
+                        };
+                        unsafe {
+                            vst1q_u16(dst_row.add(x), pixels_lo);
+                            vst1q_u16(dst_row.add(x + 8), pixels_hi);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `mask` DSP raw function pointer at 16-bit
+    /// pixel depth.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn mask_16bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: i32,
+        h: i32,
+        mask: *const u8,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && matches!(bitdepth_max, 1023 | 4095));
+        // SAFETY: the raw DSP contract covers w * h mask bytes.
+        let mask = unsafe { std::slice::from_raw_parts(mask, w as usize * h as usize) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            mask_16bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                tmp1,
+                tmp2,
+                w as usize,
+                h as usize,
+                mask,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
     /// Direct `sub; sqrdmulh; add` translation of the high-bit-depth blend
     /// arithmetic. `mask` is retained as bytes until the signed widening step.
     #[inline]
@@ -3428,6 +3702,58 @@ mod neon_tests {
                         "{w}x{h}, bitdepth_max={bitdepth_max}, weight={weight}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mask_16bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 160;
+        for &(w, h) in &[(4, 4), (8, 2), (16, 2), (32, 1), (64, 1), (128, 1)] {
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            let mut mask = vec![0u8; w * h];
+            for i in 0..w * h {
+                tmp1[i] = ((i * 191 % 57_572) as i32 - 28_780) as i16;
+                tmp2[i] = ((i * 457 % 57_572) as i32 - 28_780) as i16;
+                mask[i] = (i * 29 % 65) as u8;
+            }
+            for bitdepth_max in [1023u16, 4095] {
+                let mut got = vec![0xa5a5; STRIDE * h];
+                let mut expected = got.clone();
+                let intermediate_bits = if bitdepth_max == 1023 { 4 } else { 2 };
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let weight = i32::from(mask[i]);
+                        // This follows `ssubl; mul; sshr; saddw; xtn; srshl`
+                        // exactly, including the intermediate 16-bit narrow.
+                        let blended = i32::from(tmp2[i])
+                            + ((i32::from(tmp2[i]) - i32::from(tmp1[i])) * -weight >> 6);
+                        let rounded = (i32::from(blended as i16)
+                            + (1 << (intermediate_bits - 1)))
+                            >> intermediate_bits;
+                        expected[y * STRIDE + x] = (rounded + (8192 >> intermediate_bits))
+                            .clamp(0, i32::from(bitdepth_max))
+                            as u16;
+                    }
+                }
+                // SAFETY: `got` has `h` rows of `w` writable u16 pixels at
+                // the supplied byte stride; all supported width schedules are
+                // covered above.
+                unsafe {
+                    neon::mask_16bpc_neon_inner(
+                        got.as_mut_ptr(),
+                        (STRIDE * size_of::<u16>()) as isize,
+                        &tmp1,
+                        &tmp2,
+                        w,
+                        h,
+                        &mask,
+                        bitdepth_max,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{h}, bitdepth_max={bitdepth_max}");
             }
         }
     }
@@ -5561,6 +5887,7 @@ impl Rav1dMCDSPContext {
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::NEON) {
             self.avg = avg::Fn::new(neon::avg_16bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_16bpc_neon);
+            self.mask = mask::Fn::new(neon::mask_16bpc_neon);
             self.blend = blend::Fn::new(neon::blend_16bpc_neon);
             self.blend_v = blend_dir::Fn::new(neon::blend_v_16bpc_neon);
             self.blend_h = blend_dir::Fn::new(neon::blend_h_16bpc_neon);
