@@ -108,12 +108,12 @@ impl CpuFlags {
         combined_flags
     }
 
-    #[cfg(not(feature = "asm"))]
+    #[cfg(not(any(feature = "asm", feature = "rust_simd")))]
     pub fn run_time_detect() -> Self {
         Self::empty()
     }
 
-    #[cfg(feature = "asm")]
+    #[cfg(any(feature = "asm", feature = "rust_simd"))]
     pub fn run_time_detect() -> Self {
         let mut flags = Self::empty();
 
