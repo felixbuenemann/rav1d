@@ -5036,6 +5036,145 @@ mod sse2 {
         unsafe { blend_h_8bpc_ssse3_inner(dst.cast(), dst_stride, tmp, w, h) };
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn copy_bytes_sse2(dst: *mut u8, src: *const u8, len: usize) {
+        let mut offset = 0;
+        while offset + 16 <= len {
+            // SAFETY: each iteration operates on the next in-bounds 16-byte chunk.
+            let pixels = unsafe { _mm_loadu_si128(src.add(offset).cast::<__m128i>()) };
+            // SAFETY: each iteration operates on the next in-bounds 16-byte chunk.
+            unsafe { _mm_storeu_si128(dst.add(offset).cast::<__m128i>(), pixels) };
+            offset += 16;
+        }
+        while offset < len {
+            // SAFETY: `offset < len` and points into the caller-provided ranges.
+            unsafe { dst.add(offset).write(src.add(offset).read()) };
+            offset += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn fill_bytes_sse2(dst: *mut u8, value: u8, len: usize) {
+        let pixels = _mm_set1_epi8(value as i8);
+        let mut offset = 0;
+        while offset + 16 <= len {
+            // SAFETY: each iteration operates on the next in-bounds 16-byte chunk.
+            unsafe { _mm_storeu_si128(dst.add(offset).cast::<__m128i>(), pixels) };
+            offset += 16;
+        }
+        while offset < len {
+            // SAFETY: `offset < len` and points into the caller-provided destination range.
+            unsafe { dst.add(offset).write(value) };
+            offset += 1;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same byte-level memory contract as the 8-bit `emu_edge` DSP
+    /// function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn emu_edge_8bpc_sse2_inner(
+        bw: usize,
+        bh: usize,
+        iw: usize,
+        ih: usize,
+        x: isize,
+        y: isize,
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+    ) {
+        let ref_x = x.clamp(0, iw as isize - 1);
+        let ref_y = y.clamp(0, ih as isize - 1);
+        // SAFETY: the DSP contract guarantees this reference position is valid.
+        let src = unsafe { src.offset(ref_y * src_stride + ref_x) };
+        let left_ext = (-x).clamp(0, bw as isize - 1) as usize;
+        let right_ext = (x + bw as isize - iw as isize).clamp(0, bw as isize - 1) as usize;
+        let top_ext = (-y).clamp(0, bh as isize - 1) as usize;
+        let bottom_ext = (y + bh as isize - ih as isize).clamp(0, bh as isize - 1) as usize;
+        let center_w = bw - left_ext - right_ext;
+        let center_h = bh - top_ext - bottom_ext;
+
+        for row in 0..center_h {
+            // SAFETY: all row origins are valid under the DSP contract.
+            let dst_row = unsafe { dst.offset((top_ext + row) as isize * dst_stride) };
+            // SAFETY: `row < center_h` selects one visible source row.
+            let src_row = unsafe { src.offset(row as isize * src_stride) };
+            // SAFETY: the visible center is in-bounds in both rows.
+            unsafe { copy_bytes_sse2(dst_row.add(left_ext), src_row, center_w) };
+            if left_ext != 0 {
+                // SAFETY: the copied center has at least one byte.
+                let value = unsafe { dst_row.add(left_ext).read() };
+                // SAFETY: the left extension lies in this destination row.
+                unsafe { fill_bytes_sse2(dst_row, value, left_ext) };
+            }
+            if right_ext != 0 {
+                // SAFETY: the copied center has at least one byte.
+                let value = unsafe { dst_row.add(left_ext + center_w - 1).read() };
+                // SAFETY: the right extension lies in this destination row.
+                unsafe { fill_bytes_sse2(dst_row.add(left_ext + center_w), value, right_ext) };
+            }
+        }
+
+        // SAFETY: `center_h > 0` by the edge-emulation contract.
+        let first_row = unsafe { dst.offset(top_ext as isize * dst_stride) };
+        for row in 0..top_ext {
+            // SAFETY: both rows are within the caller-provided destination buffer.
+            unsafe { copy_bytes_sse2(dst.offset(row as isize * dst_stride), first_row, bw) };
+        }
+        // SAFETY: `center_h > 0` and this identifies its final row.
+        let last_row = unsafe { dst.offset((top_ext + center_h - 1) as isize * dst_stride) };
+        for row in 0..bottom_ext {
+            // SAFETY: both rows are within the caller-provided destination buffer.
+            unsafe {
+                copy_bytes_sse2(
+                    dst.offset((top_ext + center_h + row) as isize * dst_stride),
+                    last_row,
+                    bw,
+                )
+            };
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `emu_edge` DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn emu_edge_8bpc_sse2(
+        bw: isize,
+        bh: isize,
+        iw: isize,
+        ih: isize,
+        x: isize,
+        y: isize,
+        dst: *mut [DynPixel; EMU_EDGE_LEN],
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        _src: *const FFISafe<Rav1dPictureDataComponent>,
+    ) {
+        assert!(bw > 0 && bh > 0 && iw > 0 && ih > 0);
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            emu_edge_8bpc_sse2_inner(
+                bw as usize,
+                bh as usize,
+                iw as usize,
+                ih as usize,
+                x,
+                y,
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+            )
+        };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -5221,6 +5360,46 @@ mod sse2 {
                     unsafe { blend_h_8bpc_ssse3_inner(got.as_mut_ptr(), STRIDE as isize, &tmp, w, h) };
                     assert_eq!(got, expected, "{w}x{h}");
                 }
+            }
+        }
+
+        #[test]
+        fn emu_edge_8bpc_sse2_matches_clamped_source() {
+            const SRC_STRIDE: usize = 24;
+            const DST_STRIDE: usize = 32;
+            const IW: usize = 19;
+            const IH: usize = 11;
+            const BW: usize = 23;
+            const BH: usize = 15;
+            let src = (0..SRC_STRIDE * IH)
+                .map(|i| (i * 97) as u8)
+                .collect::<Vec<_>>();
+            for (x, y) in [(-5, -4), (6, 3)] {
+                let mut got = vec![0xa5; DST_STRIDE * BH];
+                let mut expected = got.clone();
+                for row in 0..BH {
+                    for col in 0..BW {
+                        let src_y = (y + row as isize).clamp(0, IH as isize - 1) as usize;
+                        let src_x = (x + col as isize).clamp(0, IW as isize - 1) as usize;
+                        expected[row * DST_STRIDE + col] = src[src_y * SRC_STRIDE + src_x];
+                    }
+                }
+                // SAFETY: all dimensions and strides describe the allocated test buffers.
+                unsafe {
+                    emu_edge_8bpc_sse2_inner(
+                        BW,
+                        BH,
+                        IW,
+                        IH,
+                        x,
+                        y,
+                        got.as_mut_ptr(),
+                        DST_STRIDE as isize,
+                        src.as_ptr(),
+                        SRC_STRIDE as isize,
+                    )
+                };
+                assert_eq!(got, expected);
             }
         }
     }
