@@ -147,7 +147,7 @@ function msac_decode_symbol_adapt4_neon, export=1
 
         dup             v30\sz, v28.h[3]                          // dif >> (EC_WIN_SIZE - 16)
 .if \n == 8
-        ldr             q31, [x9, #MASKS8_OFFSET]
+        ldur            q31, [x9, #MASKS8_OFFSET]
 .elseif \n == 16
         str_n           q4,  q5,  sp, #16, \n                     // store v values to allow indexed access
 .endif
@@ -189,11 +189,16 @@ function msac_decode_symbol_adapt4_neon, export=1
         // update_cdf
         ldrh            w3,  [x1, x2, lsl #1]                     // count = cdf[n_symbols]
 .if \n == 16
+        // 16 case has a lower bound that guarantees n_symbols > 2
         mov             w4,  #-5
-.else
+.elseif \n == 8
         mvn             w14, w2
         mov             w4,  #-4
         cmn             w14, #3                                   // set C if n_symbols <= 2
+.else
+        // if n_symbols < 4 (or < 6 even) then
+        //   (1 + n_symbols) >> 2 == n_symbols > 2
+        add             w14, w2,  #17                             // (1 + n_symbols) + (4 << 2)
 .endif
         sub_n           v16, v17, v0,  v1,  v2,  v3,  \sz, \n     // cdf + (i >= val ? 1 : 0)
         orr             v2\sz, #0x80, lsl #8
@@ -202,9 +207,12 @@ function msac_decode_symbol_adapt4_neon, export=1
 .endif
 .if \n == 16
         sub             w4,  w4,  w3, lsr #4                      // -((count >> 4) + 5)
-.else
+.elseif \n == 8
         lsr             w14, w3,  #4                              // count >> 4
         sbc             w4,  w4,  w14                             // -((count >> 4) + (n_symbols > 2) + 4)
+.else
+        neg             w4, w14, lsr #2                           // -((n_symbols > 2) + 4)
+        sub             w4,  w4,  w3,  lsr #4                     // -((count >> 4) + (n_symbols > 2) + 4)
 .endif
         sub_n           v2,  v3,  v2,  v3,  v0,  v1,  \sz, \n     // (32768 - cdf[i]) or (-1 - cdf[i])
         dup             v6\sz,    w4                              // -rate
@@ -242,7 +250,7 @@ function msac_decode_symbol_adapt4_neon, export=1
         ret
 1:
         lsr             w15, w15, #4
-        b L(refill)
+        b               L(refill)
 .elseif \n == 8
         ldr             w6,  [x0, #CNT]
         tbl             v30.8b, {v30.16b}, v31.8b
@@ -267,7 +275,7 @@ function msac_decode_symbol_adapt4_neon, export=1
 1:
         lsr             w15, w15, #1           // ret
         mov             x7, v28.d[0]
-        b L(refill)
+        b               L(refill)
 .elseif \n == 16
         add             x8,  sp,  w15, sxtw #1
         ldrh            w3,  [x8, #48]         // v
@@ -290,7 +298,7 @@ function msac_decode_symbol_adapt4_neon, export=1
         ret
 1:
         add             w15, w15, #\n          // ret
-        b L(refill)
+        b               L(refill)
 .endif
 .endm
 
