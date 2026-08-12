@@ -4675,6 +4675,7 @@ mod sse2 {
         );
         _mm_packus_epi16(lo, hi)
     }
+    use crate::strided::Strided as _;
 
     #[target_feature(enable = "sse2")]
     unsafe fn load_4_u8_sse2(src: *const u8) -> __m128i {
@@ -4733,6 +4734,63 @@ mod sse2 {
         );
         // SAFETY: `samples` contains the eight intermediate values.
         unsafe { dot_8_i16_sse2(samples, filter) }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`resize::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn resize_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _dst_stride: isize,
+        _src_ptr: *const DynPixel,
+        _src_stride: isize,
+        dst_w: i32,
+        h: i32,
+        src_w: i32,
+        dx: i32,
+        mx0: i32,
+        bitdepth_max: i32,
+        src: FFISafeRav1dPictureDataComponentOffset,
+        dst: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `resize::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let dst = dst.map(|data| *data);
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `resize::Fn::call`.
+        let src = unsafe { FFISafe::from_with_offset(src) };
+        let dst_w = dst_w as usize;
+        let h = h as usize;
+        let src_w = src_w as usize;
+        let bd = BD::from_c(bitdepth_max);
+        let max = src_w as i32 - 1;
+
+        for y in 0..h {
+            let mut mx = mx0;
+            let mut src_x = -4;
+            let dst_row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let src_row = src + (y as isize * src.pixel_stride::<BD>());
+            let src_row = &*src_row.slice::<BD>(src_w);
+            let dst_row = match dst_row.data {
+                PicOrBuf::Pic(pic) => &mut *pic.slice_mut::<BD, _>((dst_row.offset.., ..dst_w)),
+                PicOrBuf::Buf(buf) => &mut *buf.mut_slice_as((dst_row.offset.., ..dst_w)),
+            };
+
+            for dst_x in 0..dst_w {
+                let filter = &dav1d_resize_filter[(mx >> 8) as usize];
+                let samples: [i16; 8] = core::array::from_fn(|tap| {
+                    src_row[iclip(src_x + tap as i32, 0, max) as usize].as_::<i32>() as i16
+                });
+                // SAFETY: `samples` contains exactly eight 16-bit source pixels.
+                let samples = unsafe { _mm_loadu_si128(samples.as_ptr().cast::<__m128i>()) };
+                // SAFETY: The helper consumes exactly eight source/filter lanes.
+                let sum = unsafe { dot_8_i16_sse2(samples, filter) };
+                dst_row[dst_x] = bd.iclip_pixel((-sum + 64) >> 7);
+                mx += dx;
+                src_x += mx >> 14;
+                mx &= 0x3fff;
+            }
+        }
     }
 
     #[inline]
@@ -9880,7 +9938,9 @@ mod sse2 {
 
     #[cfg(test)]
     mod tests {
+        use super::super::{resize, resize_rust};
         use super::*;
+        use crate::include::common::bitdepth::BitDepth8;
 
         fn reference_8tap_8bpc(
             src: &[u8],
@@ -10327,6 +10387,47 @@ mod sse2 {
             }
             assert_eq!(got_dst, expected_dst);
             assert_eq!(got_tmp, expected_tmp);
+        }
+
+        #[test]
+        fn resize_dot_8_sse2_matches_scalar_formula() {
+            let samples = [3i16, 17, 29, 43, 71, 97, 131, 191];
+            for filter in dav1d_resize_filter.0 {
+                // SAFETY: The local source array contains exactly eight i16 samples.
+                let got = unsafe {
+                    let samples = _mm_loadu_si128(samples.as_ptr().cast::<__m128i>());
+                    dot_8_i16_sse2(samples, &filter)
+                };
+                let expected = samples
+                    .into_iter()
+                    .zip(filter)
+                    .map(|(sample, coefficient)| i32::from(sample) * i32::from(coefficient))
+                    .sum::<i32>();
+                assert_eq!(got, expected, "filter={filter:?}");
+            }
+        }
+
+        #[test]
+        fn resize_sse2_matches_scalar() {
+            #[repr(align(64))]
+            struct Aligned([u8; 64]);
+
+            let mut src_pixels = Aligned(core::array::from_fn(|i| (i * 37 + 11) as u8));
+            let mut scalar_pixels = Aligned(core::array::from_fn(|i| (i * 19 + 23) as u8));
+            let mut simd_pixels = Aligned(scalar_pixels.0);
+            let src = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut src_pixels.0, 32);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, 32);
+            let simd = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut simd_pixels.0, 32);
+            let bd = BitDepth8::new(());
+            let src = src.with_offset::<BitDepth8>();
+            let scalar_dst = WithOffset::pic(scalar.with_offset::<BitDepth8>());
+            let simd_dst = WithOffset::pic(simd.with_offset::<BitDepth8>());
+
+            resize_rust(scalar_dst, src, 19, 2, 16, 17_531, 7_319, bd);
+            resize::Fn::new(resize_sse2_erased::<BitDepth8>)
+                .call(simd_dst, src, 19, 2, 16, 17_531, 7_319, bd);
+
+            assert_eq!(scalar_pixels.0, simd_pixels.0);
         }
 
         #[test]
@@ -17629,6 +17730,9 @@ impl Rav1dMCDSPContext {
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
+        }
+        if flags.contains(CpuFlags::SSE2) {
+            self.resize = resize::Fn::new(sse2::resize_sse2_erased::<BD>);
         }
         self
     }
