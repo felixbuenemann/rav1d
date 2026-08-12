@@ -642,19 +642,20 @@ mod neon {
         int16x8_t, uint8x16_t, uint8x8_t, vaddq_s16, vaddq_s32, vaddq_u16, vcombine_s16,
         vcombine_u8, vdup_n_s16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
         vdupq_n_u16, vdupq_n_u8, vget_high_u8, vget_lane_u32, vget_low_u16, vget_low_u8,
-        vld1_lane_u32, vld1_s16, vld1_u8,
+        vld1_dup_u16, vld1_dup_u32, vld1_lane_u16, vld1_lane_u32, vld1_s16, vld1_u8, vld2_dup_u8,
         vld1q_s16, vld1q_u8, vmlal_n_s16, vmlal_s16, vmlal_u8, vmovl_u8, vmull_n_s16,
         vmull_s16, vmull_u8, vmulq_u8, vnegq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16,
-        vqmovun_s16, vqrshrun_n_s16, vreinterpret_s16_u16, vreinterpret_u32_u8,
-        vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_u32_u8, vrshrn_n_u16,
-        vshll_n_u8, vshlq_n_s16, vshrq_n_s32, vshrq_n_u16, vst1_lane_u32, vst1_u8,
-        vst1q_lane_u32, vst1q_u8, vsub_s16, vsub_u8, vsubq_s16, vsubq_u8,
+        vqmovun_s16, vqrshrun_n_s16, vreinterpret_s16_u16, vreinterpret_u16_u8,
+        vreinterpret_u32_u8, vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16,
+        vreinterpretq_u32_u8, vrshrn_n_u16, vshll_n_u8, vshlq_n_s16, vshrq_n_s32,
+        vshrq_n_u16, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u8, vst1q_lane_u32,
+        vst1q_u8, vsub_s16, vsub_u8, vsubq_s16, vsubq_u8, vext_u8, vextq_u8, vzip_u8,
     };
     use std::ffi::c_int;
 
     use super::{
-        DynPixel, FFISafeRav1dPictureDataComponentOffset, COMPINTER_LEN,
-        SCRATCH_INTER_INTRA_BUF_LEN,
+        dav1d_obmc_masks, DynPixel, FFISafeRav1dPictureDataComponentOffset, COMPINTER_LEN,
+        SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN,
     };
 
     /// Direct translation of the AArch64 `avg` macro: load two vectors from
@@ -1266,6 +1267,36 @@ mod neon {
         vrshrn_n_u16::<6>(vmlal_u8(vmull_u8(tmp, mask), dst, inverse_mask))
     }
 
+    /// Direct `umull`/`umlal`/`rshrn` plus `umull2`/`umlal2`/`rshrn2`
+    /// translation for one Q register of pixels.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn blend_16px_neon(
+        tmp: uint8x16_t,
+        dst: uint8x16_t,
+        mask: uint8x16_t,
+        inverse_mask: uint8x16_t,
+    ) -> uint8x16_t {
+        vcombine_u8(
+            unsafe {
+                blend_8px_neon(
+                    vget_low_u8(tmp),
+                    vget_low_u8(dst),
+                    vget_low_u8(mask),
+                    vget_low_u8(inverse_mask),
+                )
+            },
+            unsafe {
+                blend_8px_neon(
+                    vget_high_u8(tmp),
+                    vget_high_u8(dst),
+                    vget_high_u8(mask),
+                    vget_high_u8(inverse_mask),
+                )
+            },
+        )
+    }
+
     /// The 4-pixel assembly path loads and stores two 32-bit rows as the two
     /// lanes of one D register. These helpers express those lane instructions.
     #[inline]
@@ -1469,6 +1500,274 @@ mod neon {
         // SAFETY: forwards the validated dimensions and DSP contract.
         unsafe { blend_8bpc_neon_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize, mask) };
     }
+
+    /// # Safety
+    ///
+    /// Direct translation of `blend_v_8bpc_neon`. The original has dedicated
+    /// 4-, 8-, 16-, and 32-pixel paths. In particular, the narrow paths make
+    /// full vector loads but use their exact partial lane stores; they do not
+    /// fall back to scalar pixels.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn blend_v_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        tmp: &[u8],
+        w: usize,
+        h: usize,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32));
+        assert_eq!(h & 1, 0);
+        let tmp = tmp.as_ptr();
+        let mask = unsafe { dav1d_obmc_masks.0.as_ptr().add(w) };
+        let max = vdupq_n_u8(64);
+
+        #[inline]
+        unsafe fn store_2x3(dst0: *mut u8, dst1: *mut u8, pixels: uint8x8_t) {
+            let words = unsafe { vreinterpret_u16_u8(pixels) };
+            unsafe { vst1_lane_u16::<0>(dst0.cast(), words) };
+            unsafe { vst1_lane_u8::<2>(dst0.add(2), pixels) };
+            unsafe { vst1_lane_u16::<2>(dst1.cast(), words) };
+            unsafe { vst1_lane_u8::<6>(dst1.add(2), pixels) };
+        }
+
+        #[inline]
+        unsafe fn store_6(dst: *mut u8, pixels: uint8x8_t) {
+            unsafe { vst1_lane_u32::<0>(dst.cast(), vreinterpret_u32_u8(pixels)) };
+            unsafe { vst1_lane_u16::<2>(dst.add(4).cast(), vreinterpret_u16_u8(pixels)) };
+        }
+
+        #[inline]
+        unsafe fn store_12(dst: *mut u8, pixels: uint8x16_t) {
+            unsafe { vst1_u8(dst, vget_low_u8(pixels)) };
+            unsafe {
+                vst1_lane_u32::<0>(
+                    dst.add(8).cast(),
+                    vreinterpret_u32_u8(vget_high_u8(pixels)),
+                )
+            };
+        }
+
+        #[inline]
+        unsafe fn store_24(dst: *mut u8, lo: uint8x16_t, hi: uint8x16_t) {
+            unsafe { vst1q_u8(dst, lo) };
+            unsafe { vst1_u8(dst.add(16), vget_low_u8(hi)) };
+        }
+
+        match w {
+            4 => {
+                let weights = vreinterpret_u8_u32(unsafe { vld1_dup_u32(mask.cast()) });
+                let inverse = vsub_u8(vdup_n_u8(64), weights);
+                for y in (0..h).step_by(2) {
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst.offset((y as isize + 1) * dst_stride) };
+                    let pixels = unsafe {
+                        blend_8px_neon(
+                            vld1_u8(tmp.add(y * 4)),
+                            load_2x4_neon(dst0, dst1),
+                            weights,
+                            inverse,
+                        )
+                    };
+                    unsafe { store_2x3(dst0, dst1, pixels) };
+                }
+            }
+            8 => {
+                let weight8 = unsafe { vld1_u8(mask) };
+                let weights = vcombine_u8(weight8, weight8);
+                let inverse = vsubq_u8(max, weights);
+                for y in (0..h).step_by(2) {
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst.offset((y as isize + 1) * dst_stride) };
+                    let pixels = unsafe {
+                        blend_16px_neon(
+                            vld1q_u8(tmp.add(y * 8)),
+                            vcombine_u8(vld1_u8(dst0), vld1_u8(dst1)),
+                            weights,
+                            inverse,
+                        )
+                    };
+                    unsafe { store_6(dst0, vget_low_u8(pixels)) };
+                    unsafe { store_6(dst1, vget_high_u8(pixels)) };
+                }
+            }
+            16 => {
+                let weights = unsafe { vld1q_u8(mask) };
+                let inverse = vsubq_u8(max, weights);
+                for y in (0..h).step_by(2) {
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst.offset((y as isize + 1) * dst_stride) };
+                    let pixels0 = unsafe {
+                        blend_16px_neon(vld1q_u8(tmp.add(y * 16)), vld1q_u8(dst0), weights, inverse)
+                    };
+                    let pixels1 = unsafe {
+                        blend_16px_neon(
+                            vld1q_u8(tmp.add((y + 1) * 16)),
+                            vld1q_u8(dst1),
+                            weights,
+                            inverse,
+                        )
+                    };
+                    unsafe { store_12(dst0, pixels0) };
+                    unsafe { store_12(dst1, pixels1) };
+                }
+            }
+            32 => {
+                let weights0 = unsafe { vld1q_u8(mask) };
+                let weights1 = unsafe { vld1q_u8(mask.add(16)) };
+                let inverse0 = vsubq_u8(max, weights0);
+                let inverse1 = vsubq_u8(max, weights1);
+                for y in (0..h).step_by(2) {
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst.offset((y as isize + 1) * dst_stride) };
+                    let src0 = unsafe { tmp.add(y * 32) };
+                    let src1 = unsafe { src0.add(32) };
+                    let p00 = unsafe { blend_16px_neon(vld1q_u8(src0), vld1q_u8(dst0), weights0, inverse0) };
+                    let p01 = unsafe { blend_16px_neon(vld1q_u8(src0.add(16)), vld1q_u8(dst0.add(16)), weights1, inverse1) };
+                    let p10 = unsafe { blend_16px_neon(vld1q_u8(src1), vld1q_u8(dst1), weights0, inverse0) };
+                    let p11 = unsafe { blend_16px_neon(vld1q_u8(src1.add(16)), vld1q_u8(dst1.add(16)), weights1, inverse1) };
+                    unsafe { store_24(dst0, p00, p01) };
+                    unsafe { store_24(dst1, p10, p11) };
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `blend_v` DSP raw function pointer.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn blend_v_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp: *const [DynPixel; SCRATCH_LAP_LEN],
+        w: i32,
+        h: i32,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        let len = w as usize * h as usize;
+        // SAFETY: guaranteed by the raw DSP contract.
+        let tmp = unsafe { std::slice::from_raw_parts(tmp.cast(), len) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe { blend_v_8bpc_neon_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize) };
+    }
+
+    /// # Safety
+    ///
+    /// Direct translation of `blend_h_8bpc_neon`, including its 2-, 4-, 8-,
+    /// 16-, and 32-byte width schedules. The 32-byte body is repeated for the
+    /// 32/64/128 entry points exactly as in the assembly jump table.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn blend_h_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        tmp: &[u8],
+        w: usize,
+        h: usize,
+    ) {
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        let out_h = h * 3 >> 2;
+        assert_eq!(out_h & 1, 0);
+        let tmp = tmp.as_ptr();
+        let mask = unsafe { dav1d_obmc_masks.0.as_ptr().add(h) };
+
+        for y in (0..out_h).step_by(2) {
+            let pair = unsafe { vld2_dup_u8(mask.add(y)) };
+            let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+            let dst1 = unsafe { dst.offset((y as isize + 1) * dst_stride) };
+            match w {
+                2 => {
+                    let pairs = vreinterpret_u8_u16(unsafe { vld1_dup_u16(mask.add(y).cast()) });
+                    let weights = vzip_u8(pairs, pairs).0;
+                    let inverse = vsub_u8(vdup_n_u8(64), weights);
+                    let dst_pixels = unsafe {
+                        let d = vld1_lane_u16::<0>(dst0.cast(), vdup_n_u16(0));
+                        vreinterpret_u8_u16(vld1_lane_u16::<1>(dst1.cast(), d))
+                    };
+                    let pixels = unsafe {
+                        blend_8px_neon(vreinterpret_u8_u32(vld1_dup_u32(tmp.add(y * 2).cast())), dst_pixels, weights, inverse)
+                    };
+                    let words = vreinterpret_u16_u8(pixels);
+                    unsafe { vst1_lane_u16::<0>(dst0.cast(), words) };
+                    unsafe { vst1_lane_u16::<1>(dst1.cast(), words) };
+                }
+                4 => {
+                    let weights = vext_u8::<4>(pair.0, pair.1);
+                    let inverse = vsub_u8(vdup_n_u8(64), weights);
+                    let pixels = unsafe {
+                        blend_8px_neon(vld1_u8(tmp.add(y * 4)), load_2x4_neon(dst0, dst1), weights, inverse)
+                    };
+                    unsafe { store_2x4_neon(dst0, dst1, pixels) };
+                }
+                8 => {
+                    let weights = vextq_u8::<8>(vcombine_u8(pair.0, pair.0), vcombine_u8(pair.1, pair.1));
+                    let inverse = vsubq_u8(vdupq_n_u8(64), weights);
+                    let pixels = unsafe {
+                        blend_16px_neon(
+                            vld1q_u8(tmp.add(y * 8)),
+                            vcombine_u8(vld1_u8(dst0), vld1_u8(dst1)),
+                            weights,
+                            inverse,
+                        )
+                    };
+                    unsafe { vst1_u8(dst0, vget_low_u8(pixels)) };
+                    unsafe { vst1_u8(dst1, vget_high_u8(pixels)) };
+                }
+                16 => {
+                    let weights0 = vcombine_u8(pair.0, pair.0);
+                    let weights1 = vcombine_u8(pair.1, pair.1);
+                    let pixels0 = unsafe {
+                        blend_16px_neon(vld1q_u8(tmp.add(y * 16)), vld1q_u8(dst0), weights0, vsubq_u8(vdupq_n_u8(64), weights0))
+                    };
+                    let pixels1 = unsafe {
+                        blend_16px_neon(vld1q_u8(tmp.add((y + 1) * 16)), vld1q_u8(dst1), weights1, vsubq_u8(vdupq_n_u8(64), weights1))
+                    };
+                    unsafe { vst1q_u8(dst0, pixels0) };
+                    unsafe { vst1q_u8(dst1, pixels1) };
+                }
+                32 | 64 | 128 => {
+                    let weights0 = vcombine_u8(pair.0, pair.0);
+                    let weights1 = vcombine_u8(pair.1, pair.1);
+                    let inverse0 = vsubq_u8(vdupq_n_u8(64), weights0);
+                    let inverse1 = vsubq_u8(vdupq_n_u8(64), weights1);
+                    for x in (0..w).step_by(32) {
+                        let src0 = unsafe { tmp.add(y * w + x) };
+                        let src1 = unsafe { src0.add(w) };
+                        let p00 = unsafe { blend_16px_neon(vld1q_u8(src0), vld1q_u8(dst0.add(x)), weights0, inverse0) };
+                        let p01 = unsafe { blend_16px_neon(vld1q_u8(src0.add(16)), vld1q_u8(dst0.add(x + 16)), weights0, inverse0) };
+                        let p10 = unsafe { blend_16px_neon(vld1q_u8(src1), vld1q_u8(dst1.add(x)), weights1, inverse1) };
+                        let p11 = unsafe { blend_16px_neon(vld1q_u8(src1.add(16)), vld1q_u8(dst1.add(x + 16)), weights1, inverse1) };
+                        unsafe { vst1q_u8(dst0.add(x), p00) };
+                        unsafe { vst1q_u8(dst0.add(x + 16), p01) };
+                        unsafe { vst1q_u8(dst1.add(x), p10) };
+                        unsafe { vst1q_u8(dst1.add(x + 16), p11) };
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `blend_h` DSP raw function pointer.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn blend_h_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp: *const [DynPixel; SCRATCH_LAP_LEN],
+        w: i32,
+        h: i32,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        let out_h = h as usize * 3 >> 2;
+        // SAFETY: guaranteed by the raw DSP contract.
+        let tmp = unsafe { std::slice::from_raw_parts(tmp.cast(), w as usize * out_h) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe { blend_h_8bpc_neon_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize) };
+    }
 }
 
 #[cfg(all(test, feature = "rust_simd", target_arch = "aarch64"))]
@@ -1620,6 +1919,58 @@ mod neon_tests {
                 )
             };
             assert_eq!(got, expected, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn blend_v_8bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 40;
+        const H: usize = 8;
+        for w in [4, 8, 16, 32] {
+            let dst_w = w * 3 / 4;
+            let tmp = (0..w * H).map(|i| (i * 97) as u8).collect::<Vec<_>>();
+            let mut got = (0..STRIDE * H).map(|i| (i * 43) as u8).collect::<Vec<_>>();
+            let mut expected = got.clone();
+            let mask = &dav1d_obmc_masks.0[w..];
+            for y in 0..H {
+                for x in 0..dst_w {
+                    let m = u32::from(mask[x]);
+                    expected[y * STRIDE + x] = ((u32::from(expected[y * STRIDE + x]) * (64 - m)
+                        + u32::from(tmp[y * w + x]) * m
+                        + 32)
+                        >> 6) as u8;
+                }
+            }
+            // SAFETY: every row has vector-load padding and dst_w logical bytes.
+            unsafe { neon::blend_v_8bpc_neon_inner(got.as_mut_ptr(), STRIDE as isize, &tmp, w, H) };
+            assert_eq!(got, expected, "{w}x{H}");
+        }
+    }
+
+    #[test]
+    fn blend_h_8bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 144;
+        const H: usize = 8;
+        const OUT_H: usize = H * 3 / 4;
+        for w in [2, 4, 8, 16, 32, 64, 128] {
+            let tmp = (0..w * OUT_H).map(|i| (i * 97) as u8).collect::<Vec<_>>();
+            let mut got = (0..STRIDE * OUT_H)
+                .map(|i| (i * 43) as u8)
+                .collect::<Vec<_>>();
+            let mut expected = got.clone();
+            let mask = &dav1d_obmc_masks.0[H..];
+            for y in 0..OUT_H {
+                let m = u32::from(mask[y]);
+                for x in 0..w {
+                    expected[y * STRIDE + x] = ((u32::from(expected[y * STRIDE + x]) * (64 - m)
+                        + u32::from(tmp[y * w + x]) * m
+                        + 32)
+                        >> 6) as u8;
+                }
+            }
+            // SAFETY: every row has the vector padding used by its assembly path.
+            unsafe { neon::blend_h_8bpc_neon_inner(got.as_mut_ptr(), STRIDE as isize, &tmp, w, H) };
+            assert_eq!(got, expected, "{w}x{H}");
         }
     }
 }
@@ -3359,6 +3710,8 @@ impl Rav1dMCDSPContext {
             self.w_avg = w_avg::Fn::new(neon::w_avg_8bpc_neon);
             self.mask = mask::Fn::new(neon::mask_8bpc_neon);
             self.blend = blend::Fn::new(neon::blend_8bpc_neon);
+            self.blend_v = blend_dir::Fn::new(neon::blend_v_8bpc_neon);
+            self.blend_h = blend_dir::Fn::new(neon::blend_h_8bpc_neon);
         }
         self
     }
