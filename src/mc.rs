@@ -782,7 +782,7 @@ fn w_mask_rust<BD: BitDepth>(
                 64,
             ) as u8;
             dst_slice[x] = bd.iclip_pixel(
-                (tmp1[x] as i32 * m as i32 + tmp2[x] as i32 * (64 - m as i32) + rnd) >> sh,
+                ((tmp1[x] as i32 - tmp2[x] as i32) * m as i32 + tmp2[x] as i32 * 64 + rnd) >> sh,
             );
 
             if ss_hor {
@@ -793,7 +793,8 @@ fn w_mask_rust<BD: BitDepth>(
                     64,
                 ) as u8;
                 dst_slice[x] = bd.iclip_pixel(
-                    (tmp1[x] as i32 * n as i32 + tmp2[x] as i32 * (64 - n as i32) + rnd) >> sh,
+                    ((tmp1[x] as i32 - tmp2[x] as i32) * n as i32 + tmp2[x] as i32 * 64 + rnd)
+                        >> sh,
                 );
 
                 mask[x >> 1] = if h & ss_ver as usize != 0 {
