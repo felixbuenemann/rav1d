@@ -10,10 +10,7 @@ use crate::align::{Align16, AlignedVec2};
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
+#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
 use crate::include::common::bitdepth::bd_fn;
 use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel};
 use crate::include::common::intops::iclip;
@@ -288,7 +285,7 @@ enum YUV {
     UV,
 }
 
-fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
+fn loop_filter_sb128<BD: BitDepth, const HV: usize, const YUV: usize>(
     mut dst: Rav1dPictureDataComponentOffset,
     vmask: &[u32; 3],
     mut lvl: WithOffset<&DisjointMut<AlignedVec2<u8>>>,
@@ -296,6 +293,7 @@ fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
     lut: &Align16<Av1FilterLUT>,
     _wh: c_int,
     bd: BD,
+    mut filter: impl FnMut(Rav1dPictureDataComponentOffset, u8, u8, u8, ptrdiff_t, ptrdiff_t, c_int, BD),
 ) {
     let hv = HV::from_repr(HV).unwrap();
     let yuv = YUV::from_repr(YUV).unwrap();
@@ -347,7 +345,7 @@ fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
                     4 + 2 * idx
                 }
             };
-            loop_filter(dst, e, i, h, stridea, strideb, idx, bd);
+            filter(dst, e, i, h, stridea, strideb, idx, bd);
         }
         xy <<= 1;
         dst += 4 * stridea;
@@ -377,7 +375,781 @@ unsafe extern "C" fn loop_filter_sb128_c_erased<BD: BitDepth, const HV: usize, c
     let lvl = unsafe { FFISafe::from_with_offset(lvl) };
     let b4_stride = b4_stride as usize;
     let bd = BD::from_c(bitdepth_max);
-    loop_filter_sb128_rust::<BD, { HV }, { YUV }>(dst, vmask, lvl, b4_stride, lut, wh, bd)
+    loop_filter_sb128::<BD, { HV }, { YUV }>(
+        dst,
+        vmask,
+        lvl,
+        b4_stride,
+        lut,
+        wh,
+        bd,
+        loop_filter::<BD>,
+    )
+}
+
+// The x86 routines operate on four independent pixels along an edge.  SSE2
+// lacks gather/scatter, so the edge loads and stores are scalar, but every
+// filter predicate and every filtering equation below executes in four i32
+// lanes. This is a direct lane-for-lane port of the SSSE3 filter kernel.
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[deny(unsafe_op_in_unsafe_fn)]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cmpgt_epi32,
+        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_srai_epi32,
+        _mm_storeu_si128, _mm_sub_epi32, _mm_xor_si128,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn select(mask: __m128i, yes: __m128i, no: __m128i) -> __m128i {
+        _mm_or_si128(_mm_and_si128(mask, yes), _mm_andnot_si128(mask, no))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn absdiff(a: __m128i, b: __m128i) -> __m128i {
+        let d = _mm_sub_epi32(a, b);
+        let sign = _mm_srai_epi32::<31>(d);
+        _mm_sub_epi32(_mm_xor_si128(d, sign), sign)
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn le(a: __m128i, b: __m128i) -> __m128i {
+        _mm_or_si128(_mm_cmpgt_epi32(b, a), _mm_cmpeq_epi32(a, b))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn min(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { select(_mm_cmpgt_epi32(a, b), b, a) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn max(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { select(_mm_cmpgt_epi32(a, b), a, b) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn clamp(a: __m128i, lo: i32, hi: i32) -> __m128i {
+        unsafe { max(min(a, _mm_set1_epi32(hi)), _mm_set1_epi32(lo)) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum(values: &[__m128i]) -> __m128i {
+        values
+            .iter()
+            .copied()
+            .fold(_mm_setzero_si128(), |sum, value| _mm_add_epi32(sum, value))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn load4<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        stridea: ptrdiff_t,
+        strideb: ptrdiff_t,
+        offset: isize,
+    ) -> __m128i {
+        let values: [i32; 4] = core::array::from_fn(|lane| {
+            let row = dst + lane as isize * stridea;
+            (*((row + strideb * offset).index_mut::<BD>())).as_::<i32>()
+        });
+        unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn store4<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        stridea: ptrdiff_t,
+        strideb: ptrdiff_t,
+        offset: isize,
+        values: __m128i,
+        mask: __m128i,
+        bitdepth_max: BD::Pixel,
+    ) {
+        let old = unsafe { load4::<BD>(dst, stridea, strideb, offset) };
+        let values = unsafe { clamp(values, 0, bitdepth_max.as_::<i32>()) };
+        let values = unsafe { select(mask, values, old) };
+        let mut values_out = [0i32; 4];
+        unsafe { _mm_storeu_si128(values_out.as_mut_ptr().cast(), values) };
+        for (lane, value) in values_out.into_iter().enumerate() {
+            let row = dst + lane as isize * stridea;
+            *((row + strideb * offset).index_mut::<BD>()) = value.as_::<BD::Pixel>();
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    #[allow(unused_unsafe)] // One block covers the complete data-parallel filter pipeline.
+    pub(super) unsafe fn loop_filter4_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        e: u8,
+        i: u8,
+        h: u8,
+        stridea: ptrdiff_t,
+        strideb: ptrdiff_t,
+        wd: c_int,
+        bd: BD,
+    ) {
+        let scale = 1i32 << (bd.bitdepth() - 8);
+        let p0 = unsafe { load4::<BD>(dst, stridea, strideb, -1) };
+        let p1 = unsafe { load4::<BD>(dst, stridea, strideb, -2) };
+        let q0 = unsafe { load4::<BD>(dst, stridea, strideb, 0) };
+        let q1 = unsafe { load4::<BD>(dst, stridea, strideb, 1) };
+        let p2 = if wd > 4 {
+            unsafe { load4::<BD>(dst, stridea, strideb, -3) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let q2 = if wd > 4 {
+            unsafe { load4::<BD>(dst, stridea, strideb, 2) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let p3 = if wd > 6 {
+            unsafe { load4::<BD>(dst, stridea, strideb, -4) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let q3 = if wd > 6 {
+            unsafe { load4::<BD>(dst, stridea, strideb, 3) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let p4 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, -5) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let p5 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, -6) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let p6 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, -7) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let q4 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, 4) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let q5 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, 5) }
+        } else {
+            _mm_setzero_si128()
+        };
+        let q6 = if wd >= 16 {
+            unsafe { load4::<BD>(dst, stridea, strideb, 6) }
+        } else {
+            _mm_setzero_si128()
+        };
+
+        // All subsequent pixel arithmetic is the four-lane SSE2 filter.
+        unsafe {
+            let i = _mm_set1_epi32(i as i32 * scale);
+            let e = _mm_set1_epi32(e as i32 * scale);
+            let h = _mm_set1_epi32(h as i32 * scale);
+            let one = _mm_set1_epi32(1);
+            let mut fm = unsafe { _mm_and_si128(le(absdiff(p1, p0), i), le(absdiff(q1, q0), i)) };
+            let edge = _mm_add_epi32(
+                _mm_add_epi32(absdiff(p0, q0), absdiff(p0, q0)),
+                _mm_srai_epi32::<1>(absdiff(p1, q1)),
+            );
+            fm = _mm_and_si128(fm, unsafe { le(edge, e) });
+            if wd > 4 {
+                fm = _mm_and_si128(
+                    fm,
+                    _mm_and_si128(le(absdiff(p2, p1), i), le(absdiff(q2, q1), i)),
+                );
+            }
+            if wd > 6 {
+                fm = _mm_and_si128(
+                    fm,
+                    _mm_and_si128(le(absdiff(p3, p2), i), le(absdiff(q3, q2), i)),
+                );
+            }
+
+            let flat_inner = if wd >= 6 {
+                let mut flat = _mm_and_si128(
+                    _mm_and_si128(le(absdiff(p2, p0), one), le(absdiff(p1, p0), one)),
+                    _mm_and_si128(le(absdiff(q1, q0), one), le(absdiff(q2, q0), one)),
+                );
+                if wd >= 8 {
+                    flat = _mm_and_si128(
+                        flat,
+                        _mm_and_si128(le(absdiff(p3, p0), one), le(absdiff(q3, q0), one)),
+                    );
+                }
+                flat
+            } else {
+                _mm_setzero_si128()
+            };
+            let flat_outer = if wd >= 16 {
+                _mm_and_si128(
+                    _mm_and_si128(le(absdiff(p6, p0), one), le(absdiff(p5, p0), one)),
+                    _mm_and_si128(
+                        _mm_and_si128(le(absdiff(p4, p0), one), le(absdiff(q4, q0), one)),
+                        _mm_and_si128(le(absdiff(q5, q0), one), le(absdiff(q6, q0), one)),
+                    ),
+                )
+            } else {
+                _mm_setzero_si128()
+            };
+            let mask16 = if wd >= 16 {
+                _mm_and_si128(fm, _mm_and_si128(flat_inner, flat_outer))
+            } else {
+                _mm_setzero_si128()
+            };
+            let mask8 = if wd >= 8 {
+                _mm_andnot_si128(mask16, _mm_and_si128(fm, flat_inner))
+            } else {
+                _mm_setzero_si128()
+            };
+            let mask6 = if wd == 6 {
+                _mm_and_si128(fm, flat_inner)
+            } else {
+                _mm_setzero_si128()
+            };
+            let simple = _mm_andnot_si128(_mm_or_si128(_mm_or_si128(mask16, mask8), mask6), fm);
+
+            let r8 = |values: &[__m128i]| unsafe {
+                _mm_srai_epi32::<3>(_mm_add_epi32(sum(values), _mm_set1_epi32(4)))
+            };
+            let r16 = |values: &[__m128i]| unsafe {
+                _mm_srai_epi32::<4>(_mm_add_epi32(sum(values), _mm_set1_epi32(8)))
+            };
+            if wd >= 16 {
+                unsafe {
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -6,
+                        r16(&[
+                            p6, p6, p6, p6, p6, p6, p6, p5, p5, p4, p4, p3, p2, p1, p0, q0,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -5,
+                        r16(&[
+                            p6, p6, p6, p6, p6, p5, p5, p4, p4, p3, p3, p2, p1, p0, q0, q1,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -4,
+                        r16(&[
+                            p6, p6, p6, p6, p5, p4, p4, p3, p3, p2, p2, p1, p0, q0, q1, q2,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -3,
+                        r16(&[
+                            p6, p6, p6, p5, p4, p3, p3, p2, p2, p1, p1, p0, q0, q1, q2, q3,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -2,
+                        r16(&[
+                            p6, p6, p5, p4, p3, p2, p2, p1, p1, p0, p0, q0, q1, q2, q3, q4,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -1,
+                        r16(&[
+                            p6, p5, p4, p3, p2, p1, p1, p0, p0, q0, q0, q1, q2, q3, q4, q5,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        0,
+                        r16(&[
+                            p5, p4, p3, p2, p1, p0, p0, q0, q0, q1, q1, q2, q3, q4, q5, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        1,
+                        r16(&[
+                            p4, p3, p2, p1, p0, q0, q1, q1, q2, q2, q3, q4, q5, q6, q6, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        2,
+                        r16(&[
+                            p3, p2, p1, p0, q0, q1, q2, q2, q3, q3, q4, q5, q6, q6, q6, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        3,
+                        r16(&[
+                            p2, p1, p0, q0, q1, q2, q3, q3, q4, q4, q5, q6, q6, q6, q6, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        4,
+                        r16(&[
+                            p1, p0, q0, q1, q2, q3, q4, q4, q5, q5, q6, q6, q6, q6, q6, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        5,
+                        r16(&[
+                            p0, q0, q1, q2, q3, q4, q5, q5, q6, q6, q6, q6, q6, q6, q6, q6,
+                        ]),
+                        mask16,
+                        bd.bitdepth_max(),
+                    );
+                }
+            }
+            if wd >= 8 {
+                unsafe {
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -3,
+                        r8(&[p3, p3, p3, p2, p2, p1, p0, q0]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -2,
+                        r8(&[p3, p3, p2, p1, p1, p0, q0, q1]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -1,
+                        r8(&[p3, p2, p1, p0, p0, q0, q1, q2]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        0,
+                        r8(&[p2, p1, p0, q0, q0, q1, q2, q3]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        1,
+                        r8(&[p1, p0, q0, q1, q1, q2, q3, q3]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        2,
+                        r8(&[p0, q0, q1, q2, q2, q3, q3, q3]),
+                        mask8,
+                        bd.bitdepth_max(),
+                    );
+                }
+            }
+            if wd == 6 {
+                unsafe {
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -2,
+                        r8(&[p2, p2, p2, p1, p1, p0, p0, q0]),
+                        mask6,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        -1,
+                        r8(&[p2, p1, p1, p0, p0, q0, q0, q1]),
+                        mask6,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        0,
+                        r8(&[p1, p0, p0, q0, q0, q1, q1, q2]),
+                        mask6,
+                        bd.bitdepth_max(),
+                    );
+                    store4::<BD>(
+                        dst,
+                        stridea,
+                        strideb,
+                        1,
+                        r8(&[p0, q0, q0, q1, q1, q2, q2, q2]),
+                        mask6,
+                        bd.bitdepth_max(),
+                    );
+                }
+            }
+
+            let hev = _mm_or_si128(
+                _mm_cmpgt_epi32(absdiff(p1, p0), h),
+                _mm_cmpgt_epi32(absdiff(q1, q0), h),
+            );
+            let clip_limit = 128 * scale - 1;
+            let edge_delta = _mm_sub_epi32(q0, p0);
+            let f_hev = unsafe {
+                clamp(
+                    _mm_add_epi32(_mm_add_epi32(edge_delta, edge_delta), edge_delta),
+                    -128 * scale,
+                    clip_limit,
+                )
+            };
+            let f_hev = unsafe {
+                clamp(
+                    _mm_add_epi32(f_hev, _mm_sub_epi32(p1, q1)),
+                    -128 * scale,
+                    clip_limit,
+                )
+            };
+            let f_nohev = unsafe {
+                clamp(
+                    _mm_add_epi32(_mm_add_epi32(edge_delta, edge_delta), edge_delta),
+                    -128 * scale,
+                    clip_limit,
+                )
+            };
+            let f1_hev = _mm_srai_epi32::<3>(unsafe {
+                min(
+                    _mm_add_epi32(f_hev, _mm_set1_epi32(4)),
+                    _mm_set1_epi32(clip_limit),
+                )
+            });
+            let f2_hev = _mm_srai_epi32::<3>(unsafe {
+                min(
+                    _mm_add_epi32(f_hev, _mm_set1_epi32(3)),
+                    _mm_set1_epi32(clip_limit),
+                )
+            });
+            let f1_nohev = _mm_srai_epi32::<3>(unsafe {
+                min(
+                    _mm_add_epi32(f_nohev, _mm_set1_epi32(4)),
+                    _mm_set1_epi32(clip_limit),
+                )
+            });
+            let f2_nohev = _mm_srai_epi32::<3>(unsafe {
+                min(
+                    _mm_add_epi32(f_nohev, _mm_set1_epi32(3)),
+                    _mm_set1_epi32(clip_limit),
+                )
+            });
+            let p0_simple =
+                unsafe { select(hev, _mm_add_epi32(p0, f2_hev), _mm_add_epi32(p0, f2_nohev)) };
+            let q0_simple =
+                unsafe { select(hev, _mm_sub_epi32(q0, f1_hev), _mm_sub_epi32(q0, f1_nohev)) };
+            let f_half = _mm_srai_epi32::<1>(_mm_add_epi32(f1_nohev, _mm_set1_epi32(1)));
+            unsafe {
+                store4::<BD>(
+                    dst,
+                    stridea,
+                    strideb,
+                    -1,
+                    p0_simple,
+                    simple,
+                    bd.bitdepth_max(),
+                );
+                store4::<BD>(
+                    dst,
+                    stridea,
+                    strideb,
+                    0,
+                    q0_simple,
+                    simple,
+                    bd.bitdepth_max(),
+                );
+                let no_hev_simple = _mm_andnot_si128(hev, simple);
+                store4::<BD>(
+                    dst,
+                    stridea,
+                    strideb,
+                    -2,
+                    _mm_add_epi32(p1, f_half),
+                    no_hev_simple,
+                    bd.bitdepth_max(),
+                );
+                store4::<BD>(
+                    dst,
+                    stridea,
+                    strideb,
+                    1,
+                    _mm_sub_epi32(q1, f_half),
+                    no_hev_simple,
+                    bd.bitdepth_max(),
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::include::common::bitdepth::BitDepth8;
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        const STRIDE: usize = 32;
+        const EXTENT: usize = STRIDE * STRIDE;
+
+        #[repr(align(64))]
+        struct Aligned([u8; EXTENT]);
+
+        #[repr(align(64))]
+        struct Aligned16([u16; EXTENT]);
+
+        fn set_edge(buf: &mut [u8; EXTENT], horizontal: bool, values: [[u8; 14]; 4]) {
+            for lane in 0..4 {
+                for (sample, value) in (-7isize..=6).zip(values[lane]) {
+                    let (x, y) = if horizontal {
+                        ((8isize + sample) as usize, 8 + lane)
+                    } else {
+                        (8 + lane, (8isize + sample) as usize)
+                    };
+                    buf[y * STRIDE + x] = value;
+                }
+            }
+        }
+
+        #[test]
+        fn loopfilter_sse2_matches_scalar_for_all_widths_and_orientations() {
+            if !is_x86_feature_detected!("sse2") {
+                return;
+            }
+            let profiles = [
+                [100; 14],
+                [
+                    97, 98, 99, 100, 100, 101, 102, 104, 105, 106, 107, 108, 109, 110,
+                ],
+                [
+                    92, 94, 96, 98, 100, 100, 100, 108, 110, 110, 110, 112, 114, 116,
+                ],
+                [
+                    99, 100, 99, 100, 101, 100, 100, 101, 100, 101, 100, 101, 100, 101,
+                ],
+            ];
+            for horizontal in [false, true] {
+                for wd in [4, 6, 8, 16] {
+                    for (profile, values) in profiles.into_iter().enumerate() {
+                        let mut scalar = Aligned([128; EXTENT]);
+                        let mut simd = Aligned(scalar.0);
+                        set_edge(&mut scalar.0, horizontal, [values; 4]);
+                        set_edge(&mut simd.0, horizontal, [values; 4]);
+                        let scalar_picture =
+                            Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar.0, STRIDE);
+                        let scalar_dst =
+                            scalar_picture.with_offset::<BitDepth8>() + (8 * STRIDE + 8) as isize;
+                        let simd_picture =
+                            Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut simd.0, STRIDE);
+                        let simd_dst =
+                            simd_picture.with_offset::<BitDepth8>() + (8 * STRIDE + 8) as isize;
+                        let bd = BitDepth8::new(());
+                        let (stridea, strideb) = if horizontal {
+                            (STRIDE as isize, 1)
+                        } else {
+                            (1, STRIDE as isize)
+                        };
+                        super::super::loop_filter(scalar_dst, 40, 10, 4, stridea, strideb, wd, bd);
+                        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                        unsafe { loop_filter4_sse2(simd_dst, 40, 10, 4, stridea, strideb, wd, bd) };
+                        assert_eq!(
+                            simd.0, scalar.0,
+                            "horizontal={horizontal}, wd={wd}, profile={profile}"
+                        );
+                    }
+                    for seed in 0..32i32 {
+                        let values = core::array::from_fn(|lane| {
+                            core::array::from_fn(|sample| {
+                                let wave = (seed * 17 + lane as i32 * 11 + sample as i32 * 7) % 13;
+                                (100 + (sample as i32 - 7) * 2 + wave - 6) as u8
+                            })
+                        });
+                        let mut scalar = Aligned([128; EXTENT]);
+                        let mut simd = Aligned(scalar.0);
+                        set_edge(&mut scalar.0, horizontal, values);
+                        set_edge(&mut simd.0, horizontal, values);
+                        let scalar_picture =
+                            Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar.0, STRIDE);
+                        let scalar_dst =
+                            scalar_picture.with_offset::<BitDepth8>() + (8 * STRIDE + 8) as isize;
+                        let simd_picture =
+                            Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut simd.0, STRIDE);
+                        let simd_dst =
+                            simd_picture.with_offset::<BitDepth8>() + (8 * STRIDE + 8) as isize;
+                        let bd = BitDepth8::new(());
+                        let (stridea, strideb) = if horizontal {
+                            (STRIDE as isize, 1)
+                        } else {
+                            (1, STRIDE as isize)
+                        };
+                        super::super::loop_filter(scalar_dst, 48, 16, 4, stridea, strideb, wd, bd);
+                        // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                        unsafe { loop_filter4_sse2(simd_dst, 48, 16, 4, stridea, strideb, wd, bd) };
+                        assert_eq!(
+                            simd.0, scalar.0,
+                            "horizontal={horizontal}, wd={wd}, seed={seed}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn loopfilter_sse2_16bpc_matches_scalar() {
+            use crate::include::common::bitdepth::BitDepth16;
+
+            if !is_x86_feature_detected!("sse2") {
+                return;
+            }
+            for horizontal in [false, true] {
+                for wd in [4, 6, 8, 16] {
+                    let values: [[u16; 14]; 4] = core::array::from_fn(|lane| {
+                        core::array::from_fn(|sample| {
+                            (400 + (sample as i32 - 7) * 9 + lane as i32 * 3) as u16
+                        })
+                    });
+                    let mut scalar = Aligned16([512; EXTENT]);
+                    let mut simd = Aligned16(scalar.0);
+                    for lane in 0..4 {
+                        for (sample, value) in (-7isize..=6).zip(values[lane]) {
+                            let (x, y) = if horizontal {
+                                ((8isize + sample) as usize, 8 + lane)
+                            } else {
+                                (8 + lane, (8isize + sample) as usize)
+                            };
+                            scalar.0[y * STRIDE + x] = value;
+                            simd.0[y * STRIDE + x] = value;
+                        }
+                    }
+                    let scalar_picture =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar.0, STRIDE);
+                    let scalar_dst =
+                        scalar_picture.with_offset::<BitDepth16>() + (8 * STRIDE + 8) as isize;
+                    let simd_picture =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut simd.0, STRIDE);
+                    let simd_dst =
+                        simd_picture.with_offset::<BitDepth16>() + (8 * STRIDE + 8) as isize;
+                    let bd = BitDepth16::new(1023);
+                    let (stridea, strideb) = if horizontal {
+                        (STRIDE as isize, 1)
+                    } else {
+                        (1, STRIDE as isize)
+                    };
+                    super::super::loop_filter(scalar_dst, 48, 16, 4, stridea, strideb, wd, bd);
+                    // SAFETY: Runtime feature detection establishes the SSE2 requirement.
+                    unsafe { loop_filter4_sse2(simd_dst, 48, 16, 4, stridea, strideb, wd, bd) };
+                    assert_eq!(simd.0, scalar.0, "horizontal={horizontal}, wd={wd}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe extern "C" fn loop_filter_sb128_sse2_erased<
+    BD: BitDepth,
+    const HV: usize,
+    const YUV: usize,
+>(
+    _dst_ptr: *mut DynPixel,
+    _stride: ptrdiff_t,
+    vmask: &[u32; 3],
+    _lvl_ptr: *const [u8; 4],
+    b4_stride: isize,
+    lut: &Align16<Av1FilterLUT>,
+    wh: c_int,
+    bitdepth_max: c_int,
+    dst: FFISafeRav1dPictureDataComponentOffset,
+    lvl: WithOffset<*const FFISafe<DisjointMut<AlignedVec2<u8>>>>,
+) {
+    // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `loopfilter_sb::Fn::call`.
+    let dst = unsafe { FFISafe::from_with_offset(dst) };
+    // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `loopfilter_sb::Fn::call`.
+    let lvl = unsafe { FFISafe::from_with_offset(lvl) };
+    let bd = BD::from_c(bitdepth_max);
+    loop_filter_sb128::<BD, { HV }, { YUV }>(
+        dst,
+        vmask,
+        lvl,
+        b4_stride as usize,
+        lut,
+        wh,
+        bd,
+        |dst, e, i, h, stridea, strideb, wd, bd| {
+            // SAFETY: this erased entry point is only installed after SSE2 feature detection.
+            unsafe { sse2::loop_filter4_sse2(dst, e, i, h, stridea, strideb, wd, bd) }
+        },
+    );
 }
 
 impl Rav1dLoopFilterDSPContext {
@@ -398,46 +1170,6 @@ impl Rav1dLoopFilterDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-    #[inline(always)]
-    const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
-        if !flags.contains(CpuFlags::SSSE3) {
-            return self;
-        }
-
-        self.loop_filter_sb.y.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_y, ssse3);
-        self.loop_filter_sb.y.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_y, ssse3);
-        self.loop_filter_sb.uv.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, ssse3);
-        self.loop_filter_sb.uv.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, ssse3);
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.loop_filter_sb.y.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_y, avx2);
-            self.loop_filter_sb.y.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_y, avx2);
-            self.loop_filter_sb.uv.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, avx2);
-            self.loop_filter_sb.uv.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, avx2);
-
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.loop_filter_sb.y.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_y, avx512icl);
-            self.loop_filter_sb.uv.v = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_v_sb_uv, avx512icl);
-
-            if !flags.contains(CpuFlags::SLOW_GATHER) {
-                self.loop_filter_sb.y.h = bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_y, avx512icl);
-                self.loop_filter_sb.uv.h =
-                    bd_fn!(loopfilter_sb::decl_fn, BD, lpf_h_sb_uv, avx512icl);
-            }
-        }
-
-        self
-    }
-
     #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
     #[inline(always)]
     const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
@@ -453,14 +1185,36 @@ impl Rav1dLoopFilterDSPContext {
         self
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    const fn init_x86_sse2<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if !flags.contains(CpuFlags::SSE2) {
+            return self;
+        }
+
+        self.loop_filter_sb.y.h = loopfilter_sb::Fn::new(
+            loop_filter_sb128_sse2_erased::<BD, { HV::H as usize }, { YUV::Y as usize }>,
+        );
+        self.loop_filter_sb.y.v = loopfilter_sb::Fn::new(
+            loop_filter_sb128_sse2_erased::<BD, { HV::V as usize }, { YUV::Y as usize }>,
+        );
+        self.loop_filter_sb.uv.h = loopfilter_sb::Fn::new(
+            loop_filter_sb128_sse2_erased::<BD, { HV::H as usize }, { YUV::UV as usize }>,
+        );
+        self.loop_filter_sb.uv.v = loopfilter_sb::Fn::new(
+            loop_filter_sb128_sse2_erased::<BD, { HV::V as usize }, { YUV::UV as usize }>,
+        );
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
+        #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+        {
+            return self.init_x86_sse2::<BD>(flags);
+        }
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                return self.init_x86::<BD>(flags);
-            }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 return self.init_arm::<BD>(flags);
