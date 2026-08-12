@@ -332,9 +332,11 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 mod sse2 {
     use std::arch::x86_64::{
-        __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_set1_epi32, _mm_slli_epi32, _mm_srai_epi32,
-        _mm_storeu_si128, _mm_sub_epi32, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-        _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_loadl_epi64, _mm_loadu_si128, _mm_max_epi16,
+        _mm_min_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
+        _mm_slli_epi32, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi32,
+        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+        _mm_unpacklo_epi8,
     };
 
     use super::*;
@@ -383,6 +385,103 @@ mod sse2 {
             }
             32 => _mm_slli_epi32::<2>(values),
             _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn add_dc_8bpc_sse2<const W: usize, const H: usize>(
+        dst: Rav1dPictureDataComponentOffset,
+        dc_value: i32,
+    ) {
+        let dc = _mm_set1_epi16(dc_value as i16);
+        let zero = _mm_setzero_si128();
+        let max = _mm_set1_epi16(255);
+        for y in 0..H {
+            let row = dst + (y as isize * dst.stride());
+            let row = row.as_mut_ptr::<crate::include::common::bitdepth::BitDepth8>();
+            let mut x = 0;
+            while x + 8 <= W {
+                // SAFETY: The 8-bit transform row has eight readable and writable pixels.
+                let pixels = unsafe { _mm_loadl_epi64(row.add(x).cast::<__m128i>()) };
+                let pixels = _mm_unpacklo_epi8(pixels, zero);
+                let pixels = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(pixels, dc), zero), max);
+                let pixels = _mm_packus_epi16(pixels, zero);
+                // SAFETY: The 8-bit transform row has eight writable pixels.
+                unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), pixels) };
+                x += 8;
+            }
+            while x < W {
+                // SAFETY: `x < W` is a row-local destination store.
+                unsafe {
+                    row.add(x)
+                        .write((i32::from(*row.add(x)) + dc_value).clamp(0, 255) as u8)
+                };
+                x += 1;
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_sse2_erased<
+        const W: usize,
+        const H: usize,
+        BD: BitDepth,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `fn itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let bd = BD::from_c(bitdepth_max);
+        if eob >= 1 || BD::BITDEPTH != 8 {
+            inv_txfm_add_rust::<W, H, DCT_DCT, BD>(dst, coeff, eob, bd);
+            return;
+        }
+
+        let shift = match (W, H) {
+            (4, 4) | (4, 8) | (8, 4) => 0,
+            (4, 16) | (8, 8) | (8, 16) | (16, 4) | (16, 8) | (16, 32) | (32, 16) => 1,
+            (8, 32)
+            | (16, 16)
+            | (32, 8)
+            | (32, 32)
+            | (16, 64)
+            | (32, 64)
+            | (64, 16)
+            | (64, 32)
+            | (64, 64) => 2,
+            _ => unreachable!(),
+        };
+        let mut dc = coeff[0].as_::<i32>();
+        coeff[0] = 0.into();
+        if W * 2 == H || H * 2 == W {
+            dc = dc * 181 + 128 >> 8;
+        }
+        dc = dc * 181 + 128 >> 8;
+        dc = dc + ((1 << shift) >> 1) >> shift;
+        dc = dc * 181 + 128 + 2048 >> 12;
+        if (-32768..=32512).contains(&dc) {
+            // SAFETY: This branch is restricted to the 8-bit pixel representation.
+            unsafe { add_dc_8bpc_sse2::<W, H>(dst, dc) };
+        } else {
+            for y in 0..H {
+                let row = dst + (y as isize * dst.pixel_stride::<BD>());
+                let row = &mut *row.slice_mut::<BD>(W);
+                for pixel in row {
+                    *pixel = bd.iclip_pixel((*pixel).as_::<i32>() + dc);
+                }
+            }
         }
     }
 
@@ -1151,6 +1250,13 @@ impl Rav1dInvTxfmDSPContext {
                         itxfm::Fn::new(sse2::inv_txfm_add_idtx_sse2_erased::<$w, $h, BD>);
                 }};
             }
+            macro_rules! assign_dct_dct {
+                ($w:literal, $h:literal) => {{
+                    let tx = TxfmSize::from_wh($w, $h) as usize;
+                    self.itxfm_add[tx][DCT_DCT as usize] =
+                        itxfm::Fn::new(sse2::inv_txfm_add_dct_dct_sse2_erased::<$w, $h, BD>);
+                }};
+            }
 
             let tx = TxfmSize::S4x4 as usize;
             self.itxfm_add[tx][WHT_WHT as usize] =
@@ -1169,6 +1275,25 @@ impl Rav1dInvTxfmDSPContext {
             assign_idtx!(32, 8);
             assign_idtx!(32, 16);
             assign_idtx!(32, 32);
+            assign_dct_dct!(4, 4);
+            assign_dct_dct!(4, 8);
+            assign_dct_dct!(4, 16);
+            assign_dct_dct!(8, 4);
+            assign_dct_dct!(8, 8);
+            assign_dct_dct!(8, 16);
+            assign_dct_dct!(8, 32);
+            assign_dct_dct!(16, 4);
+            assign_dct_dct!(16, 8);
+            assign_dct_dct!(16, 16);
+            assign_dct_dct!(16, 32);
+            assign_dct_dct!(16, 64);
+            assign_dct_dct!(32, 8);
+            assign_dct_dct!(32, 16);
+            assign_dct_dct!(32, 32);
+            assign_dct_dct!(32, 64);
+            assign_dct_dct!(64, 16);
+            assign_dct_dct!(64, 32);
+            assign_dct_dct!(64, 64);
         }
         self
     }
