@@ -1744,12 +1744,21 @@ fn splat_mv_rust<'a>(rr: impl Iterator<Item = &'a mut [RefMvsBlock]>, rmv: &Alig
 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 mod sse2 {
     use std::arch::x86_64::{
-        __m128i, _mm_load_si128, _mm_shuffle_epi32, _mm_storel_epi64, _mm_storeu_si128,
-        _mm_storeu_si32,
+        __m128i, _mm_add_epi32, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi16, _mm_cmpgt_epi8,
+        _mm_cvtepi16_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_insert_epi8, _mm_loadl_epi64,
+        _mm_load_si128, _mm_max_epi32, _mm_min_epi32, _mm_mullo_epi32, _mm_or_si128,
+        _mm_set1_epi32, _mm_set1_epi8,
+        _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srai_epi32, _mm_srli_epi16,
+        _mm_shuffle_epi32, _mm_srli_epi32, _mm_srli_si128, _mm_storel_epi64, _mm_storeu_si128,
+        _mm_storeu_si32, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_epi8, _mm_unpacklo_epi64,
+        _mm_xor_si128,
     };
     use std::ptr;
 
-    use super::{Align16, RefMvsBlock};
+    use super::{
+        cmp, Align16, AlignedVec64, AsmRefMvsFrame, DisjointMut, DisjointMutArcSlice, FFISafe, Mv,
+        RefMvsBlock, RefMvsTemporalBlock,
+    };
 
     /// # Safety
     ///
@@ -1800,6 +1809,483 @@ mod sse2 {
             }
         }
     }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn repeat_temporal_block(block: __m128i, offset: i8) -> __m128i {
+        _mm_shuffle_epi8(
+            block,
+            _mm_setr_epi8(
+                offset % 5,
+                (offset + 1) % 5,
+                (offset + 2) % 5,
+                (offset + 3) % 5,
+                (offset + 4) % 5,
+                offset % 5,
+                (offset + 1) % 5,
+                (offset + 2) % 5,
+                (offset + 3) % 5,
+                (offset + 4) % 5,
+                offset % 5,
+                (offset + 1) % 5,
+                (offset + 2) % 5,
+                (offset + 3) % 5,
+                (offset + 4) % 5,
+                offset % 5,
+            ),
+        )
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn write_temporal_blocks(dst: *mut u8, block: __m128i, count: usize) {
+        let block0 = unsafe { repeat_temporal_block(block, 0) };
+        match count {
+            1 => {
+                // SAFETY: One temporal block occupies exactly five bytes.
+                unsafe {
+                    dst.cast::<u32>()
+                        .write_unaligned(_mm_cvtsi128_si32(block0) as u32);
+                    dst.add(4)
+                        .write(_mm_cvtsi128_si32(_mm_srli_si128::<4>(block0)) as u8);
+                }
+            }
+            2 => {
+                // SAFETY: Two temporal blocks occupy exactly ten bytes.
+                unsafe {
+                    _mm_storel_epi64(dst.cast::<__m128i>(), block0);
+                    dst.add(8)
+                        .cast::<u16>()
+                        .write_unaligned(_mm_cvtsi128_si32(repeat_temporal_block(block, 3)) as u16);
+                }
+            }
+            4 => {
+                // SAFETY: Four temporal blocks occupy exactly twenty bytes.
+                unsafe {
+                    _mm_storeu_si128(dst.cast::<__m128i>(), block0);
+                    dst.add(16)
+                        .cast::<u32>()
+                        .write_unaligned(_mm_cvtsi128_si32(repeat_temporal_block(block, 1)) as u32);
+                }
+            }
+            8 => {
+                // SAFETY: Eight temporal blocks occupy exactly forty bytes.
+                unsafe {
+                    _mm_storeu_si128(dst.cast::<__m128i>(), block0);
+                    _mm_storeu_si128(
+                        dst.add(16).cast::<__m128i>(),
+                        repeat_temporal_block(block, 1),
+                    );
+                    _mm_storel_epi64(
+                        dst.add(32).cast::<__m128i>(),
+                        repeat_temporal_block(block, 2),
+                    );
+                }
+            }
+            16 => {
+                // SAFETY: Sixteen temporal blocks occupy exactly eighty bytes.
+                unsafe {
+                    _mm_storeu_si128(dst.cast::<__m128i>(), block0);
+                    _mm_storeu_si128(
+                        dst.add(16).cast::<__m128i>(),
+                        repeat_temporal_block(block, 1),
+                    );
+                    _mm_storeu_si128(
+                        dst.add(32).cast::<__m128i>(),
+                        repeat_temporal_block(block, 2),
+                    );
+                    _mm_storeu_si128(
+                        dst.add(48).cast::<__m128i>(),
+                        repeat_temporal_block(block, 3),
+                    );
+                    _mm_storeu_si128(
+                        dst.add(64).cast::<__m128i>(),
+                        repeat_temporal_block(block, 4),
+                    );
+                }
+            }
+            _ => unreachable!("AV1 temporal MV blocks are 1, 2, 4, 8, or 16 units wide"),
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn mv_projection_sse41(mv: Mv, num: i32, den: i32) -> __m128i {
+        const DIV_MULT: [i32; 32] = [
+            0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
+            1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+        ];
+        debug_assert!((1..32).contains(&den));
+        debug_assert!((-31..32).contains(&num));
+
+        // `pmovsxwd` followed by `pmulld` matches the SSE4.1 assembly kernel. The
+        // saved temporal MVs have already been restricted to +/-4095, so this
+        // product is representable in i32.
+        let mv = _mm_cvtepi16_epi32(_mm_cvtsi32_si128(unsafe {
+            ptr::read_unaligned(ptr::from_ref(&mv).cast::<i32>())
+        }));
+        let product = _mm_mullo_epi32(mv, _mm_set1_epi32(num * DIV_MULT[den as usize]));
+        let rounded = _mm_srai_epi32::<14>(_mm_add_epi32(
+            _mm_add_epi32(product, _mm_srai_epi32::<31>(product)),
+            _mm_set1_epi32(8192),
+        ));
+        _mm_min_epi32(
+            _mm_max_epi32(rounded, _mm_set1_epi32(-16_383)),
+            _mm_set1_epi32(16_383),
+        )
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn projection_delta_sse41(offset: __m128i, ref_sign: i32) -> __m128i {
+        let sign = _mm_srai_epi32::<31>(offset);
+        let abs = _mm_sub_epi32(_mm_xor_si128(offset, sign), sign);
+        let magnitude = _mm_srli_epi32::<6>(abs);
+        let output_sign = _mm_srai_epi32::<31>(_mm_xor_si128(offset, _mm_set1_epi32(ref_sign)));
+        _mm_sub_epi32(_mm_xor_si128(magnitude, output_sign), output_sign)
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    unsafe fn fill_invalid_temporal_blocks(dst: *mut u8, count: usize) {
+        let invalid = _mm_setr_epi8(0, -128, 0, -128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut dst = dst;
+        let mut remaining = count;
+        while remaining != 0 {
+            let width = if remaining >= 16 {
+                16
+            } else if remaining >= 8 {
+                8
+            } else if remaining >= 4 {
+                4
+            } else if remaining >= 2 {
+                2
+            } else {
+                1
+            };
+            // SAFETY: Each iteration writes exactly `width` remaining blocks.
+            unsafe { write_temporal_blocks(dst, invalid, width) };
+            // SAFETY: `width` blocks occupy exactly `width * 5` bytes.
+            dst = unsafe { dst.add(width * 5) };
+            remaining -= width;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Implements the `load_tmvs` raw-pointer memory contract.
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub(super) unsafe extern "C" fn load_tmvs_sse41(
+        rf: &AsmRefMvsFrame,
+        mut tile_row_idx: i32,
+        col_start8: i32,
+        col_end8: i32,
+        row_start8: i32,
+        mut row_end8: i32,
+        rp_proj: *const FFISafe<DisjointMut<AlignedVec64<RefMvsTemporalBlock>>>,
+        rp_ref: *const FFISafe<[Option<DisjointMutArcSlice<RefMvsTemporalBlock>>; 7]>,
+    ) {
+        // SAFETY: Was passed as `FFISafe::new(_)` in `load_tmvs::Fn::call`.
+        let rp_proj = unsafe { FFISafe::get(rp_proj) };
+        // SAFETY: Was passed as `FFISafe::new(_)` in `load_tmvs::Fn::call`.
+        let rp_ref = unsafe { FFISafe::get(rp_ref) };
+
+        if rf.n_tile_threads == 1 {
+            tile_row_idx = 0;
+        }
+        assert!(row_start8 >= 0);
+        assert!((row_end8 - row_start8) as u32 <= 16);
+        row_end8 = cmp::min(row_end8, rf.ih8);
+        let col_start8i = cmp::max(col_start8 - 8, 0);
+        let col_end8i = cmp::min(col_end8 + 8, rf.iw8);
+        let stride = rf.rp_stride as usize;
+        let rp_proj_offset = 16 * stride * tile_row_idx as usize;
+
+        for y in row_start8..row_end8 {
+            let offset = rp_proj_offset + (y & 15) as usize * stride;
+            let dst = rp_proj
+                .index_mut(offset + col_start8 as usize..offset + col_end8 as usize)
+                .as_mut_ptr()
+                .cast::<u8>();
+            // SAFETY: `dst` covers precisely the requested temporal-block range.
+            unsafe { fill_invalid_temporal_blocks(dst, (col_end8 - col_start8) as usize) };
+        }
+
+        for n in 0..rf.n_mfmvs {
+            let ref2cur = rf.mfmv_ref2cur[n as usize];
+            if ref2cur == i32::MIN {
+                continue;
+            }
+            let r#ref = rf.mfmv_ref[n as usize];
+            let ref_sign = r#ref as i32 - 4;
+            let r = &*rp_ref[r#ref as usize].as_ref().unwrap().inner;
+            for y in row_start8..row_end8 {
+                let y_sb_align = y & !7;
+                let y_proj_start = cmp::max(y_sb_align, row_start8);
+                let y_proj_end = cmp::min(y_sb_align + 8, row_end8);
+                let mut x = col_start8i;
+                while x < col_end8i {
+                    let mut rbi = y as usize * stride + x as usize;
+                    let mut rb = *r.index(rbi);
+                    if rb.r#ref == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    let ref2ref = rf.mfmv_ref2ref[n as usize][(rb.r#ref - 1) as usize];
+                    if ref2ref == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    // The original SSE4.1 routine projects both MV components and
+                    // applies the reference sign in vector registers.
+                    let rb_mv = rb.mv;
+                    let offset =
+                        unsafe { mv_projection_sse41(rb_mv.into_aligned(), ref2cur, ref2ref) };
+                    let delta = unsafe { projection_delta_sse41(offset, ref_sign) };
+                    let mut pos_x = x + _mm_cvtsi128_si32(_mm_srli_si128::<4>(delta));
+                    let pos_y = y + _mm_cvtsi128_si32(delta);
+                    if pos_y >= y_proj_start && pos_y < y_proj_end {
+                        let pos = (pos_y & 15) as usize * stride;
+                        loop {
+                            let x_sb_align = x & !7;
+                            if pos_x >= cmp::max(x_sb_align - 8, col_start8)
+                                && pos_x < cmp::min(x_sb_align + 16, col_end8)
+                            {
+                                let mut dst_guard = rp_proj.index_mut(
+                                    rp_proj_offset + (pos as isize + pos_x as isize) as usize,
+                                );
+                                let dst = ptr::from_mut(&mut *dst_guard).cast::<u8>();
+                                let block = unsafe {
+                                    _mm_insert_epi8::<4>(
+                                        _mm_cvtsi32_si128(ptr::read_unaligned(
+                                            ptr::from_ref(&rb_mv).cast::<i32>(),
+                                        )),
+                                        ref2ref,
+                                    )
+                                };
+                                // SAFETY: `dst` addresses one writable temporal block.
+                                unsafe { write_temporal_blocks(dst, block, 1) };
+                            }
+                            x += 1;
+                            if x >= col_end8i {
+                                break;
+                            }
+                            let prev_rb = rb;
+                            rbi += 1;
+                            rb = *r.index(rbi);
+                            if rb != prev_rb {
+                                break;
+                            }
+                            pos_x += 1;
+                        }
+                    } else {
+                        loop {
+                            x += 1;
+                            if x >= col_end8i {
+                                break;
+                            }
+                            let prev_rb = rb;
+                            rbi += 1;
+                            rb = *r.index(rbi);
+                            if rb != prev_rb {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn temporal_block_ssse3(block: &RefMvsBlock, ref_sign: __m128i) -> __m128i {
+        let block_ptr = ptr::from_ref(block).cast::<u8>();
+        // SAFETY: The first eight bytes are the two aligned MVs.
+        let mv = unsafe { _mm_loadl_epi64(block_ptr.cast::<__m128i>()) };
+        // SAFETY: The final four bytes contain refs, block size, and mode flags.
+        let tail =
+            unsafe { _mm_cvtsi32_si128(ptr::read_unaligned(block_ptr.add(8).cast::<i32>())) };
+        let block = _mm_unpacklo_epi64(mv, tail);
+
+        // Both MVs are checked in parallel: the upper four bits of either component must be
+        // clear after taking its absolute value.
+        let zero = _mm_setzero_si128();
+        let sign = _mm_cmpgt_epi16(zero, mv);
+        let abs = _mm_sub_epi16(_mm_xor_si128(mv, sign), sign);
+        let mv_bad = _mm_srli_epi16::<12>(abs);
+        let mv0_bad =
+            _mm_cvtsi128_si32(_mm_or_si128(mv_bad, _mm_srli_si128::<2>(mv_bad))) as u32 & 0xffff;
+        let mv1_bad = _mm_cvtsi128_si32(_mm_srli_si128::<4>(_mm_or_si128(
+            mv_bad,
+            _mm_srli_si128::<2>(mv_bad),
+        ))) as u32
+            & 0xffff;
+
+        // `ref_sign` is an eight-entry byte lookup table. A zero reference produces an invalid
+        // shuffle index, hence a zero result; the signed comparison also rejects it explicitly.
+        let refs = _mm_cvtsi32_si128(i32::from(unsafe {
+            ptr::read_unaligned(block_ptr.add(8).cast::<u16>())
+        }));
+        let ref_indices = _mm_sub_epi8(refs, _mm_set1_epi8(1));
+        let signed = _mm_shuffle_epi8(ref_sign, ref_indices);
+        let nonzero = _mm_cmpgt_epi8(refs, zero);
+        let signed = _mm_andnot_si128(_mm_cmpeq_epi8(signed, zero), nonzero);
+        let ref_ok = _mm_cvtsi128_si32(signed) as u32;
+        let valid0 = mv0_bad == 0 && ref_ok & 0x0000_00ff != 0;
+        let valid1 = mv1_bad == 0 && ref_ok & 0x0000_ff00 != 0;
+
+        let select = if valid1 {
+            _mm_setr_epi8(4, 5, 6, 7, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        } else if valid0 {
+            _mm_setr_epi8(0, 1, 2, 3, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        } else {
+            _mm_set1_epi8(-128)
+        };
+        _mm_shuffle_epi8(block, select)
+    }
+
+    /// # Safety
+    ///
+    /// Implements the `save_tmvs` raw-pointer memory contract.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn save_tmvs_ssse3(
+        _rp: *mut RefMvsTemporalBlock,
+        stride: isize,
+        _rr: &[*const RefMvsBlock; 31],
+        ref_sign: &[u8; 7],
+        col_end8: i32,
+        row_end8: i32,
+        col_start8: i32,
+        row_start8: i32,
+        r: *const FFISafe<DisjointMut<AlignedVec64<RefMvsBlock>>>,
+        ri: &[usize; 31],
+        rp: *const FFISafe<DisjointMutArcSlice<RefMvsTemporalBlock>>,
+    ) {
+        let stride = stride as usize;
+        let [col_end8, row_end8, col_start8, row_start8] =
+            [col_end8, row_end8, col_start8, row_start8].map(|it| it as usize);
+        // SAFETY: Was passed as `FFISafe::new(_)` in `save_tmvs::Fn::call`.
+        let r = unsafe { FFISafe::get(r) };
+        // SAFETY: Was passed as `FFISafe::new(_)` in `save_tmvs::Fn::call`.
+        let rp = unsafe { FFISafe::get(rp) };
+        let rp = &*rp.inner;
+        let ref_sign = _mm_setr_epi8(
+            ref_sign[0] as i8,
+            ref_sign[1] as i8,
+            ref_sign[2] as i8,
+            ref_sign[3] as i8,
+            ref_sign[4] as i8,
+            ref_sign[5] as i8,
+            ref_sign[6] as i8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+
+        for y in row_start8..row_end8 {
+            let b = ri[(y & 15) * 2];
+            let mut x = col_start8;
+            while x < col_end8 {
+                let candidate = *r.index(b + x * 2 + 1);
+                let bw8 = (candidate.bs.dimensions()[0] as usize + 1) >> 1;
+                let block = unsafe { temporal_block_ssse3(&candidate, ref_sign) };
+                let dst = rp
+                    .index_mut(y * stride + x..y * stride + x + bw8)
+                    .as_mut_ptr();
+                // SAFETY: `dst` covers exactly `bw8` five-byte temporal blocks.
+                unsafe { write_temporal_blocks(dst.cast::<u8>(), block, bw8) };
+                x += bw8;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::levels::{BlockSize, Mv};
+
+        fn candidate(mv0: Mv, ref0: i8, mv1: Mv, ref1: i8) -> RefMvsBlock {
+            RefMvsBlock {
+                mv: super::super::RefMvsMvPair { mv: [mv0, mv1] },
+                r#ref: [ref0, ref1].into(),
+                bs: BlockSize::Bs4x4,
+                mf: 0,
+            }
+        }
+
+        #[test]
+        fn save_tmvs_ssse3_selects_and_repeats_temporal_blocks() {
+            if !is_x86_feature_detected!("ssse3") {
+                return;
+            }
+            let signs = unsafe { _mm_setr_epi8(1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0) };
+            let cases = [
+                (
+                    candidate(Mv { y: 5_000, x: 0 }, 1, Mv { y: -33, x: 51 }, 2),
+                    [-33i16, 51, 2],
+                ),
+                (
+                    candidate(Mv { y: 17, x: -25 }, 1, Mv { y: 0, x: 5_000 }, 2),
+                    [17i16, -25, 1],
+                ),
+                (
+                    candidate(Mv { y: 0, x: 0 }, 0, Mv { y: 0, x: 0 }, 0),
+                    [0i16, 0, 0],
+                ),
+            ];
+
+            for (candidate, [y, x, r#ref]) in cases {
+                // SAFETY: The candidate is a complete 12-byte `RefMvsBlock`.
+                let block = unsafe { temporal_block_ssse3(&candidate, signs) };
+                let expected = [
+                    y.to_le_bytes()[0],
+                    y.to_le_bytes()[1],
+                    x.to_le_bytes()[0],
+                    x.to_le_bytes()[1],
+                    r#ref as u8,
+                ];
+                for count in [1, 2, 4, 8, 16] {
+                    let mut actual = vec![0xa5; count * 5];
+                    // SAFETY: `actual` has exactly `count` temporal-block slots.
+                    unsafe { write_temporal_blocks(actual.as_mut_ptr(), block, count) };
+                    assert_eq!(
+                        actual,
+                        expected.repeat(count),
+                        "count={count}, ref={}",
+                        r#ref
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn mv_projection_sse41_matches_scalar_oracle() {
+            if !is_x86_feature_detected!("sse4.1") {
+                return;
+            }
+            for y in [-4095, -2048, -1, 0, 1, 2048, 4095] {
+                for x in [-4095, -2048, -1, 0, 1, 2048, 4095] {
+                    let mv = Mv { y, x };
+                    for num in -31..32 {
+                        for den in 1..32 {
+                            let projected = unsafe { mv_projection_sse41(mv, num, den) };
+                            let simd = unsafe {
+                                Mv {
+                                    y: _mm_cvtsi128_si32(projected) as i16,
+                                    x: _mm_cvtsi128_si32(_mm_srli_si128::<4>(projected)) as i16,
+                                }
+                            };
+                            assert!(
+                                simd == super::super::mv_projection(mv, num, den),
+                                "mv=({y}, {x}), num={num}, den={den}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Rav1dRefmvsDSPContext {
@@ -1811,52 +2297,19 @@ impl Rav1dRefmvsDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-    #[inline(always)]
-    const fn init_x86(mut self, flags: CpuFlags) -> Self {
-        if !flags.contains(CpuFlags::SSE2) {
-            return self;
-        }
-
-        self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_sse2);
-
-        if !flags.contains(CpuFlags::SSSE3) {
-            return self;
-        }
-
-        self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_ssse3);
-
-        if !flags.contains(CpuFlags::SSE41) {
-            return self;
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.load_tmvs = load_tmvs::decl_fn!(fn dav1d_load_tmvs_sse4);
-
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_avx2);
-            self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_avx2);
-
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_avx512icl);
-            self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_avx512icl);
-        }
-
-        self
-    }
-
     #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_rust_simd_x86_64(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
             self.splat_mv = splat_mv::Fn::new(sse2::splat_mv_sse2);
+        }
+        if flags.contains(CpuFlags::SSSE3) {
+            self.save_tmvs = save_tmvs::Fn::new(sse2::save_tmvs_ssse3);
+        }
+        if flags.contains(CpuFlags::SSE41) {
+            if flags.contains(CpuFlags::SSSE3) {
+                self.load_tmvs = load_tmvs::Fn::new(sse2::load_tmvs_sse41);
+            }
         }
         self
     }
@@ -1885,13 +2338,12 @@ impl Rav1dRefmvsDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                let context = self.init_x86(flags);
                 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
                 {
-                    return context.init_rust_simd_x86_64(flags);
+                    return self.init_rust_simd_x86_64(flags);
                 }
                 #[allow(unreachable_code)]
-                return context;
+                return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
