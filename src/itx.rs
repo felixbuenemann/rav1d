@@ -635,10 +635,10 @@ mod sse2 {
 
     #[target_feature(enable = "sse2")]
     unsafe fn wht4_sse2(values: __m128i) -> __m128i {
-        let in0 = std::arch::x86_64::_mm_shuffle_epi32::<0x00>(values);
-        let in1 = std::arch::x86_64::_mm_shuffle_epi32::<0x55>(values);
-        let in2 = std::arch::x86_64::_mm_shuffle_epi32::<0xaa>(values);
-        let in3 = std::arch::x86_64::_mm_shuffle_epi32::<0xff>(values);
+        let in0 = crate::x86_intrinsics::_mm_shuffle_epi32::<0x00>(values);
+        let in1 = crate::x86_intrinsics::_mm_shuffle_epi32::<0x55>(values);
+        let in2 = crate::x86_intrinsics::_mm_shuffle_epi32::<0xaa>(values);
+        let in3 = crate::x86_intrinsics::_mm_shuffle_epi32::<0xff>(values);
         let t0 = _mm_add_epi32(in0, in1);
         let t2 = _mm_sub_epi32(in2, in3);
         let t4 = _mm_srai_epi32::<1>(_mm_sub_epi32(t0, t2));
@@ -915,6 +915,159 @@ mod sse2 {
                     check::<8, 8>(bitdepth_max, dc);
                     check::<16, 32>(bitdepth_max, dc);
                 }
+            }
+        }
+    }
+}
+
+#[deny(unsafe_op_in_unsafe_fn)]
+#[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+mod neon {
+    use std::arch::aarch64::{
+        vaddq_s16, vdupq_n_s16, vld1_u8, vmaxq_s16, vminq_s16, vmovl_u8, vqmovun_s16,
+        vreinterpretq_s16_u16, vst1_u8,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "neon")]
+    unsafe fn add_dc_8bpc_neon<const W: usize, const H: usize>(
+        dst: Rav1dPictureDataComponentOffset,
+        dc_value: i32,
+    ) {
+        let dc = vdupq_n_s16(dc_value as i16);
+        let zero = vdupq_n_s16(0);
+        let max = vdupq_n_s16(255);
+        for y in 0..H {
+            let row = dst + (y as isize * dst.stride());
+            let row = row.as_mut_ptr::<crate::include::common::bitdepth::BitDepth8>();
+            let mut x = 0;
+            while x + 8 <= W {
+                // SAFETY: The 8-bit transform row has eight readable pixels.
+                let pixels = unsafe { vld1_u8(row.add(x)) };
+                let pixels = vreinterpretq_s16_u16(vmovl_u8(pixels));
+                let pixels = vminq_s16(vmaxq_s16(vaddq_s16(pixels, dc), zero), max);
+                let pixels = vqmovun_s16(pixels);
+                // SAFETY: The 8-bit transform row has eight writable pixels.
+                unsafe { vst1_u8(row.add(x), pixels) };
+                x += 8;
+            }
+            while x < W {
+                // SAFETY: `x < W` is a row-local destination store.
+                unsafe {
+                    row.add(x)
+                        .write((i32::from(*row.add(x)) + dc_value).clamp(0, 255) as u8)
+                };
+                x += 1;
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_8bpc_neon_erased<
+        const W: usize,
+        const H: usize,
+        BD: BitDepth,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `fn itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let bd = BD::from_c(bitdepth_max);
+        if eob >= 1 || BD::BITDEPTH != 8 {
+            inv_txfm_add_rust::<W, H, DCT_DCT, BD>(dst, coeff, eob, bd);
+            return;
+        }
+
+        let shift = match (W, H) {
+            (4, 4) | (4, 8) | (8, 4) => 0,
+            (4, 16) | (8, 8) | (8, 16) | (16, 4) | (16, 8) | (16, 32) | (32, 16) => 1,
+            (8, 32)
+            | (16, 16)
+            | (32, 8)
+            | (32, 32)
+            | (16, 64)
+            | (32, 64)
+            | (64, 16)
+            | (64, 32)
+            | (64, 64) => 2,
+            _ => unreachable!(),
+        };
+        let mut dc = coeff[0].as_::<i32>();
+        coeff[0] = 0.into();
+        if W * 2 == H || H * 2 == W {
+            dc = dc * 181 + 128 >> 8;
+        }
+        dc = dc * 181 + 128 >> 8;
+        dc = dc + ((1 << shift) >> 1) >> shift;
+        dc = dc * 181 + 128 + 2048 >> 12;
+        if (i16::MIN as i32..=i16::MAX as i32 - u8::MAX as i32).contains(&dc) {
+            // SAFETY: This branch is restricted to the 8-bit pixel representation.
+            unsafe { add_dc_8bpc_neon::<W, H>(dst, dc) };
+        } else {
+            for y in 0..H {
+                let row = dst + (y as isize * dst.pixel_stride::<BD>());
+                let row = &mut *row.slice_mut::<BD>(W);
+                for pixel in row {
+                    *pixel = bd.iclip_pixel((*pixel).as_::<i32>() + dc);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::include::common::bitdepth::BitDepth8;
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        #[test]
+        fn dct_dc_8bpc_neon_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned([u8; 1024]);
+
+            fn check<const W: usize, const H: usize>(dc: i16) {
+                let mut scalar_pixels =
+                    Aligned(core::array::from_fn(|i| (i as u8).wrapping_mul(37)));
+                let mut neon_pixels = Aligned(scalar_pixels.0);
+                let scalar_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, W);
+                let neon_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, W);
+                let mut scalar_coeff = [0i16; 1024];
+                scalar_coeff[0] = dc;
+                let mut neon_coeff = scalar_coeff;
+                let bd = BitDepth8::new(());
+
+                inv_txfm_add_rust::<W, H, DCT_DCT, BitDepth8>(
+                    scalar_dst.with_offset::<BitDepth8>(),
+                    &mut scalar_coeff,
+                    0,
+                    bd,
+                );
+                itxfm::Fn::new(inv_txfm_add_dct_dct_8bpc_neon_erased::<W, H, BitDepth8>)
+                    .call::<BitDepth8>(neon_dst.with_offset::<BitDepth8>(), &mut neon_coeff, 0, bd);
+
+                assert_eq!(scalar_pixels.0, neon_pixels.0, "{W}x{H}, dc={dc}");
+                assert_eq!(scalar_coeff, neon_coeff, "{W}x{H}, dc={dc}");
+            }
+
+            for dc in [-30_000, -1_024, 1_024, 30_000] {
+                check::<4, 4>(dc);
+                check::<8, 8>(dc);
+                check::<16, 32>(dc);
             }
         }
     }
@@ -1334,6 +1487,50 @@ impl Rav1dInvTxfmDSPContext {
         assign::<BD>(self)
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+    #[inline(always)]
+    const fn init_rust_simd_aarch64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
+            macro_rules! assign_dct_dct {
+                ($w:literal, $h:literal) => {{
+                    let tx = TxfmSize::from_wh($w, $h) as usize;
+                    self.itxfm_add[tx][DCT_DCT as usize] =
+                        itxfm::Fn::new(neon::inv_txfm_add_dct_dct_8bpc_neon_erased::<$w, $h, BD>);
+                }};
+            }
+
+            assign_dct_dct!(4, 4);
+            assign_dct_dct!(4, 16);
+            assign_dct_dct!(8, 4);
+            assign_dct_dct!(8, 8);
+            assign_dct_dct!(8, 16);
+            assign_dct_dct!(8, 32);
+            assign_dct_dct!(16, 4);
+            assign_dct_dct!(16, 8);
+            assign_dct_dct!(16, 16);
+            assign_dct_dct!(16, 32);
+            assign_dct_dct!(32, 8);
+            assign_dct_dct!(32, 16);
+            assign_dct_dct!(32, 32);
+            let tx = TxfmSize::from_wh(16, 64) as usize;
+            self.itxfm_add[tx][DCT_DCT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_dct_dct_64_neon_erased::<16, 64, BD>);
+            let tx = TxfmSize::from_wh(32, 64) as usize;
+            self.itxfm_add[tx][DCT_DCT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_dct_dct_64_neon_erased::<32, 64, BD>);
+            let tx = TxfmSize::from_wh(64, 16) as usize;
+            self.itxfm_add[tx][DCT_DCT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_dct_dct_64_neon_erased::<64, 16, BD>);
+            let tx = TxfmSize::from_wh(64, 32) as usize;
+            self.itxfm_add[tx][DCT_DCT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_dct_dct_64_neon_erased::<64, 32, BD>);
+            let tx = TxfmSize::from_wh(64, 64) as usize;
+            self.itxfm_add[tx][DCT_DCT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_dct_dct_64_neon_erased::<64, 64, BD>);
+        }
+        self
+    }
+
     #[cfg(all(
         feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
@@ -1416,8 +1613,19 @@ impl Rav1dInvTxfmDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags, bpc);
+                let context = self.init_arm::<BD>(flags, bpc);
+                #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+                {
+                    return context.init_rust_simd_aarch64::<BD>(flags);
+                }
+                #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on AArch64.
+                return context;
             }
+        }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "aarch64"))]
+        {
+            return self.init_rust_simd_aarch64::<BD>(flags);
         }
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
