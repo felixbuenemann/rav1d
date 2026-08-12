@@ -648,24 +648,22 @@ mod neon {
         vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_s16, vget_high_s8, vget_high_u16,
         vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
-        vld1_u16, vld1_u8, vld2_dup_u8,
-        vld1q_dup_u8, vld1q_dup_u16,
-        vld1q_s16, vld1q_u16, vld1q_u8, vmaxq_s16, vmin_u16, vminq_s16, vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmovl_u8,
-        vmull_n_s16,
-        vmovl_s16, vmovl_s8, vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8, vneg_s8,
-        vnegq_s16, vnegq_s8, vqdmulhq_s16,
-        vmovn_s32, vqrdmulh_s16, vqrdmulhq_s16, vqmovn_s32, vqmovn_u16, vqmovn_u32,
-        vqaddq_s16, vqmovun_s16, vqrshrun_n_s16, vqsubq_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
-        vreinterpret_u16_u8, vreinterpret_u16_u32, vreinterpret_u32_u16, vreinterpret_u32_u8,
-        vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s8_u8,
-        vreinterpretq_u16_s16,
-        vreinterpretq_u16_u64, vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16,
-        vrshrn_n_u16,
-        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
-        vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_lane_u32, vst1q_s16,
-        vst1q_u8, vsub_s16, vsub_u8, vsubq_s16, vsubq_u16, vsubq_u8, vext_u8, vextq_u8,
-        vzip_u8, vtrn1q_u64, vtrn2q_u64, vhsub_u8, vmovn_u16, vpaddq_u16, vqsubq_u16,
-        vsubl_s16, vst1q_u16,
+        vld1_u16, vld1_u8, vld2_dup_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16,
+        vld1q_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16, vmlal_n_s16, vmlal_s16,
+        vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_u16, vmovl_u8, vmull_n_s16,
+        vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8, vneg_s8, vnegq_s16, vnegq_s8,
+        vqaddq_s16, vqdmulhq_s16, vmovn_s32, vqrdmulh_s16, vqrdmulhq_s16, vqmovn_s32,
+        vqmovn_u16, vqmovn_u32, vqmovun_s16, vqmovun_s32, vqrshrun_n_s16, vqsubq_s16,
+        vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16, vreinterpret_u16_u8,
+        vreinterpret_u16_u32, vreinterpret_u32_u16, vreinterpret_u32_u8, vreinterpret_u8_u16,
+        vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_s8_u8,
+        vreinterpretq_u16_s16, vreinterpretq_u16_u64, vreinterpretq_u32_u8,
+        vreinterpretq_u64_s16, vrshlq_s16, vrshlq_s32, vrshrn_n_u16, vshl_n_s16, vshll_n_u8,
+        vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16,
+        vshrq_n_u32, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u16, vst1_u8,
+        vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16, vsub_u8, vsubq_s16,
+        vsubq_u16, vsubq_u8, vext_u8, vextq_u8, vzip_u8, vtrn1q_u64, vtrn2q_u64,
+        vhsub_u8, vmovn_u16, vpaddq_u16, vqsubq_u16, vsubl_s16,
     };
     use std::ffi::c_int;
 
@@ -2785,6 +2783,216 @@ mod neon {
         };
     }
 
+    // Scalar reference used only by the high-bit-depth NEON test oracle.
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn w_mask_16bpc_weight(a: i16, b: i16) -> u8 {
+        (38 + ((a.abs_diff(b).saturating_add(32) >> 10).min(26))) as u8
+    }
+
+    /// Direct `sabd; uqsub; ushr; sshll; mla; srshl; sqxtun; umin`
+    /// translation of one eight-pixel half of `w_mask_fn`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn w_mask_16bpc_pixels_neon(
+        a: int16x8_t,
+        b: int16x8_t,
+        bitdepth_max: uint16x8_t,
+        shift: int32x4_t,
+    ) -> (uint16x8_t, uint16x8_t) {
+        let q = vshrq_n_u16::<10>(vqsubq_u16(
+            vdupq_n_u16(27_615),
+            vreinterpretq_u16_s16(vabdq_s16(a, b)),
+        ));
+        let bias = vdupq_n_s32(8_192 * 64);
+        let lo = vmlaq_s32(
+            vaddq_s32(vshlq_n_s32::<6>(vmovl_s16(vget_low_s16(a))), bias),
+            vsubl_s16(vget_low_s16(b), vget_low_s16(a)),
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(q))),
+        );
+        let hi = vmlaq_s32(
+            vaddq_s32(vshlq_n_s32::<6>(vmovl_s16(vget_high_s16(a))), bias),
+            vsubl_s16(vget_high_s16(b), vget_high_s16(a)),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(q))),
+        );
+        let pixels = vcombine_u16(
+            vqmovun_s32(vrshlq_s32(lo, shift)),
+            vqmovun_s32(vrshlq_s32(hi, shift)),
+        );
+        (vminq_u16(pixels, bitdepth_max), q)
+    }
+
+    /// # Safety
+    ///
+    /// `dst` must provide `h` rows of `w` writable u16 pixels, the temporary
+    /// buffers must contain `w * h` entries, and `mask` must have the shape
+    /// specified by `SS_HOR` and `SS_VER`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn w_mask_16bpc_neon_inner<const SS_HOR: bool, const SS_VER: bool>(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: usize,
+        h: usize,
+        mask: *mut u8,
+        sign: u8,
+        bitdepth_max: u16,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(
+            (w == 4 && h % 4 == 0) || (matches!(w, 8 | 16) && h % 2 == 0) || w >= 32
+        );
+        debug_assert!(sign <= 1);
+        let tmp1 = tmp1.as_ptr();
+        let tmp2 = tmp2.as_ptr();
+        let mut dst = dst.cast::<u8>();
+        let mut mask = mask;
+        let shift = vdupq_n_s32(if bitdepth_max == 1023 { -10 } else { -8 });
+        let bitdepth_max = vdupq_n_u16(bitdepth_max);
+
+        match w {
+            4 => {
+                for y in (0..h).step_by(4) {
+                    let (pixels0, q0) = unsafe {
+                        w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add(y * w)), vld1q_s16(tmp2.add(y * w)), bitdepth_max, shift)
+                    };
+                    let (pixels1, q1) = unsafe {
+                        w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add((y + 2) * w)), vld1q_s16(tmp2.add((y + 2) * w)), bitdepth_max, shift)
+                    };
+                    unsafe {
+                        vst1_u16(dst.cast(), vget_low_u16(pixels0));
+                        vst1_u16(dst.offset(dst_stride).cast(), vget_high_u16(pixels0));
+                        vst1_u16(dst.offset(dst_stride * 2).cast(), vget_low_u16(pixels1));
+                        vst1_u16(dst.offset(dst_stride * 3).cast(), vget_high_u16(pixels1));
+                    }
+                    if !SS_HOR {
+                        unsafe { w_mask_store_444(mask, q0, q1) };
+                        mask = unsafe { mask.add(16) };
+                    } else if !SS_VER {
+                        unsafe { w_mask_store_422(mask, q0, q1, sign) };
+                        mask = unsafe { mask.add(8) };
+                    } else {
+                        unsafe { w_mask_store_420_4rows(mask, q0, q1, sign) };
+                        mask = unsafe { mask.add(4) };
+                    }
+                    dst = unsafe { dst.offset(dst_stride * 4) };
+                }
+            }
+            8 => {
+                for y in (0..h).step_by(2) {
+                    let (pixels0, q0) = unsafe {
+                        w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add(y * w)), vld1q_s16(tmp2.add(y * w)), bitdepth_max, shift)
+                    };
+                    let (pixels1, q1) = unsafe {
+                        w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add((y + 1) * w)), vld1q_s16(tmp2.add((y + 1) * w)), bitdepth_max, shift)
+                    };
+                    unsafe {
+                        vst1q_u16(dst.cast(), pixels0);
+                        vst1q_u16(dst.offset(dst_stride).cast(), pixels1);
+                    }
+                    if !SS_HOR {
+                        unsafe { w_mask_store_444(mask, q0, q1) };
+                        mask = unsafe { mask.add(16) };
+                    } else if !SS_VER {
+                        unsafe { w_mask_store_422(mask, q0, q1, sign) };
+                        mask = unsafe { mask.add(8) };
+                    } else {
+                        unsafe { w_mask_store_420_2rows(mask, q0, q1, sign) };
+                        mask = unsafe { mask.add(4) };
+                    }
+                    dst = unsafe { dst.offset(dst_stride * 2) };
+                }
+            }
+            _ => {
+                for y in (0..h).step_by(2) {
+                    let row1 = unsafe { dst.offset(dst_stride) };
+                    for x in (0..w).step_by(16) {
+                        let (pixels0, q0) = unsafe {
+                            w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add(y * w + x)), vld1q_s16(tmp2.add(y * w + x)), bitdepth_max, shift)
+                        };
+                        let (pixels1, q1) = unsafe {
+                            w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add(y * w + x + 8)), vld1q_s16(tmp2.add(y * w + x + 8)), bitdepth_max, shift)
+                        };
+                        let (pixels2, q2) = unsafe {
+                            w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add((y + 1) * w + x)), vld1q_s16(tmp2.add((y + 1) * w + x)), bitdepth_max, shift)
+                        };
+                        let (pixels3, q3) = unsafe {
+                            w_mask_16bpc_pixels_neon(vld1q_s16(tmp1.add((y + 1) * w + x + 8)), vld1q_s16(tmp2.add((y + 1) * w + x + 8)), bitdepth_max, shift)
+                        };
+                        unsafe {
+                            vst1q_u16(dst.cast::<u16>().add(x), pixels0);
+                            vst1q_u16(dst.cast::<u16>().add(x + 8), pixels1);
+                            vst1q_u16(row1.cast::<u16>().add(x), pixels2);
+                            vst1q_u16(row1.cast::<u16>().add(x + 8), pixels3);
+                        }
+                        if !SS_HOR {
+                            unsafe {
+                                w_mask_store_444(mask.add(x), q0, q1);
+                                w_mask_store_444(mask.add(w + x), q2, q3);
+                            }
+                        } else if !SS_VER {
+                            unsafe {
+                                w_mask_store_422(mask.add(x >> 1), q0, q1, sign);
+                                w_mask_store_422(mask.add((w >> 1) + (x >> 1)), q2, q3, sign);
+                            }
+                        } else {
+                            unsafe { w_mask_store_420_16px(mask.add(x >> 1), q0, q1, q2, q3, sign) };
+                        }
+                    }
+                    dst = unsafe { dst.offset(dst_stride * 2) };
+                    mask = unsafe {
+                        mask.add(if !SS_HOR { w * 2 } else if !SS_VER { w } else { w >> 1 })
+                    };
+                }
+            }
+        }
+    }
+
+    macro_rules! w_mask_16bpc_neon {
+        ($name:ident, $ss_hor:literal, $ss_ver:literal) => {
+            /// # Safety
+            ///
+            /// Has the same contract as the corresponding `w_mask` DSP raw
+            /// function pointer at 16-bit pixel depth.
+            #[target_feature(enable = "neon")]
+            pub(super) unsafe extern "C" fn $name(
+                dst: *mut DynPixel,
+                dst_stride: isize,
+                tmp1: &[i16; COMPINTER_LEN],
+                tmp2: &[i16; COMPINTER_LEN],
+                w: i32,
+                h: i32,
+                mask: &mut [u8; SEG_MASK_LEN],
+                sign: i32,
+                bitdepth_max: c_int,
+                _dst: FFISafeRav1dPictureDataComponentOffset,
+            ) {
+                assert!(w > 0 && h > 0 && (0..=1).contains(&sign));
+                assert!(matches!(bitdepth_max, 1023 | 4095));
+                // SAFETY: forwards the validated dimensions and DSP contract.
+                unsafe {
+                    w_mask_16bpc_neon_inner::<$ss_hor, $ss_ver>(
+                        dst.cast(),
+                        dst_stride,
+                        tmp1,
+                        tmp2,
+                        w as usize,
+                        h as usize,
+                        mask.as_mut_ptr(),
+                        sign as u8,
+                        bitdepth_max as u16,
+                    )
+                };
+            }
+        };
+    }
+
+    w_mask_16bpc_neon!(w_mask_444_16bpc_neon, false, false);
+    w_mask_16bpc_neon!(w_mask_422_16bpc_neon, true, false);
+    w_mask_16bpc_neon!(w_mask_420_16bpc_neon, true, true);
+
     /// Direct `sub; sqrdmulh; add` translation of the high-bit-depth blend
     /// arithmetic. `mask` is retained as bytes until the signed widening step.
     #[inline]
@@ -3581,6 +3789,94 @@ mod neon_tests {
         }
     }
 
+    fn test_w_mask_16bpc<const SS_HOR: bool, const SS_VER: bool>() {
+        const STRIDE: usize = 160;
+        for (w, h) in [(4, 4), (8, 2), (16, 2), (32, 2), (64, 2), (128, 2)] {
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            for i in 0..w * h {
+                tmp1[i] = ((i * 191 % 57_572) as i32 - 28_780) as i16;
+                tmp2[i] = ((i * 457 % 57_572) as i32 - 28_780) as i16;
+            }
+            for bitdepth_max in [1023u16, 4095] {
+                for sign in 0..=1 {
+                    let mut got_dst = vec![0xa5a5; STRIDE * h];
+                    let mut expected_dst = got_dst.clone();
+                    let mut got_mask = [0xa5; SEG_MASK_LEN];
+                    let mut expected_mask =
+                        vec![0xa5; (w >> SS_HOR as usize) * (h >> SS_VER as usize)];
+                    let (round, shift) = if bitdepth_max == 1023 {
+                        (524_800, 10)
+                    } else {
+                        (524_416, 8)
+                    };
+                    for y in 0..h {
+                        let mut x = 0;
+                        while x < w {
+                            let offset = y * w + x;
+                            let m = neon::w_mask_16bpc_weight(tmp1[offset], tmp2[offset]);
+                            expected_dst[y * STRIDE + x] = ((i32::from(tmp1[offset]) * i32::from(m)
+                                + i32::from(tmp2[offset]) * i32::from(64 - m)
+                                + round)
+                                >> shift)
+                                .clamp(0, i32::from(bitdepth_max))
+                                as u16;
+                            if SS_HOR {
+                                let n = neon::w_mask_16bpc_weight(tmp1[offset + 1], tmp2[offset + 1]);
+                                expected_dst[y * STRIDE + x + 1] = ((i32::from(tmp1[offset + 1])
+                                    * i32::from(n)
+                                    + i32::from(tmp2[offset + 1]) * i32::from(64 - n)
+                                    + round)
+                                    >> shift)
+                                    .clamp(0, i32::from(bitdepth_max))
+                                    as u16;
+                                let index = (y >> SS_VER as usize) * (w >> 1) + (x >> 1);
+                                expected_mask[index] = if SS_VER {
+                                    if y & 1 == 0 {
+                                        m + n
+                                    } else {
+                                        ((u16::from(m + n + 2 - sign)
+                                            + u16::from(expected_mask[index]))
+                                            >> 2) as u8
+                                    }
+                                } else {
+                                    (m + n + 1 - sign) >> 1
+                                };
+                                x += 2;
+                            } else {
+                                expected_mask[y * w + x] = m;
+                                x += 1;
+                            }
+                        }
+                    }
+                    // SAFETY: test buffers provide h rows of w writable u16 pixels and enough mask entries.
+                    unsafe {
+                        neon::w_mask_16bpc_neon_inner::<SS_HOR, SS_VER>(
+                            got_dst.as_mut_ptr(),
+                            (STRIDE * size_of::<u16>()) as isize,
+                            &tmp1,
+                            &tmp2,
+                            w,
+                            h,
+                            got_mask.as_mut_ptr(),
+                            sign,
+                            bitdepth_max,
+                        )
+                    };
+                    assert_eq!(
+                        got_dst, expected_dst,
+                        "{w}x{h}, bitdepth_max={bitdepth_max}, sign={sign}"
+                    );
+                    assert_eq!(
+                        &got_mask[..expected_mask.len()],
+                        expected_mask.as_slice(),
+                        "{w}x{h}, bitdepth_max={bitdepth_max}, sign={sign}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn avg_8bpc_neon_matches_scalar_formula() {
         const STRIDE: usize = 128;
@@ -3771,6 +4067,21 @@ mod neon_tests {
     #[test]
     fn w_mask_420_8bpc_neon_matches_scalar_formula() {
         test_w_mask::<true, true>();
+    }
+
+    #[test]
+    fn w_mask_444_16bpc_neon_matches_scalar_formula() {
+        test_w_mask_16bpc::<false, false>();
+    }
+
+    #[test]
+    fn w_mask_422_16bpc_neon_matches_scalar_formula() {
+        test_w_mask_16bpc::<true, false>();
+    }
+
+    #[test]
+    fn w_mask_420_16bpc_neon_matches_scalar_formula() {
+        test_w_mask_16bpc::<true, true>();
     }
 
     #[test]
@@ -5888,6 +6199,11 @@ impl Rav1dMCDSPContext {
             self.avg = avg::Fn::new(neon::avg_16bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_16bpc_neon);
             self.mask = mask::Fn::new(neon::mask_16bpc_neon);
+            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
+                I420 => w_mask::Fn::new(neon::w_mask_420_16bpc_neon),
+                I422 => w_mask::Fn::new(neon::w_mask_422_16bpc_neon),
+                I444 => w_mask::Fn::new(neon::w_mask_444_16bpc_neon),
+            });
             self.blend = blend::Fn::new(neon::blend_16bpc_neon);
             self.blend_v = blend_dir::Fn::new(neon::blend_v_16bpc_neon);
             self.blend_h = blend_dir::Fn::new(neon::blend_h_16bpc_neon);
