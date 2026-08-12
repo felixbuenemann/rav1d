@@ -1342,14 +1342,6 @@ mod sse2 {
         };
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn dot_8_u16_sse2(src: *const u16, filter: &[i8; 8]) -> i32 {
-        // SAFETY: the caller provides the eight horizontally adjacent source pixels.
-        let samples = unsafe { _mm_loadu_si128(src.cast()) };
-        // SAFETY: 10/12-bit source values fit in signed i16 lanes.
-        unsafe { dot_8_i16_sse2(samples, filter) }
-    }
-
     #[inline]
     fn clip_u16(value: i32, bitdepth_max: u16) -> u16 {
         value.clamp(0, i32::from(bitdepth_max)) as u16
@@ -2936,15 +2928,6 @@ mod sse2 {
         &dav1d_mc_warp_filter[(64 + ((phase + 512) >> 10)) as usize]
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn dot_8_warp_mid_sse2(mid: &[[i16; 8]], x: usize, filter: &[i8; 8]) -> i32 {
-        let samples = _mm_setr_epi16(
-            mid[0][x], mid[1][x], mid[2][x], mid[3][x], mid[4][x], mid[5][x], mid[6][x], mid[7][x],
-        );
-        // SAFETY: `samples` contains the eight intermediate values.
-        unsafe { dot_8_i16_sse2(samples, filter) }
-    }
-
     #[inline]
     #[target_feature(enable = "ssse3")]
     unsafe fn warp_filter_pair_ssse3(phase0: i32, phase1: i32) -> __m128i {
@@ -3031,6 +3014,32 @@ mod sse2 {
             hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(top, bottom), coeff_hi));
         }
         (lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn warp_filter_16bpc_ssse3(phase: i32) -> __m128i {
+        let filter = warp_filter(phase);
+        // `punpcklbw zero, filter`: signed filter bytes occupy the high byte of each word.
+        _mm_setr_epi16(
+            i16::from(filter[0]) << 8,
+            i16::from(filter[1]) << 8,
+            i16::from(filter[2]) << 8,
+            i16::from(filter[3]) << 8,
+            i16::from(filter[4]) << 8,
+            i16::from(filter[5]) << 8,
+            i16::from(filter[6]) << 8,
+            i16::from(filter[7]) << 8,
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn warp_dot_16bpc_ssse3(samples: __m128i, phase: i32) -> __m128i {
+        // `pmaddwd; phaddd; phaddd` from high-bit-depth warp `.h`/`WARP_V`.
+        let pairs = _mm_madd_epi16(samples, unsafe { warp_filter_16bpc_ssse3(phase) });
+        let sums = _mm_hadd_epi32(pairs, pairs);
+        _mm_hadd_epi32(sums, sums)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3163,8 +3172,8 @@ mod sse2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    unsafe fn warp_16bpc_mid_sse2(
+    #[target_feature(enable = "ssse3")]
+    unsafe fn warp_16bpc_mid_ssse3(
         mid: &mut [[i16; 8]; 15],
         src: *const u16,
         src_stride: isize,
@@ -3172,7 +3181,7 @@ mod sse2 {
         mx: i32,
         bitdepth_max: u16,
     ) {
-        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let (round, shift) = if bitdepth_max == 1023 { (1024, 11) } else { (4096, 13) };
         for y in 0..15 {
             let src_row = unsafe {
                 src.cast::<u8>()
@@ -3181,21 +3190,25 @@ mod sse2 {
             };
             let row_mx = mx + y as i32 * i32::from(abcd[1]);
             for x in 0..8 {
-                let filter = warp_filter(row_mx + x as i32 * i32::from(abcd[0]));
-                // SAFETY: warp MC supplies the eight-pixel horizontal source window.
-                let value = unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), filter) };
-                mid[y][x] = match ib {
-                    4 => (value + 4) >> 3,
-                    2 => (value + 16) >> 5,
+                // `punpcklbw; pmaddwd; phaddd; phaddd; paddd; psrad` from `.h`.
+                let samples = unsafe { _mm_loadu_si128(src_row.offset(x as isize - 3).cast()) };
+                let sum = unsafe {
+                    warp_dot_16bpc_ssse3(samples, row_mx + x as i32 * i32::from(abcd[0]))
+                };
+                let sum = _mm_add_epi32(sum, _mm_set1_epi32(round));
+                let sum = match shift {
+                    11 => _mm_srai_epi32::<11>(sum),
+                    13 => _mm_srai_epi32::<13>(sum),
                     _ => unreachable!(),
-                } as i16;
+                };
+                mid[y][x] = _mm_cvtsi128_si32(sum) as i16;
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn warp_affine_8x8_16bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn warp_affine_8x8_16bpc_ssse3_inner(
         dst: *mut u16,
         dst_stride: isize,
         src: *const u16,
@@ -3205,10 +3218,11 @@ mod sse2 {
         my: i32,
         bitdepth_max: u16,
     ) {
-        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let scale = _mm_set1_epi16(if bitdepth_max == 1023 { 4096 } else { 16384 });
+        let max = _mm_set1_epi16(bitdepth_max as i16);
         let mut mid = [[0i16; 8]; 15];
         // SAFETY: caller provides the 8x8 warp source contract.
-        unsafe { warp_16bpc_mid_sse2(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        unsafe { warp_16bpc_mid_ssse3(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
         for y in 0..8 {
             let dst_row = unsafe {
                 dst.cast::<u8>()
@@ -3217,23 +3231,28 @@ mod sse2 {
             };
             let row_my = my + y as i32 * i32::from(abcd[3]);
             for x in 0..8 {
-                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
-                // SAFETY: `mid[y..]` provides the vertical eight-tap intermediate window.
-                let value = unsafe { dot_8_warp_mid_sse2(&mid[y..], x, filter) };
-                let value = match ib {
-                    4 => (value + 1024) >> 11,
-                    2 => (value + 256) >> 9,
-                    _ => unreachable!(),
+                let samples = _mm_setr_epi16(
+                    mid[y][x], mid[y + 1][x], mid[y + 2][x], mid[y + 3][x],
+                    mid[y + 4][x], mid[y + 5][x], mid[y + 6][x], mid[y + 7][x],
+                );
+                // `punpckl/hbw; pmaddwd; paddd; psrad; packssdw; pmaxsw; pmulhrsw; pminsw`.
+                let sum = unsafe {
+                    warp_dot_16bpc_ssse3(samples, row_my + x as i32 * i32::from(abcd[2]))
                 };
+                let value = _mm_packs_epi32(_mm_srai_epi32::<16>(sum), _mm_setzero_si128());
+                let value = _mm_min_epi16(
+                    _mm_mulhrs_epi16(_mm_max_epi16(value, _mm_setzero_si128()), scale),
+                    max,
+                );
                 // SAFETY: x is within the current destination row.
-                unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+                unsafe { dst_row.add(x).write(_mm_cvtsi128_si32(value) as u16) };
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn warp_affine_8x8_16bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn warp_affine_8x8_16bpc_ssse3(
         dst: *mut DynPixel,
         dst_stride: isize,
         src: *const DynPixel,
@@ -3248,7 +3267,7 @@ mod sse2 {
         assert!(matches!(bitdepth_max, 1023 | 4095));
         // SAFETY: forwards the raw 8x8 warp MC contract.
         unsafe {
-            warp_affine_8x8_16bpc_sse2_inner(
+            warp_affine_8x8_16bpc_ssse3_inner(
                 dst.cast(),
                 dst_stride,
                 src.cast(),
@@ -3262,8 +3281,8 @@ mod sse2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn warp_affine_8x8t_16bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn warp_affine_8x8t_16bpc_ssse3_inner(
         tmp: *mut i16,
         tmp_stride: usize,
         src: *const u16,
@@ -3275,23 +3294,32 @@ mod sse2 {
     ) {
         let mut mid = [[0i16; 8]; 15];
         // SAFETY: caller provides the 8x8 warp source contract.
-        unsafe { warp_16bpc_mid_sse2(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        unsafe { warp_16bpc_mid_ssse3(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
         for y in 0..8 {
             let tmp_row = unsafe { tmp.add(y * tmp_stride) };
             let row_my = my + y as i32 * i32::from(abcd[3]);
             for x in 0..8 {
-                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
-                // SAFETY: `mid[y..]` provides the vertical eight-tap intermediate window.
-                let value = (unsafe { dot_8_warp_mid_sse2(&mid[y..], x, filter) } + 64) >> 7;
+                let samples = _mm_setr_epi16(
+                    mid[y][x], mid[y + 1][x], mid[y + 2][x], mid[y + 3][x],
+                    mid[y + 4][x], mid[y + 5][x], mid[y + 6][x], mid[y + 7][x],
+                );
+                // `punpckl/hbw; pmaddwd; paddd; psrad; packssdw` from warp8x8t.
+                let sum = unsafe {
+                    warp_dot_16bpc_ssse3(samples, row_my + x as i32 * i32::from(abcd[2]))
+                };
+                let value = _mm_packs_epi32(
+                    _mm_srai_epi32::<15>(_mm_add_epi32(sum, _mm_set1_epi32(16_384 - (8192 << 15)))),
+                    _mm_setzero_si128(),
+                );
                 // SAFETY: x is within the current temporary row.
-                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+                unsafe { tmp_row.add(x).write(_mm_cvtsi128_si32(value) as i16) };
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn warp_affine_8x8t_16bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn warp_affine_8x8t_16bpc_ssse3(
         tmp: *mut i16,
         tmp_stride: usize,
         src: *const DynPixel,
@@ -3307,7 +3335,7 @@ mod sse2 {
         assert!(tmp_len >= tmp_stride * 8);
         // SAFETY: forwards the raw 8x8 prepared-warp MC contract.
         unsafe {
-            warp_affine_8x8t_16bpc_sse2_inner(
+            warp_affine_8x8t_16bpc_ssse3_inner(
                 tmp,
                 tmp_stride,
                 src.cast(),
@@ -6004,6 +6032,164 @@ mod sse2 {
         // SAFETY: forwards the raw 8x8 prepared-warp MC contract.
         unsafe {
             warp_affine_8x8t_8bpc_sse2_inner(tmp, tmp_stride, src.cast(), src_stride, abcd, mx, my)
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    unsafe fn warp_16bpc_mid_sse2(
+        mid: &mut [[i16; 8]; 15],
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        bitdepth_max: u16,
+    ) {
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        for y in 0..15 {
+            let src_row = unsafe {
+                src.cast::<u8>()
+                    .offset((y as isize - 3) * src_stride)
+                    .cast::<u16>()
+            };
+            let row_mx = mx + y as i32 * i32::from(abcd[1]);
+            for x in 0..8 {
+                let filter = warp_filter(row_mx + x as i32 * i32::from(abcd[0]));
+                // SAFETY: warp MC supplies the eight-pixel horizontal source window.
+                let value = unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), filter) };
+                mid[y][x] = match ib {
+                    4 => (value + 4) >> 3,
+                    2 => (value + 16) >> 5,
+                    _ => unreachable!(),
+                } as i16;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn warp_affine_8x8_16bpc_sse2_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: u16,
+    ) {
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let mut mid = [[0i16; 8]; 15];
+        // SAFETY: caller provides the 8x8 warp source contract.
+        unsafe { warp_16bpc_mid_sse2(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        for y in 0..8 {
+            let dst_row = unsafe {
+                dst.cast::<u8>()
+                    .offset(y as isize * dst_stride)
+                    .cast::<u16>()
+            };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                // SAFETY: `mid[y..]` provides the vertical eight-tap intermediate window.
+                let value = unsafe { dot_8_warp_mid_sse2(&mid[y..], x, filter) };
+                let value = match ib {
+                    4 => (value + 1024) >> 11,
+                    2 => (value + 256) >> 9,
+                    _ => unreachable!(),
+                };
+                // SAFETY: x is within the current destination row.
+                unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn warp_affine_8x8_16bpc_sse2(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        // SAFETY: forwards the raw 8x8 warp MC contract.
+        unsafe {
+            warp_affine_8x8_16bpc_sse2_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                abcd,
+                mx,
+                my,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn warp_affine_8x8t_16bpc_sse2_inner(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: u16,
+    ) {
+        let mut mid = [[0i16; 8]; 15];
+        // SAFETY: caller provides the 8x8 warp source contract.
+        unsafe { warp_16bpc_mid_sse2(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        for y in 0..8 {
+            let tmp_row = unsafe { tmp.add(y * tmp_stride) };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                // SAFETY: `mid[y..]` provides the vertical eight-tap intermediate window.
+                let value = (unsafe { dot_8_warp_mid_sse2(&mid[y..], x, filter) } + 64) >> 7;
+                // SAFETY: x is within the current temporary row.
+                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn warp_affine_8x8t_16bpc_sse2(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        tmp_len: usize,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        assert!(tmp_len >= tmp_stride * 8);
+        // SAFETY: forwards the raw 8x8 prepared-warp MC contract.
+        unsafe {
+            warp_affine_8x8t_16bpc_sse2_inner(
+                tmp,
+                tmp_stride,
+                src.cast(),
+                src_stride,
+                abcd,
+                mx,
+                my,
+                bitdepth_max as u16,
+            )
         };
     }
 
@@ -10008,6 +10194,78 @@ mod sse2 {
                         );
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn warp_16bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 32;
+            const DST_STRIDE: usize = 12;
+            const TMP_STRIDE: usize = 11;
+            const ABCD: [i16; 4] = [99, -57, 73, 51];
+            for bitdepth_max in [1023u16, 4095] {
+                let src = (0..SRC_STRIDE * 15)
+                    .map(|i| (i * 977 % (usize::from(bitdepth_max) + 1)) as u16)
+                    .collect::<Vec<_>>();
+                let mut mid = [[0i16; 8]; 15];
+                for y in 0..15 {
+                    let row_mx = y as i32 * i32::from(ABCD[1]);
+                    for x in 0..8 {
+                        let filter = warp_filter(row_mx + x as i32 * i32::from(ABCD[0]));
+                        let sum = (0..8)
+                            .map(|tap| i32::from(src[y * SRC_STRIDE + x + tap]) * i32::from(filter[tap]))
+                            .sum::<i32>();
+                        mid[y][x] = if bitdepth_max == 1023 {
+                            ((sum + 4) >> 3) as i16
+                        } else {
+                            ((sum + 16) >> 5) as i16
+                        };
+                    }
+                }
+                let mut expected_dst = vec![0xa5a5; DST_STRIDE * 8];
+                let mut expected_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+                for y in 0..8 {
+                    let row_my = y as i32 * i32::from(ABCD[3]);
+                    for x in 0..8 {
+                        let filter = warp_filter(row_my + x as i32 * i32::from(ABCD[2]));
+                        let sum = (0..8)
+                            .map(|tap| i32::from(mid[y + tap][x]) * i32::from(filter[tap]))
+                            .sum::<i32>();
+                        expected_dst[y * DST_STRIDE + x] = if bitdepth_max == 1023 {
+                            clip_u16((sum + 1024) >> 11, bitdepth_max)
+                        } else {
+                            clip_u16((sum + 256) >> 9, bitdepth_max)
+                        };
+                        expected_tmp[y * TMP_STRIDE + x] = ((sum + 64) >> 7) as i16 - 8192;
+                    }
+                }
+                let mut got_dst = vec![0xa5a5; DST_STRIDE * 8];
+                let mut got_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+                // SAFETY: source has three-pixel padding on every side of the 8x8 warp block.
+                unsafe {
+                    warp_affine_8x8_16bpc_ssse3_inner(
+                        got_dst.as_mut_ptr(),
+                        (DST_STRIDE * size_of::<u16>()) as isize,
+                        src.as_ptr().add(3 * SRC_STRIDE + 3),
+                        (SRC_STRIDE * size_of::<u16>()) as isize,
+                        &ABCD,
+                        0,
+                        0,
+                        bitdepth_max,
+                    );
+                    warp_affine_8x8t_16bpc_ssse3_inner(
+                        got_tmp.as_mut_ptr(),
+                        TMP_STRIDE,
+                        src.as_ptr().add(3 * SRC_STRIDE + 3),
+                        (SRC_STRIDE * size_of::<u16>()) as isize,
+                        &ABCD,
+                        0,
+                        0,
+                        bitdepth_max,
+                    );
+                }
+                assert_eq!(got_dst, expected_dst, "bitdepth_max={bitdepth_max}");
+                assert_eq!(got_tmp, expected_tmp, "bitdepth_max={bitdepth_max}");
             }
         }
 
@@ -17214,8 +17472,8 @@ impl Rav1dMCDSPContext {
                 SmoothSharp8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
-            self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_16bpc_sse2);
-            self.warp8x8t = warp8x8t::Fn::new(sse2::warp_affine_8x8t_16bpc_sse2);
+            self.warp8x8 = warp8x8::Fn::new(warp_affine_8x8_c_erased::<BD>);
+            self.warp8x8t = warp8x8t::Fn::new(warp_affine_8x8t_c_erased::<BD>);
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
@@ -17254,6 +17512,8 @@ impl Rav1dMCDSPContext {
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
+            self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_16bpc_ssse3);
+            self.warp8x8t = warp8x8t::Fn::new(sse2::warp_affine_8x8t_16bpc_ssse3);
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(sse2::put_bilin_16bpc_ssse3),
@@ -17353,6 +17613,8 @@ impl Rav1dMCDSPContext {
                 Filter2d::Bilinear as usize,
                 mct_scaled::Fn::new(sse2::prep_bilin_scaled_16bpc_sse2),
             );
+            self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_16bpc_sse2);
+            self.warp8x8t = warp8x8t::Fn::new(sse2::warp_affine_8x8t_16bpc_sse2);
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
