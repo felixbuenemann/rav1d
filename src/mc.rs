@@ -5705,6 +5705,199 @@ mod sse2 {
         };
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn copy_u16_sse2(dst: *mut u16, src: *const u16, len: usize) {
+        let mut offset = 0;
+        while offset + 8 <= len {
+            // SAFETY: each iteration operates on the next in-bounds eight-pixel chunk.
+            let pixels = unsafe { _mm_loadu_si128(src.add(offset).cast::<__m128i>()) };
+            // SAFETY: each iteration operates on the next in-bounds eight-pixel chunk.
+            unsafe { _mm_storeu_si128(dst.add(offset).cast::<__m128i>(), pixels) };
+            offset += 8;
+        }
+        while offset < len {
+            // SAFETY: `offset < len` and points into the caller-provided ranges.
+            unsafe { dst.add(offset).write(src.add(offset).read()) };
+            offset += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn copy_edge_u16_sse2(dst: *mut u16, src: *const u16, len: usize) {
+        let mut offset = 0;
+        while offset < len {
+            // SAFETY: the edge-emulation contract provides padded rows for the
+            // assembly-equivalent eight-pixel load and store.
+            let pixels = unsafe { _mm_loadu_si128(src.add(offset).cast::<__m128i>()) };
+            // SAFETY: same padded-row contract as the source load.
+            unsafe { _mm_storeu_si128(dst.add(offset).cast::<__m128i>(), pixels) };
+            offset += 8;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn fill_edge_u16_sse2(dst: *mut u16, src: *const u16, len: usize) {
+        // Direct `movd; pshuflw q0000; punpcklqdq` translation.
+        let pixels = _mm_shufflelo_epi16::<0>(unsafe { _mm_loadu_si32(src.cast()) });
+        let pixels = _mm_unpacklo_epi64(pixels, pixels);
+        let mut offset = 0;
+        while offset < len {
+            // SAFETY: the edge-emulation contract provides padded rows for the
+            // assembly-equivalent eight-pixel store.
+            unsafe { _mm_storeu_si128(dst.add(offset).cast::<__m128i>(), pixels) };
+            offset += 8;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same pixel-level memory contract as the 16-bit `emu_edge` DSP
+    /// function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn emu_edge_16bpc_sse2_inner(
+        bw: usize,
+        bh: usize,
+        iw: usize,
+        ih: usize,
+        x: isize,
+        y: isize,
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+    ) {
+        let ref_x = x.clamp(0, iw as isize - 1);
+        let ref_y = y.clamp(0, ih as isize - 1);
+        // SAFETY: strides are expressed in bytes by the raw DSP interface.
+        let src = unsafe {
+            src.cast::<u8>()
+                .offset(ref_y * src_stride)
+                .cast::<u16>()
+                .add(ref_x as usize)
+        };
+        let left_ext = (-x).clamp(0, bw as isize - 1) as usize;
+        let right_ext = (x + bw as isize - iw as isize).clamp(0, bw as isize - 1) as usize;
+        let top_ext = (-y).clamp(0, bh as isize - 1) as usize;
+        let bottom_ext = (y + bh as isize - ih as isize).clamp(0, bh as isize - 1) as usize;
+        let center_w = bw - left_ext - right_ext;
+        let center_h = bh - top_ext - bottom_ext;
+
+        for row in 0..center_h {
+            // SAFETY: strides are expressed in bytes by the raw DSP interface.
+            let dst_row = unsafe {
+                dst.cast::<u8>()
+                    .offset((top_ext + row) as isize * dst_stride)
+                    .cast::<u16>()
+            };
+            // SAFETY: strides are expressed in bytes by the raw DSP interface.
+            let src_row = unsafe {
+                src.cast::<u8>()
+                    .offset(row as isize * src_stride)
+                    .cast::<u16>()
+            };
+            if left_ext != 0 {
+                // SAFETY: mirrors `movd; pshuflw; punpcklqdq` in the left loop.
+                unsafe { fill_edge_u16_sse2(dst_row, src_row, left_ext) };
+            }
+            // SAFETY: mirrors the vector-only body loop.
+            unsafe { copy_edge_u16_sse2(dst_row.add(left_ext), src_row, center_w) };
+            if right_ext != 0 {
+                // SAFETY: mirrors `movd; pshuflw; punpcklqdq` in the right loop.
+                unsafe {
+                    fill_edge_u16_sse2(
+                        dst_row.add(left_ext + center_w),
+                        src_row.add(center_w - 1),
+                        right_ext,
+                    )
+                };
+            }
+        }
+
+        // SAFETY: `center_h > 0` by the edge-emulation contract.
+        let first_row = unsafe {
+            dst.cast::<u8>()
+                .offset(top_ext as isize * dst_stride)
+                .cast::<u16>()
+        };
+        for offset in (0..bw).step_by(8) {
+            // SAFETY: the padded-row contract provides this eight-pixel load.
+            let pixels = unsafe { _mm_loadu_si128(first_row.add(offset).cast()) };
+            for row in 0..top_ext {
+                // SAFETY: mirrors the assembly's column-first top-edge stores.
+                unsafe {
+                    _mm_storeu_si128(
+                        dst.cast::<u8>()
+                            .offset(row as isize * dst_stride)
+                            .cast::<u16>()
+                            .add(offset)
+                            .cast(),
+                        pixels,
+                    )
+                };
+            }
+        }
+        // SAFETY: `center_h > 0` and this identifies its final row.
+        let last_row = unsafe {
+            dst.cast::<u8>()
+                .offset((top_ext + center_h - 1) as isize * dst_stride)
+                .cast::<u16>()
+        };
+        for offset in (0..bw).step_by(8) {
+            // SAFETY: the padded-row contract provides this eight-pixel load.
+            let pixels = unsafe { _mm_loadu_si128(last_row.add(offset).cast()) };
+            for row in 0..bottom_ext {
+                // SAFETY: mirrors the assembly's column-first bottom-edge stores.
+                unsafe {
+                    _mm_storeu_si128(
+                        dst.cast::<u8>()
+                            .offset((top_ext + center_h + row) as isize * dst_stride)
+                            .cast::<u16>()
+                            .add(offset)
+                            .cast(),
+                        pixels,
+                    )
+                };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `emu_edge` DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn emu_edge_16bpc_sse2(
+        bw: isize,
+        bh: isize,
+        iw: isize,
+        ih: isize,
+        x: isize,
+        y: isize,
+        dst: *mut [DynPixel; EMU_EDGE_LEN],
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        _src: *const FFISafe<Rav1dPictureDataComponent>,
+    ) {
+        assert!(bw > 0 && bh > 0 && iw > 0 && ih > 0);
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe {
+            emu_edge_16bpc_sse2_inner(
+                bw as usize,
+                bh as usize,
+                iw as usize,
+                ih as usize,
+                x,
+                y,
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+            )
+        };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -6270,6 +6463,52 @@ mod sse2 {
                     )
                 };
                 assert_eq!(got, expected);
+            }
+        }
+
+        #[test]
+        fn emu_edge_16bpc_sse2_matches_clamped_source() {
+            const SRC_STRIDE: usize = 24;
+            const DST_STRIDE: usize = 32;
+            const IW: usize = 19;
+            const IH: usize = 11;
+            const BW: usize = 23;
+            const BH: usize = 15;
+            let src = (0..SRC_STRIDE * IH)
+                .map(|i| (i * 977) as u16)
+                .collect::<Vec<_>>();
+            for (x, y) in [(-5, -4), (6, 3)] {
+                let mut got = vec![0xa5a5; DST_STRIDE * BH];
+                let mut expected = got.clone();
+                for row in 0..BH {
+                    for col in 0..BW {
+                        let src_y = (y + row as isize).clamp(0, IH as isize - 1) as usize;
+                        let src_x = (x + col as isize).clamp(0, IW as isize - 1) as usize;
+                        expected[row * DST_STRIDE + col] = src[src_y * SRC_STRIDE + src_x];
+                    }
+                }
+                // SAFETY: all dimensions and byte strides describe the allocated test buffers.
+                unsafe {
+                    emu_edge_16bpc_sse2_inner(
+                        BW,
+                        BH,
+                        IW,
+                        IH,
+                        x,
+                        y,
+                        got.as_mut_ptr(),
+                        (DST_STRIDE * size_of::<u16>()) as isize,
+                        src.as_ptr(),
+                        (SRC_STRIDE * size_of::<u16>()) as isize,
+                    )
+                };
+                for row in 0..BH {
+                    assert_eq!(
+                        &got[row * DST_STRIDE..row * DST_STRIDE + BW],
+                        &expected[row * DST_STRIDE..row * DST_STRIDE + BW],
+                        "x={x}, y={y}, row={row}",
+                    );
+                }
             }
         }
     }
@@ -12021,6 +12260,7 @@ impl Rav1dMCDSPContext {
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
+            self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
