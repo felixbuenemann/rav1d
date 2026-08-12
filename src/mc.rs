@@ -648,7 +648,7 @@ mod sse2 {
         SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
     use crate::x86_intrinsics::{
-        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32,
+        __m128i, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32,
         _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16,
         _mm_maddubs_epi16,
         _mm_insert_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhi_epi16, _mm_mulhrs_epi16,
@@ -3961,12 +3961,47 @@ mod sse2 {
         };
     }
 
+    /// Direct `psubw; paddw; pmulhw; paddw; pmulhrsw; packuswb`
+    /// translation of the assembly's `MASK` macro.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mask_8bpc_ssse3_16px(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        mask: *const u8,
+    ) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let mask = unsafe { _mm_loadu_si128(mask.cast()) };
+        // `psubb; paddb; punpckl/hbw`: make the two `-mask << 9` factors.
+        let neg_mask = _mm_sub_epi8(zero, mask);
+        let neg_mask = _mm_add_epi8(neg_mask, neg_mask);
+        let factor_lo = _mm_unpacklo_epi8(zero, neg_mask);
+        let factor_hi = _mm_unpackhi_epi8(zero, neg_mask);
+        let a_lo = unsafe { _mm_loadu_si128(tmp1.cast()) };
+        let a_hi = unsafe { _mm_loadu_si128(tmp1.add(8).cast()) };
+        let b_lo = unsafe { _mm_loadu_si128(tmp2.cast()) };
+        let b_hi = unsafe { _mm_loadu_si128(tmp2.add(8).cast()) };
+        let diff_lo = _mm_sub_epi16(b_lo, a_lo);
+        let diff_hi = _mm_sub_epi16(b_hi, a_hi);
+        let diff_lo = _mm_add_epi16(diff_lo, diff_lo);
+        let diff_hi = _mm_add_epi16(diff_hi, diff_hi);
+        let lo = _mm_mulhrs_epi16(
+            _mm_add_epi16(b_lo, _mm_mulhi_epi16(diff_lo, factor_lo)),
+            _mm_set1_epi16(2048),
+        );
+        let hi = _mm_mulhrs_epi16(
+            _mm_add_epi16(b_hi, _mm_mulhi_epi16(diff_hi, factor_hi)),
+            _mm_set1_epi16(2048),
+        );
+        _mm_packus_epi16(lo, hi)
+    }
+
     /// # Safety
     ///
     /// Has the 8-bit compound-mask memory contract, and `mask` contains at
     /// least `w * h` weights in the range 0..=64.
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn mask_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn mask_8bpc_ssse3_inner(
         dst: *mut u8,
         dst_stride: isize,
         tmp1: &[i16; COMPINTER_LEN],
@@ -3975,49 +4010,74 @@ mod sse2 {
         h: usize,
         mask: &[u8],
     ) {
-        let round = _mm_set1_epi32(512);
-        let max_weight = _mm_set1_epi16(64);
-        let zero = _mm_setzero_si128();
-        for y in 0..h {
-            // SAFETY: the caller guarantees every destination row is valid.
-            let dst = unsafe { dst.offset(y as isize * dst_stride) };
-            let mut x = 0;
-            while x + 4 <= w {
-                let offset = y * w + x;
-                // SAFETY: x + 4 <= w and both temporary buffers have w * h values.
-                let a = unsafe { _mm_loadl_epi64(tmp1.as_ptr().add(offset).cast::<__m128i>()) };
-                // SAFETY: same bounds as the load from tmp1.
-                let b = unsafe { _mm_loadl_epi64(tmp2.as_ptr().add(offset).cast::<__m128i>()) };
-                // SAFETY: x + 4 <= w covers four mask bytes.
-                let mask_bytes = _mm_cvtsi32_si128(unsafe {
-                    std::ptr::read_unaligned(mask.as_ptr().add(offset).cast::<u32>()) as i32
-                });
-                let mask = _mm_unpacklo_epi8(mask_bytes, zero);
-                let weights = _mm_unpacklo_epi16(mask, _mm_sub_epi16(max_weight, mask));
-                let sum = _mm_srai_epi32::<10>(_mm_add_epi32(
-                    _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weights),
-                    round,
-                ));
-                let pixels = _mm_packus_epi16(_mm_packs_epi32(sum, zero), zero);
-                // SAFETY: x + 4 <= w, and unaligned output is permitted.
-                unsafe {
-                    dst.add(x)
-                        .cast::<u32>()
-                        .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
-                };
-                x += 4;
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(
+            (w == 4 && h % 4 == 0) || (w == 8 && h % 2 == 0) || w >= 16,
+            "the assembly jump table has only 4x4, 8x2, and 16-pixel paths"
+        );
+        assert_eq!(mask.len(), w * h);
+        let tmp1 = tmp1.as_ptr();
+        let tmp2 = tmp2.as_ptr();
+        let mask = mask.as_ptr();
+        match w {
+            4 => {
+                for y in (0..h).step_by(4) {
+                    let pixels = unsafe {
+                        mask_8bpc_ssse3_16px(
+                            tmp1.add(y * w),
+                            tmp2.add(y * w),
+                            mask.add(y * w),
+                        )
+                    };
+                    unsafe {
+                        _mm_storeu_si32(dst.offset(y as isize * dst_stride).cast(), pixels);
+                        _mm_storeu_si32(
+                            dst.offset((y + 1) as isize * dst_stride).cast(),
+                            _mm_srli_si128::<4>(pixels),
+                        );
+                        _mm_storeu_si32(
+                            dst.offset((y + 2) as isize * dst_stride).cast(),
+                            _mm_srli_si128::<8>(pixels),
+                        );
+                        _mm_storeu_si32(
+                            dst.offset((y + 3) as isize * dst_stride).cast(),
+                            _mm_srli_si128::<12>(pixels),
+                        );
+                    }
+                }
             }
-            while x < w {
-                let offset = y * w + x;
-                let weight = i32::from(mask[offset]);
-                let pixel = ((i32::from(tmp1[offset]) * weight
-                    + i32::from(tmp2[offset]) * (64 - weight)
-                    + 512)
-                    >> 10)
-                    .clamp(0, 255) as u8;
-                // SAFETY: x < w and this is a row-local store.
-                unsafe { dst.add(x).write(pixel) };
-                x += 1;
+            8 => {
+                for y in (0..h).step_by(2) {
+                    let pixels = unsafe {
+                        mask_8bpc_ssse3_16px(
+                            tmp1.add(y * w),
+                            tmp2.add(y * w),
+                            mask.add(y * w),
+                        )
+                    };
+                    unsafe {
+                        _mm_storel_epi64(dst.offset(y as isize * dst_stride).cast(), pixels);
+                        _mm_storel_epi64(
+                            dst.offset((y + 1) as isize * dst_stride).cast(),
+                            _mm_srli_si128::<8>(pixels),
+                        );
+                    }
+                }
+            }
+            _ => {
+                for y in 0..h {
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    for x in (0..w).step_by(16) {
+                        let pixels = unsafe {
+                            mask_8bpc_ssse3_16px(
+                                tmp1.add(y * w + x),
+                                tmp2.add(y * w + x),
+                                mask.add(y * w + x),
+                            )
+                        };
+                        unsafe { _mm_storeu_si128(dst_row.add(x).cast(), pixels) };
+                    }
+                }
             }
         }
     }
@@ -4025,8 +4085,8 @@ mod sse2 {
     /// # Safety
     ///
     /// Has the same contract as the `mask` DSP raw function pointer.
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn mask_8bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn mask_8bpc_ssse3(
         dst: *mut DynPixel,
         dst_stride: isize,
         tmp1: &[i16; COMPINTER_LEN],
@@ -4043,7 +4103,7 @@ mod sse2 {
         debug_assert!(mask.iter().all(|&weight| weight <= 64));
         // SAFETY: forwards the validated dimensions and the caller contract.
         unsafe {
-            mask_8bpc_sse2_inner(
+            mask_8bpc_ssse3_inner(
                 dst.cast(),
                 dst_stride,
                 tmp1,
@@ -4561,6 +4621,7 @@ mod sse2 {
     }
 
 
+
     /// # Safety
     ///
     /// `dst` must address `h` rows of `w` writable bytes; `tmp` and `mask`
@@ -5044,6 +5105,47 @@ mod sse2 {
                     };
                     assert_eq!(got, expected, "{w}x{h}, weight={weight}");
                 }
+            }
+        }
+
+        #[test]
+        fn mask_8bpc_ssse3_matches_scalar_formula() {
+            const STRIDE: usize = 160;
+            for (w, h) in [(4, 4), (8, 4), (16, 3), (32, 3), (64, 2), (128, 1)] {
+                let mut tmp1 = [0i16; COMPINTER_LEN];
+                let mut tmp2 = [0i16; COMPINTER_LEN];
+                for i in 0..w * h {
+                    tmp1[i] = ((i * 97 % 14_345) as i32 - 5_132) as i16;
+                    tmp2[i] = ((i * 43 % 14_345) as i32 - 5_132) as i16;
+                }
+                let mask = (0..w * h).map(|i| (i * 29 % 65) as u8).collect::<Vec<_>>();
+                let mut got = vec![0xa5; STRIDE * h];
+                let mut expected = got.clone();
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        let weight = i32::from(mask[i]);
+                        expected[y * STRIDE + x] =
+                            ((i32::from(tmp1[i]) * weight
+                                + i32::from(tmp2[i]) * (64 - weight)
+                                + 512)
+                                >> 10)
+                                .clamp(0, 255) as u8;
+                    }
+                }
+                // SAFETY: `got` has `h` rows of at least `w` bytes at the given stride.
+                unsafe {
+                    mask_8bpc_ssse3_inner(
+                        got.as_mut_ptr(),
+                        STRIDE as isize,
+                        &tmp1,
+                        &tmp2,
+                        w,
+                        h,
+                        &mask,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{h}");
             }
         }
 
@@ -10764,7 +10866,6 @@ impl Rav1dMCDSPContext {
             );
             self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_8bpc_sse2);
             self.warp8x8t = warp8x8t::Fn::new(sse2::warp_affine_8x8t_8bpc_sse2);
-            self.mask = mask::Fn::new(sse2::mask_8bpc_sse2);
             self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
                 I420 => w_mask::Fn::new(sse2::w_mask_420_8bpc_sse2),
                 I422 => w_mask::Fn::new(sse2::w_mask_422_8bpc_sse2),
@@ -10779,6 +10880,7 @@ impl Rav1dMCDSPContext {
             );
             self.avg = avg::Fn::new(sse2::avg_8bpc_ssse3);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_8bpc_ssse3);
+            self.mask = mask::Fn::new(sse2::mask_8bpc_ssse3);
             self.blend = blend::Fn::new(sse2::blend_8bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_8bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_8bpc_ssse3);
