@@ -640,10 +640,12 @@ fn avg_rust<BD: BitDepth>(
 mod neon {
     use std::arch::aarch64::{
         int16x8_t, uint8x16_t, vaddq_s16, vaddq_s32, vcombine_s16, vcombine_u8, vdup_n_s16,
-        vdupq_n_s16, vdupq_n_s32, vget_high_u8, vget_lane_u32, vget_low_u8, vld1_s16,
-        vld1q_s16, vmlal_n_s16, vmull_n_s16, vnegq_s16, vqdmulhq_s16, vqmovn_s32,
-        vqmovun_s16, vqrshrun_n_s16, vreinterpret_u32_u8, vreinterpretq_u32_u8,
-        vshlq_n_s16, vshrq_n_s32, vst1_u8, vst1q_lane_u32, vst1q_u8, vsubq_s16,
+        vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vget_high_u8, vget_lane_u32, vget_low_u16,
+        vget_low_u8, vld1_s16, vld1_u8, vld1q_s16, vld1q_u8, vmlal_n_s16, vmlal_s16, vmovl_u8, vmull_n_s16,
+        vmull_s16, vnegq_s16, vqdmulhq_s16, vqmovn_s32, vqmovun_s16, vqrshrun_n_s16,
+        vreinterpret_s16_u16, vreinterpret_u32_u8, vreinterpretq_s16_u16,
+        vreinterpretq_u32_u8, vshll_n_u8, vshlq_n_s16, vshrq_n_s32, vst1_u8, vst1q_lane_u32,
+        vst1q_u8, vmulq_u8, vsub_s16, vsubq_s16,
     };
     use std::ffi::c_int;
 
@@ -1033,6 +1035,217 @@ mod neon {
             )
         };
     }
+
+    /// Direct translation of the ARM `mask` macro: multiply each mask byte by
+    /// 254, widen and shift it, then use the two `sqdmulh` results to blend
+    /// the predictors before the saturating rounding narrow.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn mask_16px_neon(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        mask: *const u8,
+    ) -> uint8x16_t {
+        let mask = unsafe { vld1q_u8(mask) };
+        let tmp1_lo = unsafe { vld1q_s16(tmp1) };
+        let tmp1_hi = unsafe { vld1q_s16(tmp1.add(8)) };
+        let mask = vmulq_u8(mask, vdupq_n_u8(254));
+        let tmp2_lo = unsafe { vld1q_s16(tmp2) };
+        let tmp2_hi = unsafe { vld1q_s16(tmp2.add(8)) };
+        let mask_lo = vreinterpretq_s16_u16(vshll_n_u8::<8>(vget_low_u8(mask)));
+        let mask_hi = vreinterpretq_s16_u16(vshll_n_u8::<8>(vget_high_u8(mask)));
+        let tmp1_lo = vsubq_s16(tmp2_lo, tmp1_lo);
+        let tmp1_hi = vsubq_s16(tmp2_hi, tmp1_hi);
+        let tmp1_lo = vqdmulhq_s16(tmp1_lo, mask_lo);
+        let tmp1_hi = vqdmulhq_s16(tmp1_hi, mask_hi);
+        let tmp1_lo = vaddq_s16(tmp2_lo, tmp1_lo);
+        let tmp1_hi = vaddq_s16(tmp2_hi, tmp1_hi);
+        vcombine_u8(
+            vqrshrun_n_s16::<4>(tmp1_lo),
+            vqrshrun_n_s16::<4>(tmp1_hi),
+        )
+    }
+
+    /// Direct translation of the width-specialized ARM `mask_8bpc_neon`
+    /// routine. It intentionally has no scalar tail; all supported block sizes
+    /// follow the same NEON load, blend, narrow, and store schedule as assembly.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn mask_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: usize,
+        h: usize,
+        mask: &[u8],
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        let tmp1 = tmp1.as_ptr();
+        let tmp2 = tmp2.as_ptr();
+        let mask = mask.as_ptr();
+
+        macro_rules! mask {
+            ($offset:expr) => {
+                unsafe { mask_16px_neon(tmp1.add($offset), tmp2.add($offset), mask.add($offset)) }
+            };
+        }
+        macro_rules! row {
+            ($y:expr) => {
+                unsafe { dst.offset($y as isize * dst_stride) }
+            };
+        }
+        macro_rules! store4 {
+            ($dst:expr, $pixels:expr, $lane:literal) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1q_lane_u32::<$lane>(dst.cast(), vreinterpretq_u32_u8(pixels)) }
+            }};
+        }
+        macro_rules! store8 {
+            ($dst:expr, $pixels:expr) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1_u8(dst, pixels) }
+            }};
+        }
+        macro_rules! store16 {
+            ($dst:expr, $pixels:expr) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1q_u8(dst, pixels) }
+            }};
+        }
+
+        match w {
+            4 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels = mask!(y * w);
+                    store4!(row!(y), pixels, 0);
+                    store4!(row!(y + 1), pixels, 1);
+                    store4!(row!(y + 2), pixels, 2);
+                    store4!(row!(y + 3), pixels, 3);
+                }
+            }
+            8 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels0 = mask!(y * w);
+                    store8!(row!(y), vget_low_u8(pixels0));
+                    let pixels1 = mask!((y + 2) * w);
+                    store8!(row!(y + 1), vget_high_u8(pixels0));
+                    store8!(row!(y + 2), vget_low_u8(pixels1));
+                    store8!(row!(y + 3), vget_high_u8(pixels1));
+                }
+            }
+            16 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels0 = mask!(y * w);
+                    let pixels1 = mask!((y + 1) * w);
+                    store16!(row!(y), pixels0);
+                    let pixels2 = mask!((y + 2) * w);
+                    store16!(row!(y + 1), pixels1);
+                    let pixels3 = mask!((y + 3) * w);
+                    store16!(row!(y + 2), pixels2);
+                    store16!(row!(y + 3), pixels3);
+                }
+            }
+            32 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let dst0 = row!(y);
+                    let dst1 = row!(y + 1);
+                    let pixels0 = mask!(y * w);
+                    let pixels1 = mask!(y * w + 16);
+                    let pixels2 = mask!((y + 1) * w);
+                    store16!(dst0, pixels0);
+                    store16!(unsafe { dst0.add(16) }, pixels1);
+                    let pixels3 = mask!((y + 1) * w + 16);
+                    store16!(dst1, pixels2);
+                    store16!(unsafe { dst1.add(16) }, pixels3);
+                }
+            }
+            64 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let dst0 = row!(y);
+                    let dst1 = row!(y + 1);
+                    let pixels0 = mask!(y * w);
+                    let pixels1 = mask!(y * w + 16);
+                    let pixels2 = mask!(y * w + 32);
+                    let pixels3 = mask!(y * w + 48);
+                    let pixels4 = mask!((y + 1) * w);
+                    let pixels5 = mask!((y + 1) * w + 16);
+                    store16!(dst0, pixels0);
+                    store16!(unsafe { dst0.add(16) }, pixels1);
+                    store16!(unsafe { dst0.add(32) }, pixels2);
+                    store16!(unsafe { dst0.add(48) }, pixels3);
+                    let pixels6 = mask!((y + 1) * w + 32);
+                    let pixels7 = mask!((y + 1) * w + 48);
+                    store16!(dst1, pixels4);
+                    store16!(unsafe { dst1.add(16) }, pixels5);
+                    store16!(unsafe { dst1.add(32) }, pixels6);
+                    store16!(unsafe { dst1.add(48) }, pixels7);
+                }
+            }
+            128 => {
+                for y in 0..h {
+                    let dst = row!(y);
+                    let pixels0 = mask!(y * w);
+                    let pixels1 = mask!(y * w + 16);
+                    let pixels2 = mask!(y * w + 32);
+                    let pixels3 = mask!(y * w + 48);
+                    let pixels4 = mask!(y * w + 64);
+                    let pixels5 = mask!(y * w + 80);
+                    store16!(dst, pixels0);
+                    store16!(unsafe { dst.add(16) }, pixels1);
+                    store16!(unsafe { dst.add(32) }, pixels2);
+                    store16!(unsafe { dst.add(48) }, pixels3);
+                    let pixels6 = mask!(y * w + 96);
+                    let pixels7 = mask!(y * w + 112);
+                    store16!(unsafe { dst.add(64) }, pixels4);
+                    store16!(unsafe { dst.add(80) }, pixels5);
+                    store16!(unsafe { dst.add(96) }, pixels6);
+                    store16!(unsafe { dst.add(112) }, pixels7);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `mask` DSP raw function pointer.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn mask_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: i32,
+        h: i32,
+        mask: *const u8,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        // SAFETY: the raw DSP contract covers w * h mask bytes.
+        let mask = unsafe { std::slice::from_raw_parts(mask, w as usize * h as usize) };
+        debug_assert!(mask.iter().all(|&weight| weight <= 64));
+        // SAFETY: forwards the validated dimensions and the caller contract.
+        unsafe {
+            mask_8bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                tmp1,
+                tmp2,
+                w as usize,
+                h as usize,
+                mask,
+            )
+        };
+    }
 }
 
 #[cfg(all(test, feature = "rust_simd", target_arch = "aarch64"))]
@@ -1108,6 +1321,49 @@ mod neon_tests {
                 };
                 assert_eq!(got, expected, "{w}x{h}, weight={weight}");
             }
+        }
+    }
+
+    #[test]
+    fn mask_8bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 160;
+        for &(w, h) in &[(4, 4), (8, 4), (16, 4), (32, 4), (64, 2), (128, 1)] {
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            let mut mask = vec![0u8; w * h];
+            for i in 0..w * h {
+                tmp1[i] = ((i * 97 % 14345) as i32 - 5132) as i16;
+                tmp2[i] = ((i * 43 % 14345) as i32 - 5132) as i16;
+                mask[i] = (i * 29 % 65) as u8;
+            }
+            let mut got = vec![0xa5; STRIDE * h];
+            let mut expected = got.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let multiplier = ((u16::from(mask[i]) * 254) as u8 as u16) << 8;
+                    let multiplier = multiplier as i16;
+                    let diff = i32::from(tmp2[i]) - i32::from(tmp1[i]);
+                    let scaled = ((2 * diff * i32::from(multiplier)) >> 16)
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                    let blended = i32::from(tmp2[i]) + scaled;
+                    expected[y * STRIDE + x] = ((blended + 8) >> 4).clamp(0, 255) as u8;
+                }
+            }
+
+            // SAFETY: `got` has h rows of at least w bytes at the given stride.
+            unsafe {
+                neon::mask_8bpc_neon_inner(
+                    got.as_mut_ptr(),
+                    STRIDE as isize,
+                    &tmp1,
+                    &tmp2,
+                    w,
+                    h,
+                    &mask,
+                )
+            };
+            assert_eq!(got, expected, "{w}x{h}");
         }
     }
 }
@@ -2845,6 +3101,7 @@ impl Rav1dMCDSPContext {
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
             self.avg = avg::Fn::new(neon::avg_8bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_8bpc_neon);
+            self.mask = mask::Fn::new(neon::mask_8bpc_neon);
         }
         self
     }
