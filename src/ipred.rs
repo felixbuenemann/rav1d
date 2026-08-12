@@ -562,12 +562,12 @@ mod sse2 {
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
         _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_loadl_epi64,
         _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16, _mm_maddubs_epi16,
-        _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_or_si128, _mm_set1_epi16,
+        _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16,
         _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
         _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128,
         _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
-        _mm_xor_si128,
+        _mm_unpacklo_epi8, _mm_xor_si128,
     };
 
     use super::*;
@@ -877,6 +877,69 @@ mod sse2 {
             _mm_and_si128(left_invalid, non_left),
             _mm_andnot_si128(left_invalid, left),
         )
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_paeth_8bpc_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        tl_ptr: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        debug_assert!(matches!(BD::BPC, BPC::BPC8));
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let tl = unsafe { reconstruct_topleft::<BD>(tl_ptr, topleft_off) };
+        let width = width as usize;
+        let height = height as usize;
+        let topleft = tl[topleft_off].as_::<c_int>();
+        for y in 0..height {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            let left = tl[topleft_off - (y + 1)].as_::<c_int>();
+            let top = tl[topleft_off + 1..].as_ptr().cast::<u8>();
+            let mut x = 0;
+            while x + 8 <= width {
+                // SAFETY: The prediction edge contains eight readable bytes.
+                let top_values = unsafe { _mm_loadl_epi64(top.add(x).cast::<__m128i>()) };
+                let top_values = _mm_unpacklo_epi8(top_values, _mm_setzero_si128());
+                // SAFETY: The helper operates on eight widened u8 lanes.
+                let values =
+                    unsafe { paeth_16bpc_sse2_pixels(top_values, left as i16, topleft as i16) };
+                let values = _mm_packus_epi16(values, _mm_setzero_si128());
+                // SAFETY: The destination has eight writable pixels remaining.
+                unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), values) };
+                x += 8;
+            }
+            while x < width {
+                let top = tl[topleft_off + 1 + x].as_::<c_int>();
+                let base = left + top - topleft;
+                let ldiff = (left - base).abs();
+                let tdiff = (top - base).abs();
+                let tldiff = (topleft - base).abs();
+                let value = if ldiff <= tdiff && ldiff <= tldiff {
+                    left
+                } else if tdiff <= tldiff {
+                    top
+                } else {
+                    topleft
+                };
+                // SAFETY: `x < width` is a row-local destination store.
+                unsafe { row.add(x).write(value.as_::<BD::Pixel>()) };
+                x += 1;
+            }
+        }
     }
 
     /// # Safety
@@ -1207,6 +1270,38 @@ mod sse2 {
                     });
                     assert_eq!(got, expected, "bitdepth_max={bitdepth_max}, case={case}");
                 }
+            }
+        }
+
+        #[test]
+        fn paeth_8bpc_sse2_matches_scalar_formula() {
+            for case in 0..32 {
+                let top = core::array::from_fn(|x| ((case * 37 + x * 61 + x * x * 11) & 255) as u8);
+                let left = ((case * 23 + 7) & 255) as i16;
+                let topleft = ((case * 53 + 29) & 255) as i16;
+                let mut got = [0u8; 8];
+                // SAFETY: Both arrays hold exactly eight byte pixels.
+                unsafe {
+                    let top = _mm_loadl_epi64(top.as_ptr().cast::<__m128i>());
+                    let top = _mm_unpacklo_epi8(top, _mm_setzero_si128());
+                    let values = paeth_16bpc_sse2_pixels(top, left, topleft);
+                    let values = _mm_packus_epi16(values, _mm_setzero_si128());
+                    _mm_storel_epi64(got.as_mut_ptr().cast::<__m128i>(), values);
+                }
+                let expected = top.map(|top| {
+                    let base = i32::from(left) + i32::from(top) - i32::from(topleft);
+                    let ldiff = (i32::from(left) - base).abs();
+                    let tdiff = (i32::from(top) - base).abs();
+                    let tldiff = (i32::from(topleft) - base).abs();
+                    if ldiff <= tdiff && ldiff <= tldiff {
+                        left as u8
+                    } else if tdiff <= tldiff {
+                        top
+                    } else {
+                        topleft as u8
+                    }
+                });
+                assert_eq!(got, expected, "case={case}");
             }
         }
     }
@@ -2880,10 +2975,10 @@ impl Rav1dIntraPredDSPContext {
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
-            if matches!(BD::BPC, BPC::BPC16) {
-                self.intra_pred[PAETH_PRED as usize] =
-                    angular_ipred::Fn::new(sse2::ipred_paeth_16bpc_sse2_erased::<BD>);
-            }
+            self.intra_pred[PAETH_PRED as usize] = match BD::BPC {
+                BPC::BPC8 => angular_ipred::Fn::new(sse2::ipred_paeth_8bpc_sse2_erased::<BD>),
+                BPC::BPC16 => angular_ipred::Fn::new(sse2::ipred_paeth_16bpc_sse2_erased::<BD>),
+            };
         }
         if flags.contains(CpuFlags::SSSE3) {
             self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
