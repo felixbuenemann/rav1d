@@ -4915,6 +4915,315 @@ mod sse2 {
         };
     }
 
+    // `src/x86/mc16_sse.asm` keeps this table pre-scaled by 512 so
+    // `pmulhrsw` implements the OBMC rounding directly.
+    const OBMC_MASKS_16BPC: [i16; 64] = [
+        0, 0, 9728, 0, 12800, 7168, 2560, 0, 14336, 11264, 8192, 5632, 3584, 1536, 0, 0,
+        15360, 13824, 12288, 10752, 9216, 7680, 6144, 5120, 4096, 3072, 2048, 1536, 0, 0, 0, 0,
+        15872, 14848, 14336, 13312, 12288, 11776, 10752, 10240, 9728, 8704, 8192, 7168, 6656,
+        6144, 5632, 4608, 4096, 3584, 3072, 2560, 2048, 2048, 1536, 1024, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    /// Direct `psubw; pmulhrsw; paddw` translation of the 16-bit OBMC blend.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn blend_16bpc_ssse3_obmc_8px(a: __m128i, b: __m128i, weights: __m128i) -> __m128i {
+        _mm_add_epi16(a, _mm_mulhrs_epi16(_mm_sub_epi16(b, a), weights))
+    }
+
+    /// # Safety
+    ///
+    /// Has the vertical OBMC `blend_v` memory contract at 16-bit pixel depth.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn blend_v_16bpc_ssse3_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp: &[u16],
+        w: usize,
+        h: usize,
+    ) {
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32));
+        assert!(tmp.len() >= w * h);
+        let row = |y| unsafe {
+            dst.cast::<u8>()
+                .offset(y as isize * dst_stride)
+                .cast::<u16>()
+        };
+        let mask = unsafe { OBMC_MASKS_16BPC.as_ptr().add(w) };
+        match w {
+            2 => {
+                assert_eq!(h & 1, 0);
+                let weights = unsafe { _mm_loadu_si32(mask.cast()) };
+                for y in (0..h).step_by(2) {
+                    let dst0 = row(y);
+                    let dst1 = row(y + 1);
+                    let pixels0 = unsafe {
+                        blend_16bpc_ssse3_obmc_8px(
+                            load_2_u16_sse2(dst0),
+                            load_2_u16_sse2(tmp.as_ptr().add(y * w)),
+                            weights,
+                        )
+                    };
+                    let pixels1 = unsafe {
+                        blend_16bpc_ssse3_obmc_8px(
+                            load_2_u16_sse2(dst1),
+                            load_2_u16_sse2(tmp.as_ptr().add((y + 1) * w)),
+                            weights,
+                        )
+                    };
+                    unsafe {
+                        store_2_u16_sse2(dst0, pixels0);
+                        store_2_u16_sse2(dst1, pixels1);
+                    }
+                }
+            }
+            4 => {
+                assert_eq!(h & 1, 0);
+                let weights = unsafe { _mm_loadl_epi64(mask.cast()) };
+                let weights = _mm_unpacklo_epi64(weights, weights);
+                for y in (0..h).step_by(2) {
+                    let dst0 = row(y);
+                    let dst1 = row(y + 1);
+                    let a = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(dst0.cast()) },
+                        unsafe { _mm_loadl_epi64(dst1.cast()) },
+                    );
+                    let pixels = unsafe {
+                        blend_16bpc_ssse3_obmc_8px(
+                            a,
+                            _mm_loadu_si128(tmp.as_ptr().add(y * w).cast()),
+                            weights,
+                        )
+                    };
+                    unsafe {
+                        _mm_storel_epi64(dst0.cast(), pixels);
+                        _mm_storel_epi64(dst1.cast(), _mm_srli_si128::<8>(pixels));
+                    }
+                }
+            }
+            8 => {
+                assert_eq!(h & 1, 0);
+                let weights = unsafe { _mm_loadu_si128(mask.cast()) };
+                for y in (0..h).step_by(2) {
+                    for row_idx in [y, y + 1] {
+                        let dst = row(row_idx);
+                        let pixels = unsafe {
+                            blend_16bpc_ssse3_obmc_8px(
+                                _mm_loadu_si128(dst.cast()),
+                                _mm_loadu_si128(tmp.as_ptr().add(row_idx * w).cast()),
+                                weights,
+                            )
+                        };
+                        unsafe { _mm_storeu_si128(dst.cast(), pixels) };
+                    }
+                }
+            }
+            16 => {
+                let weights_lo = unsafe { _mm_loadu_si128(mask.cast()) };
+                let weights_hi = unsafe { _mm_loadl_epi64(mask.add(8).cast()) };
+                for y in 0..h {
+                    let dst = row(y);
+                    let offset = y * w;
+                    for (x, weights) in [(0, weights_lo), (8, weights_hi)] {
+                        let pixels = unsafe {
+                            blend_16bpc_ssse3_obmc_8px(
+                                _mm_loadu_si128(dst.add(x).cast()),
+                                _mm_loadu_si128(tmp.as_ptr().add(offset + x).cast()),
+                                weights,
+                            )
+                        };
+                        unsafe { _mm_storeu_si128(dst.add(x).cast(), pixels) };
+                    }
+                }
+            }
+            32 => {
+                let weights0 = unsafe { _mm_loadu_si128(mask.cast()) };
+                let weights1 = unsafe { _mm_loadu_si128(mask.add(8).cast()) };
+                let weights2 = unsafe { _mm_loadu_si128(mask.add(16).cast()) };
+                for y in 0..h {
+                    let dst = row(y);
+                    let offset = y * w;
+                    for (x, weights) in [(0, weights0), (8, weights1), (16, weights2)] {
+                        let pixels = unsafe {
+                            blend_16bpc_ssse3_obmc_8px(
+                                _mm_loadu_si128(dst.add(x).cast()),
+                                _mm_loadu_si128(tmp.as_ptr().add(offset + x).cast()),
+                                weights,
+                            )
+                        };
+                        unsafe { _mm_storeu_si128(dst.add(x).cast(), pixels) };
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `blend_v` DSP raw function pointer.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn blend_v_16bpc_ssse3(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp: *const [DynPixel; SCRATCH_LAP_LEN],
+        w: i32,
+        h: i32,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        let len = w as usize * h as usize;
+        // SAFETY: guaranteed by the raw DSP contract.
+        let tmp = unsafe { std::slice::from_raw_parts(tmp.cast(), len) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe { blend_v_16bpc_ssse3_inner(dst.cast(), dst_stride, tmp, w as usize, h as usize) };
+    }
+
+    /// # Safety
+    ///
+    /// Has the horizontal OBMC `blend_h` memory contract at 16-bit pixel depth.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn blend_h_16bpc_ssse3_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        tmp: &[u16],
+        w: usize,
+        h: usize,
+    ) {
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(matches!(h, 2 | 4 | 8 | 16 | 32));
+        let out_h = h * 3 >> 2;
+        let rows = out_h + usize::from(w <= 8 && out_h & 1 != 0);
+        assert!(tmp.len() >= w * rows);
+        let row = |y| unsafe {
+            dst.cast::<u8>()
+                .offset(y as isize * dst_stride)
+                .cast::<u16>()
+        };
+        let mask = unsafe { OBMC_MASKS_16BPC.as_ptr().add(h) };
+        match w {
+            2 => {
+                for y in (0..rows).step_by(2) {
+                    let dst0 = row(y);
+                    let dst1 = row(y + 1);
+                    let weights = unsafe { _mm_loadu_si32(mask.add(y).cast()) };
+                    let weights = _mm_unpacklo_epi16(weights, weights);
+                    let a = _mm_unpacklo_epi32(
+                        unsafe { _mm_loadu_si32(dst0.cast()) },
+                        unsafe { _mm_loadu_si32(dst1.cast()) },
+                    );
+                    let pixels = unsafe {
+                        blend_16bpc_ssse3_obmc_8px(
+                            a,
+                            _mm_loadl_epi64(tmp.as_ptr().add(y * w).cast()),
+                            weights,
+                        )
+                    };
+                    unsafe {
+                        store_2_u16_sse2(dst0, pixels);
+                        store_2_u16_sse2(dst1, _mm_srli_si128::<4>(pixels));
+                    }
+                }
+            }
+            4 => {
+                let blend_shuf = unsafe { _mm_loadu_si128(BLEND_SHUF.as_ptr().cast()) };
+                for y in (0..rows).step_by(2) {
+                    let dst0 = row(y);
+                    let dst1 = row(y + 1);
+                    let weights = unsafe {
+                        _mm_shuffle_epi8(_mm_loadu_si32(mask.add(y).cast()), blend_shuf)
+                    };
+                    let a = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(dst0.cast()) },
+                        unsafe { _mm_loadl_epi64(dst1.cast()) },
+                    );
+                    let pixels = unsafe {
+                        blend_16bpc_ssse3_obmc_8px(
+                            a,
+                            _mm_loadu_si128(tmp.as_ptr().add(y * w).cast()),
+                            weights,
+                        )
+                    };
+                    unsafe {
+                        _mm_storel_epi64(dst0.cast(), pixels);
+                        _mm_storel_epi64(dst1.cast(), _mm_srli_si128::<8>(pixels));
+                    }
+                }
+            }
+            8 => {
+                let blend_shuf_lo = unsafe { _mm_loadl_epi64(BLEND_SHUF.as_ptr().cast()) };
+                let blend_shuf_lo = _mm_unpacklo_epi64(blend_shuf_lo, blend_shuf_lo);
+                let blend_shuf_hi = unsafe { _mm_loadl_epi64(BLEND_SHUF.as_ptr().add(8).cast()) };
+                let blend_shuf_hi = _mm_unpacklo_epi64(blend_shuf_hi, blend_shuf_hi);
+                for y in (0..rows).step_by(2) {
+                    let dst0 = row(y);
+                    let dst1 = row(y + 1);
+                    let weights = unsafe { _mm_loadu_si32(mask.add(y).cast()) };
+                    for (row_idx, dst, weights) in [
+                        (y, dst0, _mm_shuffle_epi8(weights, blend_shuf_lo)),
+                        (y + 1, dst1, _mm_shuffle_epi8(weights, blend_shuf_hi)),
+                    ] {
+                        let pixels = unsafe {
+                            blend_16bpc_ssse3_obmc_8px(
+                                _mm_loadu_si128(dst.cast()),
+                                _mm_loadu_si128(tmp.as_ptr().add(row_idx * w).cast()),
+                                weights,
+                            )
+                        };
+                        unsafe { _mm_storeu_si128(dst.cast(), pixels) };
+                    }
+                }
+            }
+            16 | 32 | 64 | 128 => {
+                let blend_shuf = unsafe { _mm_loadl_epi64(BLEND_SHUF.as_ptr().cast()) };
+                let blend_shuf = _mm_unpacklo_epi64(blend_shuf, blend_shuf);
+                for y in 0..out_h {
+                    let dst = row(y);
+                    let weights = unsafe {
+                        _mm_shuffle_epi8(_mm_loadu_si32(mask.add(y).cast()), blend_shuf)
+                    };
+                    for x in (0..w).step_by(16) {
+                        let offset = y * w + x;
+                        for lane in [0, 8] {
+                            let pixels = unsafe {
+                                blend_16bpc_ssse3_obmc_8px(
+                                    _mm_loadu_si128(dst.add(x + lane).cast()),
+                                    _mm_loadu_si128(tmp.as_ptr().add(offset + lane).cast()),
+                                    weights,
+                                )
+                            };
+                            unsafe { _mm_storeu_si128(dst.add(x + lane).cast(), pixels) };
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `blend_h` DSP raw function pointer.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn blend_h_16bpc_ssse3(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp: *const [DynPixel; SCRATCH_LAP_LEN],
+        w: i32,
+        h: i32,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        let w = w as usize;
+        let h = h as usize;
+        let out_h = h * 3 >> 2;
+        let rows = out_h + usize::from(w <= 8 && out_h & 1 != 0);
+        // SAFETY: guaranteed by the raw DSP contract.
+        let tmp = unsafe { std::slice::from_raw_parts(tmp.cast(), w * rows) };
+        // SAFETY: forwards the validated dimensions and DSP contract.
+        unsafe { blend_h_16bpc_ssse3_inner(dst.cast(), dst_stride, tmp, w, h) };
+    }
+
     // `src/x86/mc_sse.asm` stores `(64 - mask, mask)` byte pairs for the
     // directional OBMC kernels. Keep this layout so the Rust code can map
     // `BLEND_64M` directly to `punpck*; pmaddubsw; pmulhrsw; packuswb`.
@@ -5795,6 +6104,78 @@ mod sse2 {
                         w,
                         H,
                         &mask,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{H}");
+            }
+        }
+
+        #[test]
+        fn blend_v_16bpc_ssse3_matches_scalar_formula() {
+            const STRIDE: usize = 40;
+            const H: usize = 8;
+            for w in [2, 4, 8, 16, 32] {
+                let dst_w = w * 3 >> 2;
+                let tmp = (0..w * H).map(|i| (i * 977 & 4095) as u16).collect::<Vec<_>>();
+                let mut got = (0..STRIDE * H)
+                    .map(|i| (i * 379 & 4095) as u16)
+                    .collect::<Vec<_>>();
+                let mut expected = got.clone();
+                let mask = &dav1d_obmc_masks.0[w..];
+                for y in 0..H {
+                    for x in 0..dst_w {
+                        let weight = u32::from(mask[x]);
+                        expected[y * STRIDE + x] = ((u32::from(expected[y * STRIDE + x])
+                            * (64 - weight)
+                            + u32::from(tmp[y * w + x]) * weight
+                            + 32)
+                            >> 6) as u16;
+                    }
+                }
+                // SAFETY: `got` has H rows of at least w writable u16 pixels at the byte stride.
+                unsafe {
+                    blend_v_16bpc_ssse3_inner(
+                        got.as_mut_ptr(),
+                        (STRIDE * size_of::<u16>()) as isize,
+                        &tmp,
+                        w,
+                        H,
+                    )
+                };
+                assert_eq!(got, expected, "{w}x{H}");
+            }
+        }
+
+        #[test]
+        fn blend_h_16bpc_ssse3_matches_scalar_formula() {
+            const STRIDE: usize = 136;
+            const H: usize = 8;
+            const OUT_H: usize = H * 3 / 4;
+            for w in [2, 4, 8, 16, 32, 64, 128] {
+                let tmp = (0..w * OUT_H).map(|i| (i * 977 & 4095) as u16).collect::<Vec<_>>();
+                let mut got = (0..STRIDE * OUT_H)
+                    .map(|i| (i * 379 & 4095) as u16)
+                    .collect::<Vec<_>>();
+                let mut expected = got.clone();
+                let mask = &dav1d_obmc_masks.0[H..];
+                for y in 0..OUT_H {
+                    let weight = u32::from(mask[y]);
+                    for x in 0..w {
+                        expected[y * STRIDE + x] = ((u32::from(expected[y * STRIDE + x])
+                            * (64 - weight)
+                            + u32::from(tmp[y * w + x]) * weight
+                            + 32)
+                            >> 6) as u16;
+                    }
+                }
+                // SAFETY: `got` has OUT_H rows of w writable u16 pixels at the byte stride.
+                unsafe {
+                    blend_h_16bpc_ssse3_inner(
+                        got.as_mut_ptr(),
+                        (STRIDE * size_of::<u16>()) as isize,
+                        &tmp,
+                        w,
+                        H,
                     )
                 };
                 assert_eq!(got, expected, "{w}x{H}");
@@ -11620,12 +12001,12 @@ impl Rav1dMCDSPContext {
                 I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_sse2),
                 I444 => w_mask::Fn::new(sse2::w_mask_444_16bpc_sse2),
             });
-            self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_sse2);
-            self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_sse2);
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
+            self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
+            self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
         }
         if flags.contains(CpuFlags::SSE2) {
             self.resize = resize::Fn::new(sse2::resize_sse2_erased::<BD>);
@@ -11643,7 +12024,8 @@ impl Rav1dMCDSPContext {
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
-        }
+            self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
+            self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
         }
         self
     }
