@@ -254,6 +254,7 @@ fn cdef_filter_block_rust<BD: BitDepth>(
     bd: BD,
 ) {
     let dir = dir as usize;
+    let cdef_dirs = &DAV1D_CDEF_DIRECTIONS[dir..];
 
     assert!((w == 4 || w == 8) && (h == 4 || h == 8));
     let mut tmp = [0; TMP_STRIDE * TMP_STRIDE]; // `12 * 12` is the maximum value of `TMP_STRIDE * (h + 4)`.
@@ -285,7 +286,7 @@ fn cdef_filter_block_rust<BD: BitDepth>(
                     let mut min = px;
                     let mut pri_tap_k = pri_tap;
                     for k in 0..2 {
-                        let off1 = DAV1D_CDEF_DIRECTIONS[dir + 2][k] as isize; // dir
+                        let off1 = cdef_dirs[2][k] as isize; // dir
                         let p0 = tmp[tmp_index(x, off1)] as c_int;
                         let p1 = tmp[tmp_index(x, -off1)] as c_int;
                         sum += pri_tap_k * constrain(p0 - px, pri_strength, pri_shift);
@@ -296,8 +297,8 @@ fn cdef_filter_block_rust<BD: BitDepth>(
                         max = cmp::max(p0, max);
                         min = cmp::min(p1 as c_uint, min as c_uint) as c_int;
                         max = cmp::max(p1, max);
-                        let off2 = DAV1D_CDEF_DIRECTIONS[dir + 4][k] as isize;
-                        let off3 = DAV1D_CDEF_DIRECTIONS[dir + 0][k] as isize;
+                        let off2 = cdef_dirs[4][k] as isize;
+                        let off3 = cdef_dirs[0][k] as isize;
                         let s0 = tmp[tmp_index(x, off2)] as c_int;
                         let s1 = tmp[tmp_index(x, -off2)] as c_int;
                         let s2 = tmp[tmp_index(x, off3)] as c_int;
@@ -331,7 +332,7 @@ fn cdef_filter_block_rust<BD: BitDepth>(
                     let mut sum = 0;
                     let mut pri_tap_k = pri_tap;
                     for k in 0..2 {
-                        let off = DAV1D_CDEF_DIRECTIONS[dir + 2][k] as isize;
+                        let off = cdef_dirs[2][k] as isize;
                         let p0 = tmp[tmp_index(x, off)] as c_int;
                         let p1 = tmp[tmp_index(x, -off)] as c_int;
                         sum += pri_tap_k * constrain(p0 - px, pri_strength, pri_shift);
@@ -352,8 +353,8 @@ fn cdef_filter_block_rust<BD: BitDepth>(
                 let px = dst[x].as_::<c_int>();
                 let mut sum = 0;
                 for k in 0..2 {
-                    let off1 = DAV1D_CDEF_DIRECTIONS[dir + 4][k] as isize;
-                    let off2 = DAV1D_CDEF_DIRECTIONS[dir + 0][k] as isize;
+                    let off1 = cdef_dirs[4][k] as isize;
+                    let off2 = cdef_dirs[0][k] as isize;
                     let s0 = tmp[tmp_index(x, off1)] as c_int;
                     let s1 = tmp[tmp_index(x, -off1)] as c_int;
                     let s2 = tmp[tmp_index(x, off2)] as c_int;
