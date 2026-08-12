@@ -636,6 +636,233 @@ fn avg_rust<BD: BitDepth>(
     }
 }
 
+#[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+mod neon {
+    use std::arch::aarch64::{
+        uint8x16_t, vaddq_s16, vcombine_u8, vget_high_u8, vget_low_u8, vld1q_s16,
+        vqrshrun_n_s16, vreinterpretq_u32_u8, vst1_u8, vst1q_lane_u32, vst1q_u8,
+    };
+    use std::ffi::c_int;
+
+    use super::{DynPixel, FFISafeRav1dPictureDataComponentOffset, COMPINTER_LEN};
+
+    /// Direct translation of the AArch64 `avg` macro: load two vectors from
+    /// each predictor, add them, then use the saturating rounding narrow.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn avg_16px_neon(tmp1: *const i16, tmp2: *const i16) -> uint8x16_t {
+        let tmp1_lo = unsafe { vld1q_s16(tmp1) };
+        let tmp1_hi = unsafe { vld1q_s16(tmp1.add(8)) };
+        let tmp2_lo = unsafe { vld1q_s16(tmp2) };
+        let tmp2_hi = unsafe { vld1q_s16(tmp2.add(8)) };
+        vcombine_u8(
+            vqrshrun_n_s16::<5>(vaddq_s16(tmp1_lo, tmp2_lo)),
+            vqrshrun_n_s16::<5>(vaddq_s16(tmp1_hi, tmp2_hi)),
+        )
+    }
+
+    /// Direct translation of the width-specialized `avg_8bpc_neon` assembly
+    /// routine in `arm/64/mc.S`. The original kernel has no scalar tail: its
+    /// width dispatch packs four, eight, sixteen, thirty-two, sixty-four, or
+    /// 128 output pixels exclusively with NEON loads, narrows, and stores.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn avg_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: usize,
+        h: usize,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        let tmp1 = tmp1.as_ptr();
+        let tmp2 = tmp2.as_ptr();
+
+        macro_rules! avg {
+            ($offset:expr) => {
+                unsafe { avg_16px_neon(tmp1.add($offset), tmp2.add($offset)) }
+            };
+        }
+        macro_rules! row {
+            ($y:expr) => {
+                unsafe { dst.offset($y as isize * dst_stride) }
+            };
+        }
+        macro_rules! store4 {
+            ($dst:expr, $pixels:expr, $lane:literal) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1q_lane_u32::<$lane>(dst.cast(), vreinterpretq_u32_u8(pixels)) }
+            }};
+        }
+        macro_rules! store8 {
+            ($dst:expr, $pixels:expr) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1_u8(dst, pixels) }
+            }};
+        }
+        macro_rules! store16 {
+            ($dst:expr, $pixels:expr) => {{
+                let dst = $dst;
+                let pixels = $pixels;
+                unsafe { vst1q_u8(dst, pixels) }
+            }};
+        }
+
+        match w {
+            4 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels = avg!(y * w);
+                    store4!(row!(y), pixels, 0);
+                    store4!(row!(y + 1), pixels, 1);
+                    store4!(row!(y + 2), pixels, 2);
+                    store4!(row!(y + 3), pixels, 3);
+                }
+            }
+            8 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels0 = avg!(y * w);
+                    store8!(row!(y), vget_low_u8(pixels0));
+                    let pixels1 = avg!((y + 2) * w);
+                    store8!(row!(y + 1), vget_high_u8(pixels0));
+                    store8!(row!(y + 2), vget_low_u8(pixels1));
+                    store8!(row!(y + 3), vget_high_u8(pixels1));
+                }
+            }
+            16 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let pixels0 = avg!(y * w);
+                    let pixels1 = avg!((y + 1) * w);
+                    store16!(row!(y), pixels0);
+                    let pixels2 = avg!((y + 2) * w);
+                    store16!(row!(y + 1), pixels1);
+                    let pixels3 = avg!((y + 3) * w);
+                    store16!(row!(y + 2), pixels2);
+                    store16!(row!(y + 3), pixels3);
+                }
+            }
+            32 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let dst0 = row!(y);
+                    let dst1 = row!(y + 1);
+                    let pixels0 = avg!(y * w);
+                    let pixels1 = avg!(y * w + 16);
+                    let pixels2 = avg!((y + 1) * w);
+                    store16!(dst0, pixels0);
+                    store16!(unsafe { dst0.add(16) }, pixels1);
+                    let pixels3 = avg!((y + 1) * w + 16);
+                    store16!(dst1, pixels2);
+                    store16!(unsafe { dst1.add(16) }, pixels3);
+                }
+            }
+            64 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let dst0 = row!(y);
+                    let dst1 = row!(y + 1);
+                    let pixels0 = avg!(y * w);
+                    let pixels1 = avg!(y * w + 16);
+                    let pixels2 = avg!(y * w + 32);
+                    let pixels3 = avg!(y * w + 48);
+                    let pixels4 = avg!((y + 1) * w);
+                    let pixels5 = avg!((y + 1) * w + 16);
+                    store16!(dst0, pixels0);
+                    store16!(unsafe { dst0.add(16) }, pixels1);
+                    store16!(unsafe { dst0.add(32) }, pixels2);
+                    store16!(unsafe { dst0.add(48) }, pixels3);
+                    let pixels6 = avg!((y + 1) * w + 32);
+                    let pixels7 = avg!((y + 1) * w + 48);
+                    store16!(dst1, pixels4);
+                    store16!(unsafe { dst1.add(16) }, pixels5);
+                    store16!(unsafe { dst1.add(32) }, pixels6);
+                    store16!(unsafe { dst1.add(48) }, pixels7);
+                }
+            }
+            128 => {
+                for y in 0..h {
+                    let dst = row!(y);
+                    let pixels0 = avg!(y * w);
+                    let pixels1 = avg!(y * w + 16);
+                    let pixels2 = avg!(y * w + 32);
+                    let pixels3 = avg!(y * w + 48);
+                    let pixels4 = avg!(y * w + 64);
+                    let pixels5 = avg!(y * w + 80);
+                    store16!(dst, pixels0);
+                    store16!(unsafe { dst.add(16) }, pixels1);
+                    store16!(unsafe { dst.add(32) }, pixels2);
+                    store16!(unsafe { dst.add(48) }, pixels3);
+                    let pixels6 = avg!(y * w + 96);
+                    let pixels7 = avg!(y * w + 112);
+                    store16!(unsafe { dst.add(64) }, pixels4);
+                    store16!(unsafe { dst.add(80) }, pixels5);
+                    store16!(unsafe { dst.add(96) }, pixels6);
+                    store16!(unsafe { dst.add(112) }, pixels7);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the `avg` DSP raw function pointer.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn avg_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        tmp1: &[i16; COMPINTER_LEN],
+        tmp2: &[i16; COMPINTER_LEN],
+        w: i32,
+        h: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0);
+        // SAFETY: forwards the validated dimensions and the caller contract.
+        unsafe { avg_8bpc_neon_inner(dst.cast(), dst_stride, tmp1, tmp2, w as usize, h as usize) };
+    }
+}
+
+#[cfg(all(test, feature = "rust_simd", target_arch = "aarch64"))]
+mod neon_tests {
+    use super::*;
+
+    #[test]
+    fn avg_8bpc_neon_matches_scalar_formula() {
+        const STRIDE: usize = 128;
+        for (w, h) in [(4, 4), (8, 8), (16, 4), (32, 4), (64, 4), (128, 4)] {
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            for i in 0..w * h {
+                tmp1[i] = ((i * 97 % 14345) as i32 - 5132) as i16;
+                tmp2[i] = ((i * 43 % 14345) as i32 - 5132) as i16;
+            }
+
+            let mut got = vec![0xa5; STRIDE * h];
+            let mut expected = got.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    expected[y * STRIDE + x] =
+                        ((i32::from(tmp1[i]) + i32::from(tmp2[i]) + 16) >> 5).clamp(0, 255)
+                            as u8;
+                }
+            }
+
+            // SAFETY: `got` has `h` rows of at least `w` bytes at the given stride.
+            unsafe {
+                neon::avg_8bpc_neon_inner(got.as_mut_ptr(), STRIDE as isize, &tmp1, &tmp2, w, h)
+            };
+            assert_eq!(got, expected, "{w}x{h}");
+        }
+    }
+}
+
 fn w_avg_rust<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
     tmp1: &[i16; COMPINTER_LEN],
@@ -2363,6 +2590,15 @@ impl Rav1dMCDSPContext {
         self
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+    #[inline(always)]
+    const fn init_rust_simd_aarch64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
+            self.avg = avg::Fn::new(neon::avg_8bpc_neon);
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
@@ -2373,8 +2609,19 @@ impl Rav1dMCDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags);
+                let context = self.init_arm::<BD>(flags);
+                #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+                {
+                    return context.init_rust_simd_aarch64::<BD>(flags);
+                }
+                #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on AArch64.
+                return context;
             }
+        }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "aarch64"))]
+        {
+            return self.init_rust_simd_aarch64::<BD>(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
