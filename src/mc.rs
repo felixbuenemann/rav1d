@@ -2359,9 +2359,87 @@ mod sse2 {
         };
     }
 
+    #[inline]
+    fn scaled_8tap_filter(phase: usize, dimension: usize, mode: Rav1dFilterMode) -> &'static [i8; 8] {
+        get_filter(phase, dimension, mode).unwrap_or(&BILIN_ZERO_FILTER)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_8tap_h_pair_ssse3(
+        src: *const u8,
+        offset0: usize,
+        filter0: &[i8; 8],
+        offset1: usize,
+        filter1: &[i8; 8],
+    ) -> __m128i {
+        // `movq/movhps; pmaddubsw; phaddw; phaddw; pmulhrsw pw_8192`.
+        let samples = unsafe {
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(src.add(offset0).offset(-3).cast()),
+                _mm_loadl_epi64(src.add(offset1).offset(-3).cast()),
+            )
+        };
+        let coefficients = unsafe {
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(filter0.as_ptr().cast()),
+                _mm_loadl_epi64(filter1.as_ptr().cast()),
+            )
+        };
+        let sums = _mm_maddubs_epi16(samples, coefficients);
+        let sums = _mm_hadd_epi16(sums, sums);
+        let sums = _mm_hadd_epi16(sums, sums);
+        _mm_mulhrs_epi16(sums, _mm_set1_epi16(8192))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_8tap_h_8px_ssse3(
+        src: *const u8,
+        offsets: &[usize; MID_STRIDE],
+        phases: &[usize; MID_STRIDE],
+        x: usize,
+        lanes: usize,
+        dimension: usize,
+        mode: Rav1dFilterMode,
+    ) -> __m128i {
+        let pair01 = unsafe {
+            scaled_8tap_h_pair_ssse3(
+                src, offsets[x], scaled_8tap_filter(phases[x], dimension, mode), offsets[x + 1],
+                scaled_8tap_filter(phases[x + 1], dimension, mode),
+            )
+        };
+        if lanes == 2 {
+            return pair01;
+        }
+        let pair23 = unsafe {
+            scaled_8tap_h_pair_ssse3(
+                src, offsets[x + 2], scaled_8tap_filter(phases[x + 2], dimension, mode),
+                offsets[x + 3], scaled_8tap_filter(phases[x + 3], dimension, mode),
+            )
+        };
+        let values03 = _mm_unpacklo_epi32(pair01, pair23);
+        if lanes == 4 {
+            return values03;
+        }
+        let pair45 = unsafe {
+            scaled_8tap_h_pair_ssse3(
+                src, offsets[x + 4], scaled_8tap_filter(phases[x + 4], dimension, mode),
+                offsets[x + 5], scaled_8tap_filter(phases[x + 5], dimension, mode),
+            )
+        };
+        let pair67 = unsafe {
+            scaled_8tap_h_pair_ssse3(
+                src, offsets[x + 6], scaled_8tap_filter(phases[x + 6], dimension, mode),
+                offsets[x + 7], scaled_8tap_filter(phases[x + 7], dimension, mode),
+            )
+        };
+        _mm_unpacklo_epi64(values03, _mm_unpacklo_epi32(pair45, pair67))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    unsafe fn prep_scaled_8tap_8bpc_mid_sse2(
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_scaled_8tap_8bpc_mid_ssse3(
         mid: &mut [[i16; MID_STRIDE]; 263],
         src: *const u8,
         src_stride: isize,
@@ -2375,30 +2453,32 @@ mod sse2 {
     ) {
         let tmp_h = ((h - 1) * dy + my >> 10) + 8;
         assert!(tmp_h <= mid.len());
+        let mut offsets = [0usize; MID_STRIDE];
+        let mut phases = [0usize; MID_STRIDE];
+        let mut imx = mx;
+        let mut offset = 0usize;
+        for x in 0..w {
+            offsets[x] = offset;
+            phases[x] = imx >> 6;
+            imx += dx;
+            offset += imx >> 10;
+            imx &= 0x3ff;
+        }
         for y in 0..tmp_h {
             let src_row = unsafe { src.offset((y as isize - 3) * src_stride) };
-            let mut imx = mx;
-            let mut ioff = 0usize;
-            for x in 0..w {
-                mid[y][x] = match get_filter(imx >> 6, w, filter.h()) {
-                    Some(fh) => {
-                        // SAFETY: scaled 8-tap MC supplies the horizontal eight-pixel window.
-                        ((unsafe { dot_8_u8_sse2(src_row.offset(ioff as isize - 3), fh) } + 2) >> 2)
-                            as i16
-                    }
-                    // SAFETY: scaled MC supplies the source sample for this output position.
-                    None => i16::from(unsafe { src_row.add(ioff).read() }) << 4,
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let values = unsafe {
+                    scaled_8tap_h_8px_ssse3(src_row, &offsets, &phases, x, lanes, w, filter.h())
                 };
-                imx += dx;
-                ioff += imx >> 10;
-                imx &= 0x3ff;
+                unsafe { scaled_bilin_store_i16_ssse3(mid[y].as_mut_ptr().add(x), lanes, values) };
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn put_8tap_scaled_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn put_8tap_scaled_8bpc_ssse3_inner(
         dst: *mut u8,
         dst_stride: isize,
         src: *const u8,
@@ -2411,24 +2491,29 @@ mod sse2 {
         dy: usize,
         filter: Filter2d,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 1024 && my < 1024);
         let mut mid = [[0i16; MID_STRIDE]; 263];
         // SAFETY: caller provides the scaled 8-tap source contract.
         unsafe {
-            prep_scaled_8tap_8bpc_mid_sse2(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
+            prep_scaled_8tap_8bpc_mid_ssse3(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
         };
         let mut row = 0usize;
         for y in 0..h {
+            let filter = scaled_8tap_filter(my >> 6, h, filter.v());
             let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
-            let fv = get_filter(my >> 6, h, filter.v());
-            for x in 0..w {
-                let value = match fv {
-                    // SAFETY: `mid[row..]` has eight prepared intermediate rows.
-                    Some(fv) => (unsafe { dot_8_mid_sse2(&mid[row..], x, fv) } + 128) >> 8,
-                    None => (i32::from(mid[row + 3][x]) + 8) >> 4,
-                };
-                // SAFETY: x is within the current destination row.
-                unsafe { dst_row.add(x).write(clip_u8(value)) };
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let (lo, hi) = unsafe { scaled_bilin_v_raw_8px_ssse3(&mid, row, x, filter) };
+                // `paddd pd_512; psrad 10; packssdw; packuswb`.
+                let values = _mm_packus_epi16(
+                    _mm_packs_epi32(
+                        _mm_srai_epi32::<10>(_mm_add_epi32(lo, _mm_set1_epi32(512))),
+                        _mm_srai_epi32::<10>(_mm_add_epi32(hi, _mm_set1_epi32(512))),
+                    ),
+                    _mm_setzero_si128(),
+                );
+                unsafe { scaled_bilin_store_u8_ssse3(dst_row.add(x), lanes, values) };
             }
             my += dy;
             row += my >> 10;
@@ -2437,8 +2522,8 @@ mod sse2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn put_8tap_scaled_8bpc_sse2<const FILTER: usize>(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn put_8tap_scaled_8bpc_ssse3<const FILTER: usize>(
         dst: *mut DynPixel,
         dst_stride: isize,
         src: *const DynPixel,
@@ -2457,7 +2542,7 @@ mod sse2 {
         let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
         // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            put_8tap_scaled_8bpc_sse2_inner(
+            put_8tap_scaled_8bpc_ssse3_inner(
                 dst.cast(),
                 dst_stride,
                 src.cast(),
@@ -2474,8 +2559,8 @@ mod sse2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn prep_8tap_scaled_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn prep_8tap_scaled_8bpc_ssse3_inner(
         tmp: *mut i16,
         src: *const u8,
         src_stride: isize,
@@ -2487,24 +2572,29 @@ mod sse2 {
         dy: usize,
         filter: Filter2d,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 1024 && my < 1024);
         let mut mid = [[0i16; MID_STRIDE]; 263];
         // SAFETY: caller provides the scaled 8-tap source contract.
         unsafe {
-            prep_scaled_8tap_8bpc_mid_sse2(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
+            prep_scaled_8tap_8bpc_mid_ssse3(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
         };
         let mut row = 0usize;
         for y in 0..h {
+            let filter = scaled_8tap_filter(my >> 6, h, filter.v());
             let tmp_row = unsafe { tmp.add(y * w) };
-            let fv = get_filter(my >> 6, h, filter.v());
-            for x in 0..w {
-                let value = match fv {
-                    // SAFETY: `mid[row..]` has eight prepared intermediate rows.
-                    Some(fv) => (unsafe { dot_8_mid_sse2(&mid[row..], x, fv) } + 32) >> 6,
-                    None => i32::from(mid[row + 3][x]),
-                };
-                // SAFETY: x is within the current temporary row.
-                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let (lo, hi) = unsafe { scaled_bilin_v_raw_8px_ssse3(&mid, row, x, filter) };
+                // `paddd pd_32; psrad 6; packssdw; psubw pw_8192`.
+                let values = _mm_sub_epi16(
+                    _mm_packs_epi32(
+                        _mm_srai_epi32::<6>(_mm_add_epi32(lo, _mm_set1_epi32(32))),
+                        _mm_srai_epi32::<6>(_mm_add_epi32(hi, _mm_set1_epi32(32))),
+                    ),
+                    _mm_set1_epi16(8192),
+                );
+                unsafe { scaled_bilin_store_i16_ssse3(tmp_row.add(x), lanes, values) };
             }
             my += dy;
             row += my >> 10;
@@ -2513,8 +2603,8 @@ mod sse2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn prep_8tap_scaled_8bpc_sse2<const FILTER: usize>(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn prep_8tap_scaled_8bpc_ssse3<const FILTER: usize>(
         tmp: *mut i16,
         src: *const DynPixel,
         src_stride: isize,
@@ -2531,7 +2621,7 @@ mod sse2 {
         let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
         // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            prep_8tap_scaled_8bpc_sse2_inner(
+            prep_8tap_scaled_8bpc_ssse3_inner(
                 tmp,
                 src.cast(),
                 src_stride,
@@ -5200,6 +5290,193 @@ mod sse2 {
                 dx as usize,
                 dy as usize,
                 bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    unsafe fn prep_scaled_8tap_8bpc_mid_sse2(
+        mid: &mut [[i16; MID_STRIDE]; 263],
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        dx: usize,
+        dy: usize,
+        filter: Filter2d,
+    ) {
+        let tmp_h = ((h - 1) * dy + my >> 10) + 8;
+        assert!(tmp_h <= mid.len());
+        for y in 0..tmp_h {
+            let src_row = unsafe { src.offset((y as isize - 3) * src_stride) };
+            let mut imx = mx;
+            let mut ioff = 0usize;
+            for x in 0..w {
+                mid[y][x] = match get_filter(imx >> 6, w, filter.h()) {
+                    Some(fh) => {
+                        // SAFETY: scaled 8-tap MC supplies the horizontal eight-pixel window.
+                        ((unsafe { dot_8_u8_sse2(src_row.offset(ioff as isize - 3), fh) } + 2) >> 2)
+                            as i16
+                    }
+                    // SAFETY: scaled MC supplies the source sample for this output position.
+                    None => i16::from(unsafe { src_row.add(ioff).read() }) << 4,
+                };
+                imx += dx;
+                ioff += imx >> 10;
+                imx &= 0x3ff;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn put_8tap_scaled_8bpc_sse2_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        let mut mid = [[0i16; MID_STRIDE]; 263];
+        // SAFETY: caller provides the scaled 8-tap source contract.
+        unsafe {
+            prep_scaled_8tap_8bpc_mid_sse2(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
+        };
+        let mut row = 0usize;
+        for y in 0..h {
+            let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+            let fv = get_filter(my >> 6, h, filter.v());
+            for x in 0..w {
+                let value = match fv {
+                    // SAFETY: `mid[row..]` has eight prepared intermediate rows.
+                    Some(fv) => (unsafe { dot_8_mid_sse2(&mid[row..], x, fv) } + 128) >> 8,
+                    None => (i32::from(mid[row + 3][x]) + 8) >> 4,
+                };
+                // SAFETY: x is within the current destination row.
+                unsafe { dst_row.add(x).write(clip_u8(value)) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 0x3ff;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn put_8tap_scaled_8bpc_sse2<const FILTER: usize>(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            put_8tap_scaled_8bpc_sse2_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
+                filter,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn prep_8tap_scaled_8bpc_sse2_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        let mut mid = [[0i16; MID_STRIDE]; 263];
+        // SAFETY: caller provides the scaled 8-tap source contract.
+        unsafe {
+            prep_scaled_8tap_8bpc_mid_sse2(&mut mid, src, src_stride, w, h, mx, my, dx, dy, filter)
+        };
+        let mut row = 0usize;
+        for y in 0..h {
+            let tmp_row = unsafe { tmp.add(y * w) };
+            let fv = get_filter(my >> 6, h, filter.v());
+            for x in 0..w {
+                let value = match fv {
+                    // SAFETY: `mid[row..]` has eight prepared intermediate rows.
+                    Some(fv) => (unsafe { dot_8_mid_sse2(&mid[row..], x, fv) } + 32) >> 6,
+                    None => i32::from(mid[row + 3][x]),
+                };
+                // SAFETY: x is within the current temporary row.
+                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 0x3ff;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn prep_8tap_scaled_8bpc_sse2<const FILTER: usize>(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            prep_8tap_scaled_8bpc_sse2_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
+                filter,
             )
         };
     }
@@ -9286,6 +9563,132 @@ mod sse2 {
                         assert_eq!(&put_got[y * DST_STRIDE..][..w], &put_expected[y * w..][..w]);
                     }
                     assert_eq!(prep_got, prep_expected);
+                }
+            }
+        }
+
+        #[test]
+        fn scaled_8tap_8bpc_ssse3_matches_packed_assembly_formula() {
+            const SRC_STRIDE: usize = 192;
+            const DST_STRIDE: usize = 160;
+            const H: usize = 8;
+            let sat_i16 = |value: i32| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            for w in [2, 4, 8, 16, 32, 64, 128] {
+                for filter in [
+                    Filter2d::Regular8Tap,
+                    Filter2d::RegularSmooth8Tap,
+                    Filter2d::RegularSharp8Tap,
+                    Filter2d::SharpRegular8Tap,
+                    Filter2d::SharpSmooth8Tap,
+                    Filter2d::Sharp8Tap,
+                    Filter2d::SmoothRegular8Tap,
+                    Filter2d::Smooth8Tap,
+                    Filter2d::SmoothSharp8Tap,
+                ] {
+                    for (mx, my, dx, dy) in [
+                        (0, 0, 1024, 1024),
+                        (37, 499, 1056, 960),
+                        (1023, 1023, 1, 1),
+                        (960, 64, 97, 2048),
+                    ] {
+                        let tmp_h = ((H - 1) * dy + my >> 10) + 8;
+                        let src = (0..SRC_STRIDE * (tmp_h + 6))
+                            .map(|i| (i * 37 % 256) as u8)
+                            .collect::<Vec<_>>();
+                        let mut mid = vec![0i16; tmp_h * w];
+                        let (mut imx, mut ioff) = (mx, 0usize);
+                        for x in 0..w {
+                            let filter = scaled_8tap_filter(imx >> 6, w, filter.h());
+                            for y in 0..tmp_h {
+                                let pairs = core::array::from_fn::<_, 4, _>(|pair| {
+                                    sat_i16(
+                                        i32::from(src[y * SRC_STRIDE + ioff + pair * 2])
+                                            * i32::from(filter[pair * 2])
+                                            + i32::from(src[y * SRC_STRIDE + ioff + pair * 2 + 1])
+                                                * i32::from(filter[pair * 2 + 1]),
+                                    )
+                                });
+                                // `pmaddubsw; phaddw; phaddw; pmulhrsw pw_8192`.
+                                let sum = pairs[0]
+                                    .wrapping_add(pairs[1])
+                                    .wrapping_add(pairs[2].wrapping_add(pairs[3]));
+                                mid[y * w + x] = ((i32::from(sum) + 2) >> 2) as i16;
+                            }
+                            imx += dx;
+                            ioff += imx >> 10;
+                            imx &= 0x3ff;
+                        }
+
+                        let mut put_expected = vec![0; w * H];
+                        let mut prep_expected = vec![0; w * H];
+                        let (mut current_my, mut row) = (my, 0usize);
+                        for y in 0..H {
+                            let filter = scaled_8tap_filter(current_my >> 6, H, filter.v());
+                            for x in 0..w {
+                                let sum = (0..4)
+                                    .map(|pair| {
+                                        i32::from(mid[(row + pair * 2) * w + x])
+                                            * i32::from(filter[pair * 2])
+                                            + i32::from(mid[(row + pair * 2 + 1) * w + x])
+                                                * i32::from(filter[pair * 2 + 1])
+                                    })
+                                    .sum::<i32>();
+                                put_expected[y * w + x] = clip_u8(
+                                    i32::from(sat_i16((sum + 512) >> 10)),
+                                );
+                                prep_expected[y * w + x] = sat_i16((sum + 32) >> 6).wrapping_sub(8192);
+                            }
+                            current_my += dy;
+                            row += current_my >> 10;
+                            current_my &= 0x3ff;
+                        }
+
+                        let src_base = 3 * SRC_STRIDE + 3;
+                        let mut put_got = vec![0xa5; DST_STRIDE * H];
+                        let mut prep_got = vec![0xa5a5u16 as i16; w * H];
+                        // SAFETY: source has the three-pixel/row 8-tap padding and every scaled row.
+                        unsafe {
+                            put_8tap_scaled_8bpc_ssse3_inner(
+                                put_got.as_mut_ptr(),
+                                DST_STRIDE as isize,
+                                src.as_ptr().add(src_base),
+                                SRC_STRIDE as isize,
+                                w,
+                                H,
+                                mx,
+                                my,
+                                dx,
+                                dy,
+                                filter,
+                            );
+                            prep_8tap_scaled_8bpc_ssse3_inner(
+                                prep_got.as_mut_ptr(),
+                                src.as_ptr().add(src_base),
+                                SRC_STRIDE as isize,
+                                w,
+                                H,
+                                mx,
+                                my,
+                                dx,
+                                dy,
+                                filter,
+                            );
+                        }
+                        for y in 0..H {
+                            assert_eq!(
+                                &put_got[y * DST_STRIDE..][..w],
+                                &put_expected[y * w..][..w],
+                                "put w={w}, filter={}, mx={mx}, my={my}, dx={dx}, dy={dy}",
+                                filter as usize,
+                            );
+                        }
+                        assert_eq!(
+                            prep_got,
+                            prep_expected,
+                            "prep w={w}, filter={}, mx={mx}, my={my}, dx={dx}, dy={dy}",
+                            filter as usize,
+                        );
+                    }
                 }
             }
         }
@@ -15950,27 +16353,27 @@ impl Rav1dMCDSPContext {
                 Bilinear => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Bilinear as _ }>),
             });
             self.mc_scaled = enum_map!(Filter2d => mc_scaled::Fn; match key {
-                Regular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
-                RegularSmooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
-                RegularSharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
-                SharpRegular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
-                SharpSmooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
-                Sharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
-                SmoothRegular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
-                Smooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
-                SmoothSharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Regular8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
             self.mct_scaled = enum_map!(Filter2d => mct_scaled::Fn; match key {
-                Regular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
-                RegularSmooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
-                RegularSharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
-                SharpRegular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
-                SharpSmooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
-                Sharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
-                SmoothRegular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
-                Smooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
-                SmoothSharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Regular8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
             self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_8bpc_sse2);
@@ -16002,14 +16405,30 @@ impl Rav1dMCDSPContext {
                 SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_8bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mct::Fn::new(sse2::prep_bilin_8bpc_ssse3),
             });
-            self.mc_scaled = self.mc_scaled.with_index(
-                Filter2d::Bilinear as usize,
-                mc_scaled::Fn::new(sse2::put_bilin_scaled_8bpc_ssse3),
-            );
-            self.mct_scaled = self.mct_scaled.with_index(
-                Filter2d::Bilinear as usize,
-                mct_scaled::Fn::new(sse2::prep_bilin_scaled_8bpc_ssse3),
-            );
+            self.mc_scaled = enum_map!(Filter2d => mc_scaled::Fn; match key {
+                Regular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mc_scaled::Fn::new(sse2::put_bilin_scaled_8bpc_ssse3),
+            });
+            self.mct_scaled = enum_map!(Filter2d => mct_scaled::Fn; match key {
+                Regular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mct_scaled::Fn::new(sse2::prep_bilin_scaled_8bpc_ssse3),
+            });
             self.avg = avg::Fn::new(sse2::avg_8bpc_ssse3);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_8bpc_ssse3);
             self.mask = mask::Fn::new(sse2::mask_8bpc_ssse3);
