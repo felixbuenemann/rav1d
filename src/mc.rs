@@ -17743,13 +17743,12 @@ impl Rav1dMCDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                let context = self.init_x86::<BD>(flags);
                 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
                 {
-                    return context.init_rust_simd_x86_64::<BD>(flags);
+                    return self.init_rust_simd_x86_64::<BD>(flags);
                 }
                 #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on x86_64.
-                return context;
+                return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
