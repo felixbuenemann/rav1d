@@ -10,17 +10,9 @@ use crate::align::AlignedVec64;
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
+#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
 use crate::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-#[cfg(all(
-    any(feature = "asm", feature = "rust_simd"),
-    any(target_arch = "x86", target_arch = "x86_64")
-))]
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 use crate::include::common::bitdepth::BPC;
 use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::include::common::intops::{apply_sign, iclip};
@@ -1258,62 +1250,6 @@ impl Rav1dCdefDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-    #[inline(always)]
-    const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
-        if matches!(BD::BPC, BPC::BPC8) {
-            if !flags.contains(CpuFlags::SSE2) {
-                return self;
-            }
-
-            self.fb[0] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_8x8, sse2);
-            self.fb[1] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_4x8, sse2);
-            self.fb[2] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_4x4, sse2);
-        }
-
-        if !flags.contains(CpuFlags::SSSE3) {
-            return self;
-        }
-
-        self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_dir, ssse3);
-        self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, ssse3);
-        self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, ssse3);
-        self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, ssse3);
-
-        if !flags.contains(CpuFlags::SSE41) {
-            return self;
-        }
-
-        self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_dir, sse4);
-        if matches!(BD::BPC, BPC::BPC8) {
-            self.fb[0] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_8x8, sse4);
-            self.fb[1] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_4x8, sse4);
-            self.fb[2] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_4x4, sse4);
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_dir, avx2);
-            self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx2);
-            self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx2);
-            self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx2);
-
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx512icl);
-            self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx512icl);
-            self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx512icl);
-        }
-
-        self
-    }
-
     #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
     #[inline(always)]
     const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
@@ -1351,11 +1287,10 @@ impl Rav1dCdefDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                let context = self.init_x86::<BD>(flags);
                 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
-                return context.init_rust_simd_x86_64::<BD>(flags);
+                return self.init_rust_simd_x86_64::<BD>(flags);
                 #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
-                return context;
+                return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
