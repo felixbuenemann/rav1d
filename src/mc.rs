@@ -648,18 +648,21 @@ mod sse2 {
         SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
     use crate::x86_intrinsics::{
-        __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_adds_epi16, _mm_avg_epu8, _mm_cvtsi128_si32,
-        _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16,
+        __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_adds_epi16,
+        _mm_avg_epu16, _mm_avg_epu8, _mm_castpd_si128, _mm_castps_si128, _mm_castsi128_pd,
+        _mm_castsi128_ps, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loaddup_pd, _mm_loadh_pd,
+        _mm_loadl_epi64,
+        _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16,
         _mm_maddubs_epi16,
         _mm_insert_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhi_epi16, _mm_mulhrs_epi16,
         _mm_mullo_epi16,
         _mm_packs_epi32,
         _mm_packus_epi16,
         _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi16, _mm_setzero_si128,
-        _mm_hadd_epi16, _mm_hadd_epi32, _mm_slli_epi16, _mm_srai_epi16,
+        _mm_hadd_epi16, _mm_hadd_epi32, _mm_slli_epi16,
         _mm_srai_epi32, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_shufflehi_epi16,
-        _mm_shufflelo_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_storel_epi64,
-        _mm_storeu_si128, _mm_storeu_si32, _mm_sub_epi16, _mm_subs_epi16,
+        _mm_shufflelo_epi16, _mm_shuffle_ps, _mm_srli_epi16, _mm_srli_epi64, _mm_srli_si128,
+        _mm_storeh_pd, _mm_storel_epi64, _mm_storeu_si128, _mm_storeu_si32, _mm_sub_epi16, _mm_subs_epi16,
         _mm_subs_epu16,
         _mm_sub_epi8,
         _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
@@ -2509,39 +2512,260 @@ mod sse2 {
         };
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn put_bilin_h_8bpc_sse2(dst: *mut u8, src: *const u8, w: usize, mx: i16) {
-        let w0 = _mm_set1_epi16(16 - mx);
-        let w1 = _mm_set1_epi16(mx);
-        let mut x = 0;
-        while x + 4 <= w {
-            // SAFETY: x + 4 <= w covers each four-byte input group.
-            let a = unsafe { load_4_u8_sse2(src.add(x)) };
-            // SAFETY: x + 4 <= w covers bytes x + 1 through x + 4.
-            let b = unsafe { load_4_u8_sse2(src.add(x + 1)) };
-            let sum = _mm_add_epi16(_mm_mullo_epi16(a, w0), _mm_mullo_epi16(b, w1));
-            let pixels = _mm_packus_epi16(
-                _mm_srai_epi16::<4>(_mm_add_epi16(sum, _mm_set1_epi16(8))),
-                _mm_setzero_si128(),
-            );
-            // SAFETY: x + 4 <= w covers four output bytes.
-            unsafe {
-                dst.add(x)
-                    .cast::<u32>()
-                    .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
-            };
-            x += 4;
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_h_shuffle_8bpc_ssse3() -> __m128i {
+        // `bilin_h_shuf4` from `src/x86/mc_sse.asm`.
+        _mm_setr_epi16(0x0100, 0x0201, 0x0302, 0x0403, 0x0908, 0x0a09, 0x0b0a, 0x0c0b)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn subpel_h_shuffle_d_8bpc_ssse3() -> __m128i {
+        // `subpel_h_shufD` from `src/x86/mc_sse.asm`, retained by `.hv_w2`.
+        _mm_setr_epi16(0x0100, 0x0201, 0x0302, 0x0403, 0x0504, 0x0605, 0x0706, 0x0807)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_h_shuffle_2x2_8bpc_ssse3() -> __m128i {
+        // `pshufd bilin_h_shuf4, q3120` in `.h_w2`.
+        _mm_setr_epi16(0x0100, 0x0201, 0x0504, 0x0605, 0x0302, 0x0403, 0x0706, 0x0807)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_weights_8bpc_ssse3(fraction: i16) -> __m128i {
+        // `imul fraction, 0x00ff00ff; add fraction, 0x00100010; movd; pshufd`.
+        _mm_set1_epi16(((fraction << 8) | (16 - fraction)) as i16)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_h_8px_ssse3(bytes: __m128i, shuffle: __m128i, weights: __m128i) -> __m128i {
+        _mm_maddubs_epi16(_mm_shuffle_epi8(bytes, shuffle), weights)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_h_8px_from_ptr_ssse3(
+        src: *const u8,
+        shuffle: __m128i,
+        weights: __m128i,
+    ) -> __m128i {
+        // SAFETY: the caller supplies the 16-byte bilinear horizontal load contract.
+        let bytes = unsafe { _mm_loadu_si128(src.cast::<__m128i>()) };
+        unsafe { bilin_h_8px_ssse3(bytes, shuffle, weights) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_h_round_8px_ssse3(values: __m128i, scale: __m128i) -> __m128i {
+        _mm_mulhrs_epi16(values, scale)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_hv_finish_8px_ssse3(
+        top: __m128i,
+        bottom: __m128i,
+        my: __m128i,
+        fifteen: __m128i,
+    ) -> __m128i {
+        // Direct `psubw; pmulhw; pavgw; paddw; psrlw` translation.
+        let delta = _mm_mulhi_epi16(_mm_sub_epi16(bottom, top), my);
+        _mm_srli_epi16::<4>(_mm_add_epi16(delta, _mm_avg_epu16(top, fifteen)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn store_bilin_high_8bpc_ssse3(dst: *mut u8, values: __m128i) {
+        // `movhps [dst], values`; `movhpd` has the same integer bit move.
+        unsafe { _mm_storeh_pd(dst.cast::<f64>(), _mm_castsi128_pd(values)) };
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn put_bilin_copy_8bpc_ssse3(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+    ) {
+        match w {
+            2 => {
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    // Direct `.put_w2` word moves.
+                    unsafe {
+                        dst0.cast::<u16>().write_unaligned(src0.cast::<u16>().read_unaligned());
+                        dst1.cast::<u16>().write_unaligned(src1.cast::<u16>().read_unaligned());
+                    }
+                }
+            }
+            4 => {
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    // Direct `.put_w4` dword moves.
+                    unsafe {
+                        dst0.cast::<u32>().write_unaligned(src0.cast::<u32>().read_unaligned());
+                        dst1.cast::<u32>().write_unaligned(src1.cast::<u32>().read_unaligned());
+                    }
+                }
+            }
+            8 => {
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    unsafe {
+                        _mm_storel_epi64(dst0.cast::<__m128i>(), _mm_loadl_epi64(src0.cast()));
+                        _mm_storel_epi64(dst1.cast::<__m128i>(), _mm_loadl_epi64(src1.cast()));
+                    }
+                }
+            }
+            16 | 32 => {
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    for x in (0..w).step_by(16) {
+                        unsafe {
+                            _mm_storeu_si128(
+                                dst0.add(x).cast::<__m128i>(),
+                                _mm_loadu_si128(src0.add(x).cast::<__m128i>()),
+                            );
+                            _mm_storeu_si128(
+                                dst1.add(x).cast::<__m128i>(),
+                                _mm_loadu_si128(src1.add(x).cast::<__m128i>()),
+                            );
+                        }
+                    }
+                }
+            }
+            64 | 128 => {
+                for y in 0..h {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    for x in (0..w).step_by(16) {
+                        unsafe {
+                            _mm_storeu_si128(
+                                dst_row.add(x).cast::<__m128i>(),
+                                _mm_loadu_si128(src_row.add(x).cast::<__m128i>()),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
         }
-        while x < w {
-            // SAFETY: x < w and x + 1 is provided by the bilinear MC source contract.
-            let a = i32::from(unsafe { src.add(x).read() });
-            let b = i32::from(unsafe { src.add(x + 1).read() });
-            // SAFETY: x < w is a row-local store.
-            unsafe {
-                dst.add(x)
-                    .write(((a * i32::from(16 - mx) + b * i32::from(mx) + 8) >> 4) as u8)
-            };
-            x += 1;
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn put_bilin_h_8bpc_ssse3(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        weights: __m128i,
+    ) {
+        let scale = _mm_set1_epi16(2048);
+        let shuffle = unsafe { subpel_h_shuffle_d_8bpc_ssse3() };
+        match w {
+            2 => {
+                let shuffle = unsafe { bilin_h_shuffle_2x2_8bpc_ssse3() };
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    let bytes = _mm_unpacklo_epi32(
+                        unsafe { _mm_loadu_si32(src0.cast()) },
+                        unsafe { _mm_loadu_si32(src1.cast()) },
+                    );
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_h_round_8px_ssse3(bilin_h_8px_ssse3(bytes, shuffle, weights), scale) },
+                        _mm_setzero_si128(),
+                    );
+                    let rows = _mm_cvtsi128_si32(pixels) as u32;
+                    unsafe {
+                        dst0.cast::<u16>().write_unaligned(rows as u16);
+                        dst1.cast::<u16>().write_unaligned((rows >> 16) as u16);
+                    }
+                }
+            }
+            4 => {
+                let shuffle = unsafe { bilin_h_shuffle_8bpc_ssse3() };
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    let bytes = unsafe {
+                        _mm_castpd_si128(_mm_loadh_pd(
+                            _mm_castsi128_pd(_mm_loadl_epi64(src0.cast())),
+                            src1.cast::<f64>(),
+                        ))
+                    };
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_h_round_8px_ssse3(bilin_h_8px_ssse3(bytes, shuffle, weights), scale) },
+                        _mm_setzero_si128(),
+                    );
+                    unsafe {
+                        _mm_storeu_si32(dst0.cast(), pixels);
+                        _mm_storeu_si32(dst1.cast(), _mm_srli_epi64::<32>(pixels));
+                    }
+                }
+            }
+            8 => {
+                for y in (0..h).step_by(2) {
+                    let src0 = unsafe { src.offset(y as isize * src_stride) };
+                    let src1 = unsafe { src0.offset(src_stride) };
+                    let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+                    let dst1 = unsafe { dst0.offset(dst_stride) };
+                    let row0 = unsafe { bilin_h_8px_from_ptr_ssse3(src0, shuffle, weights) };
+                    let row1 = unsafe { bilin_h_8px_from_ptr_ssse3(src1, shuffle, weights) };
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_h_round_8px_ssse3(row0, scale) },
+                        unsafe { bilin_h_round_8px_ssse3(row1, scale) },
+                    );
+                    unsafe {
+                        _mm_storel_epi64(dst0.cast::<__m128i>(), pixels);
+                        store_bilin_high_8bpc_ssse3(dst1, pixels);
+                    }
+                }
+            }
+            16 | 32 | 64 | 128 => {
+                for y in 0..h {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    for x in (0..w).step_by(16) {
+                        let lo = unsafe { bilin_h_8px_from_ptr_ssse3(src_row.add(x), shuffle, weights) };
+                        let hi = unsafe { bilin_h_8px_from_ptr_ssse3(src_row.add(x + 8), shuffle, weights) };
+                        unsafe {
+                            _mm_storeu_si128(
+                                dst_row.add(x).cast::<__m128i>(),
+                                _mm_packus_epi16(
+                                    bilin_h_round_8px_ssse3(lo, scale),
+                                    bilin_h_round_8px_ssse3(hi, scale),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2570,39 +2794,278 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn put_bilin_v_8bpc_sse2(
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_v_8px_ssse3(top: __m128i, bottom: __m128i, weights: __m128i) -> __m128i {
+        _mm_maddubs_epi16(_mm_unpacklo_epi8(top, bottom), weights)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn bilin_v_pairs_8px_ssse3(pairs: __m128i, weights: __m128i) -> __m128i {
+        _mm_maddubs_epi16(pairs, weights)
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn put_bilin_v_8bpc_ssse3(
         dst: *mut u8,
-        top: __m128i,
-        bottom: __m128i,
-        my: i16,
-        shift: u32,
-        round: i32,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        weights: __m128i,
     ) {
-        let weights = _mm_set1_epi32((i32::from(my) << 16) | i32::from(16 - my));
-        let sum = _mm_madd_epi16(_mm_unpacklo_epi16(top, bottom), weights);
-        let shifted = match shift {
-            4 => _mm_srai_epi32::<4>(_mm_add_epi32(sum, _mm_set1_epi32(round))),
-            8 => _mm_srai_epi32::<8>(_mm_add_epi32(sum, _mm_set1_epi32(round))),
+        let scale = _mm_set1_epi16(2048);
+        match w {
+            2 => {
+                let mut top = unsafe { _mm_loadu_si32(src.cast()) };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let mut bottom = _mm_insert_epi16(
+                        top,
+                        unsafe { src_row.offset(src_stride).cast::<u16>().read_unaligned() as i32 },
+                        1,
+                    );
+                    let first = _mm_shufflelo_epi16::<0xb1>(bottom);
+                    bottom = _mm_insert_epi16(
+                        bottom,
+                        unsafe { src_row.offset(2 * src_stride).cast::<u16>().read_unaligned() as i32 },
+                        0,
+                    );
+                    let pixels = _mm_packus_epi16(
+                        unsafe {
+                            bilin_h_round_8px_ssse3(bilin_v_pairs_8px_ssse3(
+                                _mm_unpacklo_epi8(first, bottom),
+                                weights,
+                            ), scale)
+                        },
+                        _mm_setzero_si128(),
+                    );
+                    let rows = _mm_cvtsi128_si32(pixels) as u32;
+                    unsafe {
+                        dst_row.cast::<u16>().write_unaligned((rows >> 16) as u16);
+                        dst_row
+                            .offset(dst_stride)
+                            .cast::<u16>()
+                            .write_unaligned(rows as u16);
+                    }
+                    top = bottom;
+                }
+            }
+            4 => {
+                let mut top = unsafe { _mm_loadu_si32(src.cast()) };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let middle = unsafe { _mm_loadu_si32(src_row.offset(src_stride).cast()) };
+                    let bottom = unsafe { _mm_loadu_si32(src_row.offset(2 * src_stride).cast()) };
+                    let pairs = _mm_unpacklo_epi8(
+                        _mm_unpacklo_epi32(top, middle),
+                        _mm_unpacklo_epi32(middle, bottom),
+                    );
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_h_round_8px_ssse3(bilin_v_pairs_8px_ssse3(pairs, weights), scale) },
+                        _mm_setzero_si128(),
+                    );
+                    unsafe {
+                        _mm_storeu_si32(dst_row.cast(), pixels);
+                        _mm_storeu_si32(dst_row.offset(dst_stride).cast(), _mm_srli_epi64::<32>(pixels));
+                    }
+                    top = bottom;
+                }
+            }
+            8 => {
+                let mut top = unsafe { _mm_loadl_epi64(src.cast()) };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let middle = unsafe { _mm_loadl_epi64(src_row.offset(src_stride).cast()) };
+                    let bottom = unsafe { _mm_loadl_epi64(src_row.offset(2 * src_stride).cast()) };
+                    let row0 = unsafe { bilin_h_round_8px_ssse3(bilin_v_8px_ssse3(top, middle, weights), scale) };
+                    let row1 = unsafe { bilin_h_round_8px_ssse3(bilin_v_8px_ssse3(middle, bottom, weights), scale) };
+                    let pixels = _mm_packus_epi16(row0, row1);
+                    unsafe {
+                        _mm_storel_epi64(dst_row.cast::<__m128i>(), pixels);
+                        store_bilin_high_8bpc_ssse3(dst_row.offset(dst_stride), pixels);
+                    }
+                    top = bottom;
+                }
+            }
+            16 | 32 | 64 | 128 => {
+                for x in (0..w).step_by(16) {
+                    let mut top = unsafe { _mm_loadu_si128(src.add(x).cast::<__m128i>()) };
+                    for y in (0..h).step_by(2) {
+                        let src_row = unsafe { src.offset(y as isize * src_stride).add(x) };
+                        let dst_row = unsafe { dst.offset(y as isize * dst_stride).add(x) };
+                        let middle = unsafe { _mm_loadu_si128(src_row.offset(src_stride).cast()) };
+                        let bottom = unsafe { _mm_loadu_si128(src_row.offset(2 * src_stride).cast()) };
+                        let row0_lo = unsafe { bilin_v_8px_ssse3(top, middle, weights) };
+                        let row0_hi = unsafe {
+                            bilin_v_pairs_8px_ssse3(_mm_unpackhi_epi8(top, middle), weights)
+                        };
+                        let row1_lo = unsafe { bilin_v_8px_ssse3(middle, bottom, weights) };
+                        let row1_hi = unsafe {
+                            bilin_v_pairs_8px_ssse3(_mm_unpackhi_epi8(middle, bottom), weights)
+                        };
+                        unsafe {
+                            _mm_storeu_si128(
+                                dst_row.cast::<__m128i>(),
+                                _mm_packus_epi16(
+                                    bilin_h_round_8px_ssse3(row0_lo, scale),
+                                    bilin_h_round_8px_ssse3(row0_hi, scale),
+                                ),
+                            );
+                            _mm_storeu_si128(
+                                dst_row.offset(dst_stride).cast::<__m128i>(),
+                                _mm_packus_epi16(
+                                    bilin_h_round_8px_ssse3(row1_lo, scale),
+                                    bilin_h_round_8px_ssse3(row1_hi, scale),
+                                ),
+                            );
+                        }
+                        top = bottom;
+                    }
+                }
+            }
             _ => unreachable!(),
-        };
-        let pixels = _mm_packus_epi16(
-            _mm_packs_epi32(shifted, _mm_setzero_si128()),
-            _mm_setzero_si128(),
-        );
-        // SAFETY: the caller provides four writable destination bytes.
-        unsafe {
-            dst.cast::<u32>()
-                .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
-        };
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn put_bilin_hv_8bpc_ssse3(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        h_weights: __m128i,
+        my: i16,
+    ) {
+        let shuffle = unsafe { subpel_h_shuffle_d_8bpc_ssse3() };
+        let my = _mm_set1_epi16(my << 11);
+        let fifteen = _mm_set1_epi16(15);
+        match w {
+            2 => {
+                let shuffle = unsafe { subpel_h_shuffle_d_8bpc_ssse3() };
+                let mut top = _mm_unpacklo_epi32(
+                    unsafe { _mm_loadu_si32(src.cast()) },
+                    unsafe { _mm_loadu_si32(src.cast()) },
+                );
+                top = unsafe { bilin_h_8px_ssse3(top, shuffle, h_weights) };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let bottom = _mm_unpacklo_epi32(
+                        unsafe { _mm_loadu_si32(src_row.offset(src_stride).cast()) },
+                        unsafe { _mm_loadu_si32(src_row.offset(2 * src_stride).cast()) },
+                    );
+                    let bottom = unsafe { bilin_h_8px_ssse3(bottom, shuffle, h_weights) };
+                    let paired_top = _mm_castps_si128(_mm_shuffle_ps::<0x4e>(
+                        _mm_castsi128_ps(top),
+                        _mm_castsi128_ps(bottom),
+                    ));
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_hv_finish_8px_ssse3(paired_top, bottom, my, fifteen) },
+                        _mm_setzero_si128(),
+                    );
+                    let rows = _mm_cvtsi128_si32(pixels) as u32;
+                    unsafe {
+                        dst_row.cast::<u16>().write_unaligned(rows as u16);
+                        dst_row
+                            .offset(dst_stride)
+                            .cast::<u16>()
+                            .write_unaligned((rows >> 16) as u16);
+                    }
+                    top = bottom;
+                }
+            }
+            4 => {
+                let shuffle = unsafe { bilin_h_shuffle_8bpc_ssse3() };
+                let mut top = unsafe {
+                    bilin_h_8px_ssse3(
+                        _mm_castpd_si128(_mm_loaddup_pd(src.cast())),
+                        shuffle,
+                        h_weights,
+                    )
+                };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let bottom_bytes = unsafe {
+                        _mm_castpd_si128(_mm_loadh_pd(
+                            _mm_castsi128_pd(_mm_loadl_epi64(src_row.offset(src_stride).cast())),
+                            src_row.offset(2 * src_stride).cast::<f64>(),
+                        ))
+                    };
+                    let bottom = unsafe { bilin_h_8px_ssse3(bottom_bytes, shuffle, h_weights) };
+                    let paired_top = _mm_castps_si128(_mm_shuffle_ps::<0x4e>(
+                        _mm_castsi128_ps(top),
+                        _mm_castsi128_ps(bottom),
+                    ));
+                    let pixels = _mm_packus_epi16(
+                        unsafe { bilin_hv_finish_8px_ssse3(paired_top, bottom, my, fifteen) },
+                        _mm_setzero_si128(),
+                    );
+                    unsafe {
+                        _mm_storeu_si32(dst_row.cast(), pixels);
+                        _mm_storeu_si32(dst_row.offset(dst_stride).cast(), _mm_srli_epi64::<32>(pixels));
+                    }
+                    top = bottom;
+                }
+            }
+            8 => {
+                let mut top = unsafe { bilin_h_8px_from_ptr_ssse3(src, shuffle, h_weights) };
+                for y in (0..h).step_by(2) {
+                    let src_row = unsafe { src.offset(y as isize * src_stride) };
+                    let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                    let middle = unsafe { bilin_h_8px_from_ptr_ssse3(src_row.offset(src_stride), shuffle, h_weights) };
+                    let bottom = unsafe { bilin_h_8px_from_ptr_ssse3(src_row.offset(2 * src_stride), shuffle, h_weights) };
+                    let row0 = unsafe { bilin_hv_finish_8px_ssse3(top, middle, my, fifteen) };
+                    let row1 = unsafe { bilin_hv_finish_8px_ssse3(middle, bottom, my, fifteen) };
+                    let pixels = _mm_packus_epi16(row0, row1);
+                    unsafe {
+                        _mm_storel_epi64(dst_row.cast::<__m128i>(), pixels);
+                        store_bilin_high_8bpc_ssse3(dst_row.offset(dst_stride), pixels);
+                    }
+                    top = bottom;
+                }
+            }
+            16 | 32 | 64 | 128 => {
+                for x in (0..w).step_by(16) {
+                    let mut top_lo = unsafe { bilin_h_8px_from_ptr_ssse3(src.add(x), shuffle, h_weights) };
+                    let mut top_hi = unsafe { bilin_h_8px_from_ptr_ssse3(src.add(x + 8), shuffle, h_weights) };
+                    for y in 0..h {
+                        let src_row = unsafe { src.offset((y as isize + 1) * src_stride).add(x) };
+                        let dst_row = unsafe { dst.offset(y as isize * dst_stride).add(x) };
+                        let bottom_lo = unsafe { bilin_h_8px_from_ptr_ssse3(src_row, shuffle, h_weights) };
+                        let bottom_hi = unsafe { bilin_h_8px_from_ptr_ssse3(src_row.add(8), shuffle, h_weights) };
+                        unsafe {
+                            _mm_storeu_si128(
+                                dst_row.cast::<__m128i>(),
+                                _mm_packus_epi16(
+                                    bilin_hv_finish_8px_ssse3(top_lo, bottom_lo, my, fifteen),
+                                    bilin_hv_finish_8px_ssse3(top_hi, bottom_hi, my, fifteen),
+                                ),
+                            );
+                        }
+                        top_lo = bottom_lo;
+                        top_hi = bottom_hi;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// # Safety
     ///
-    /// Implements the 8-bit unscaled bilinear MC raw-pointer memory contract.
+    /// Direct SSSE3 translation of `put_bilin_8bpc` from `mc_sse.asm`.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn put_bilin_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn put_bilin_8bpc_ssse3_inner(
         dst: *mut u8,
         dst_stride: isize,
         src: *const u8,
@@ -2612,97 +3075,54 @@ mod sse2 {
         mx: i16,
         my: i16,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && (0..16).contains(&mx) && (0..16).contains(&my));
+        let paired_rows = match (mx == 0, my == 0) {
+            // `.put_w2` through `.put_w32` each decrement height by two.
+            (true, true) => w <= 32,
+            // `.h_w2` through `.h_w8` operate on two rows per iteration.
+            (false, true) => w <= 8,
+            // Every `.v` width path uses the two-row vertical macro.
+            (true, false) => true,
+            // `.hv_w2` through `.hv_w8` operate on two rows per iteration.
+            (false, false) => w <= 8,
+        };
+        assert!(
+            matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && (!paired_rows || h % 2 == 0)
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+        );
+        let h_weights = unsafe { bilin_weights_8bpc_ssse3(mx) };
         if mx == 0 && my == 0 {
-            for y in 0..h {
-                // SAFETY: each source and destination row covers w bytes.
-                unsafe {
-                    copy_bytes_sse2(
-                        dst.offset(y as isize * dst_stride),
-                        src.offset(y as isize * src_stride),
-                        w,
-                    )
-                };
-            }
-        } else if mx != 0 && my == 0 {
-            for y in 0..h {
-                // SAFETY: each source and destination row covers the bilinear input/output contract.
-                unsafe {
-                    put_bilin_h_8bpc_sse2(
-                        dst.offset(y as isize * dst_stride),
-                        src.offset(y as isize * src_stride),
-                        w,
-                        mx,
-                    )
-                };
-            }
+            unsafe { put_bilin_copy_8bpc_ssse3(dst, dst_stride, src, src_stride, w, h) };
+        } else if my == 0 {
+            unsafe { put_bilin_h_8bpc_ssse3(dst, dst_stride, src, src_stride, w, h, h_weights) };
         } else if mx == 0 {
-            for y in 0..h {
-                let mut x = 0;
-                let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
-                let top = unsafe { src.offset(y as isize * src_stride) };
-                let bottom = unsafe { top.offset(src_stride) };
-                while x + 4 <= w {
-                    // SAFETY: x + 4 <= w covers both four-byte input groups.
-                    let a = unsafe { load_4_u8_sse2(top.add(x)) };
-                    // SAFETY: same bounds as the top-row load.
-                    let b = unsafe { load_4_u8_sse2(bottom.add(x)) };
-                    // SAFETY: x + 4 <= w covers four output bytes.
-                    unsafe { put_bilin_v_8bpc_sse2(dst_row.add(x), a, b, my, 4, 8) };
-                    x += 4;
-                }
-                while x < w {
-                    // SAFETY: x < w is valid in both vertically-adjacent source rows.
-                    let a = i32::from(unsafe { top.add(x).read() });
-                    let b = i32::from(unsafe { bottom.add(x).read() });
-                    // SAFETY: x < w is a row-local store.
-                    unsafe {
-                        dst_row
-                            .add(x)
-                            .write(((a * i32::from(16 - my) + b * i32::from(my) + 8) >> 4) as u8)
-                    };
-                    x += 1;
-                }
-            }
+            unsafe {
+                put_bilin_v_8bpc_ssse3(
+                    dst,
+                    dst_stride,
+                    src,
+                    src_stride,
+                    w,
+                    h,
+                    bilin_weights_8bpc_ssse3(my),
+                )
+            };
         } else {
-            let mut mid = [[0i16; MID_STRIDE]; 129];
-            for y in 0..=h {
-                // SAFETY: each source row provides the horizontal bilinear input contract.
-                unsafe {
-                    put_bilin_h_mid_8bpc_sse2(
-                        mid[y].as_mut_ptr(),
-                        src.offset(y as isize * src_stride),
-                        w,
-                        mx,
-                    )
-                };
-            }
-            for y in 0..h {
-                let mut x = 0;
-                // SAFETY: each destination row covers w bytes.
-                let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
-                while x + 4 <= w {
-                    // SAFETY: x + 4 <= w covers each four-i16 intermediate group.
-                    let a = unsafe { _mm_loadl_epi64(mid[y].as_ptr().add(x).cast::<__m128i>()) };
-                    // SAFETY: same bounds as the first intermediate load.
-                    let b =
-                        unsafe { _mm_loadl_epi64(mid[y + 1].as_ptr().add(x).cast::<__m128i>()) };
-                    // SAFETY: x + 4 <= w covers four output bytes.
-                    unsafe { put_bilin_v_8bpc_sse2(dst_row.add(x), a, b, my, 8, 128) };
-                    x += 4;
-                }
-                while x < w {
-                    let a = i32::from(mid[y][x]);
-                    let b = i32::from(mid[y + 1][x]);
-                    // SAFETY: x < w is a row-local store.
-                    unsafe {
-                        dst_row
-                            .add(x)
-                            .write(((a * i32::from(16 - my) + b * i32::from(my) + 128) >> 8) as u8)
-                    };
-                    x += 1;
-                }
-            }
+            // `paddb m5, m5` before the horizontal `pmaddubsw` stages.
+            unsafe {
+                put_bilin_hv_8bpc_ssse3(
+                    dst,
+                    dst_stride,
+                    src,
+                    src_stride,
+                    w,
+                    h,
+                    _mm_add_epi8(h_weights, h_weights),
+                    my,
+                )
+            };
         }
     }
 
@@ -2710,8 +3130,8 @@ mod sse2 {
     ///
     /// Has the same contract as the 8-bit `mc` bilinear DSP raw function pointer.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn put_bilin_8bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn put_bilin_8bpc_ssse3(
         dst: *mut DynPixel,
         dst_stride: isize,
         src: *const DynPixel,
@@ -2725,9 +3145,8 @@ mod sse2 {
         _src: FFISafeRav1dPictureDataComponentOffset,
     ) {
         assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
-        // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            put_bilin_8bpc_sse2_inner(
+            put_bilin_8bpc_ssse3_inner(
                 dst.cast(),
                 dst_stride,
                 src.cast(),
@@ -3419,6 +3838,245 @@ mod sse2 {
             scale,
         );
         _mm_packus_epi16(lo, hi)
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn load_4_u8_sse2(src: *const u8) -> __m128i {
+        // SAFETY: the caller provides four readable bytes.
+        let bytes =
+            _mm_cvtsi32_si128(unsafe { std::ptr::read_unaligned(src.cast::<u32>()) as i32 });
+        _mm_unpacklo_epi8(bytes, _mm_setzero_si128())
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn put_bilin_h_8bpc_sse2(dst: *mut u8, src: *const u8, w: usize, mx: i16) {
+        let w0 = _mm_set1_epi16(16 - mx);
+        let w1 = _mm_set1_epi16(mx);
+        let mut x = 0;
+        while x + 4 <= w {
+            // SAFETY: x + 4 <= w covers each four-byte input group.
+            let a = unsafe { load_4_u8_sse2(src.add(x)) };
+            // SAFETY: x + 4 <= w covers bytes x + 1 through x + 4.
+            let b = unsafe { load_4_u8_sse2(src.add(x + 1)) };
+            let sum = _mm_add_epi16(_mm_mullo_epi16(a, w0), _mm_mullo_epi16(b, w1));
+            let pixels = _mm_packus_epi16(
+                _mm_srai_epi16::<4>(_mm_add_epi16(sum, _mm_set1_epi16(8))),
+                _mm_setzero_si128(),
+            );
+            // SAFETY: x + 4 <= w covers four output bytes.
+            unsafe {
+                dst.add(x)
+                    .cast::<u32>()
+                    .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
+            };
+            x += 4;
+        }
+        while x < w {
+            // SAFETY: x < w and x + 1 is provided by the bilinear MC source contract.
+            let a = i32::from(unsafe { src.add(x).read() });
+            let b = i32::from(unsafe { src.add(x + 1).read() });
+            // SAFETY: x < w is a row-local store.
+            unsafe {
+                dst.add(x)
+                    .write(((a * i32::from(16 - mx) + b * i32::from(mx) + 8) >> 4) as u8)
+            };
+            x += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn put_bilin_h_mid_8bpc_sse2(dst: *mut i16, src: *const u8, w: usize, mx: i16) {
+        let w0 = _mm_set1_epi16(16 - mx);
+        let w1 = _mm_set1_epi16(mx);
+        let mut x = 0;
+        while x + 4 <= w {
+            // SAFETY: x + 4 <= w covers each four-byte input group.
+            let a = unsafe { load_4_u8_sse2(src.add(x)) };
+            // SAFETY: x + 4 <= w covers bytes x + 1 through x + 4.
+            let b = unsafe { load_4_u8_sse2(src.add(x + 1)) };
+            let sum = _mm_add_epi16(_mm_mullo_epi16(a, w0), _mm_mullo_epi16(b, w1));
+            // SAFETY: x + 4 <= w covers four output i16 values.
+            unsafe { _mm_storel_epi64(dst.add(x).cast::<__m128i>(), sum) };
+            x += 4;
+        }
+        while x < w {
+            // SAFETY: x < w and x + 1 is provided by the bilinear MC source contract.
+            let a = i16::from(unsafe { src.add(x).read() });
+            let b = i16::from(unsafe { src.add(x + 1).read() });
+            // SAFETY: x < w is a row-local store.
+            unsafe { dst.add(x).write(a * (16 - mx) + b * mx) };
+            x += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn put_bilin_v_8bpc_sse2(
+        dst: *mut u8,
+        top: __m128i,
+        bottom: __m128i,
+        my: i16,
+        shift: u32,
+        round: i32,
+    ) {
+        let weights = _mm_set1_epi32((i32::from(my) << 16) | i32::from(16 - my));
+        let sum = _mm_madd_epi16(_mm_unpacklo_epi16(top, bottom), weights);
+        let shifted = match shift {
+            4 => _mm_srai_epi32::<4>(_mm_add_epi32(sum, _mm_set1_epi32(round))),
+            8 => _mm_srai_epi32::<8>(_mm_add_epi32(sum, _mm_set1_epi32(round))),
+            _ => unreachable!(),
+        };
+        let pixels = _mm_packus_epi16(
+            _mm_packs_epi32(shifted, _mm_setzero_si128()),
+            _mm_setzero_si128(),
+        );
+        // SAFETY: the caller provides four writable destination bytes.
+        unsafe {
+            dst.cast::<u32>()
+                .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
+        };
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 8-bit unscaled bilinear MC raw-pointer memory contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn put_bilin_8bpc_sse2_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && (0..16).contains(&mx) && (0..16).contains(&my));
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                // SAFETY: each source and destination row covers w bytes.
+                unsafe {
+                    copy_bytes_sse2(
+                        dst.offset(y as isize * dst_stride),
+                        src.offset(y as isize * src_stride),
+                        w,
+                    )
+                };
+            }
+        } else if mx != 0 && my == 0 {
+            for y in 0..h {
+                // SAFETY: each source and destination row covers the bilinear input/output contract.
+                unsafe {
+                    put_bilin_h_8bpc_sse2(
+                        dst.offset(y as isize * dst_stride),
+                        src.offset(y as isize * src_stride),
+                        w,
+                        mx,
+                    )
+                };
+            }
+        } else if mx == 0 {
+            for y in 0..h {
+                let mut x = 0;
+                let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                let top = unsafe { src.offset(y as isize * src_stride) };
+                let bottom = unsafe { top.offset(src_stride) };
+                while x + 4 <= w {
+                    // SAFETY: x + 4 <= w covers both four-byte input groups.
+                    let a = unsafe { load_4_u8_sse2(top.add(x)) };
+                    // SAFETY: same bounds as the top-row load.
+                    let b = unsafe { load_4_u8_sse2(bottom.add(x)) };
+                    // SAFETY: x + 4 <= w covers four output bytes.
+                    unsafe { put_bilin_v_8bpc_sse2(dst_row.add(x), a, b, my, 4, 8) };
+                    x += 4;
+                }
+                while x < w {
+                    // SAFETY: x < w is valid in both vertically-adjacent source rows.
+                    let a = i32::from(unsafe { top.add(x).read() });
+                    let b = i32::from(unsafe { bottom.add(x).read() });
+                    // SAFETY: x < w is a row-local store.
+                    unsafe {
+                        dst_row
+                            .add(x)
+                            .write(((a * i32::from(16 - my) + b * i32::from(my) + 8) >> 4) as u8)
+                    };
+                    x += 1;
+                }
+            }
+        } else {
+            let mut mid = [[0i16; MID_STRIDE]; 129];
+            for y in 0..=h {
+                // SAFETY: each source row provides the horizontal bilinear input contract.
+                unsafe {
+                    put_bilin_h_mid_8bpc_sse2(
+                        mid[y].as_mut_ptr(),
+                        src.offset(y as isize * src_stride),
+                        w,
+                        mx,
+                    )
+                };
+            }
+            for y in 0..h {
+                let mut x = 0;
+                // SAFETY: each destination row covers w bytes.
+                let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                while x + 4 <= w {
+                    // SAFETY: x + 4 <= w covers each four-i16 intermediate group.
+                    let a = unsafe { _mm_loadl_epi64(mid[y].as_ptr().add(x).cast::<__m128i>()) };
+                    // SAFETY: same bounds as the first intermediate load.
+                    let b =
+                        unsafe { _mm_loadl_epi64(mid[y + 1].as_ptr().add(x).cast::<__m128i>()) };
+                    // SAFETY: x + 4 <= w covers four output bytes.
+                    unsafe { put_bilin_v_8bpc_sse2(dst_row.add(x), a, b, my, 8, 128) };
+                    x += 4;
+                }
+                while x < w {
+                    let a = i32::from(mid[y][x]);
+                    let b = i32::from(mid[y + 1][x]);
+                    // SAFETY: x < w is a row-local store.
+                    unsafe {
+                        dst_row
+                            .add(x)
+                            .write(((a * i32::from(16 - my) + b * i32::from(my) + 128) >> 8) as u8)
+                    };
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the 8-bit `mc` bilinear DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn put_bilin_8bpc_sse2(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            put_bilin_8bpc_sse2_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+            )
+        };
     }
 
     /// # Safety
@@ -5927,6 +6585,62 @@ mod sse2 {
                     avg_8bpc_ssse3_inner(got.as_mut_ptr(), STRIDE as isize, &tmp1, &tmp2, w, h)
                 };
                 assert_eq!(got, expected, "{w}x{h}");
+            }
+        }
+
+        #[test]
+        fn put_bilin_8bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 144;
+            const DST_STRIDE: usize = 160;
+            const H: usize = 8;
+            let src = (0..SRC_STRIDE * (H + 1))
+                .map(|i| (i * 97) as u8)
+                .collect::<Vec<_>>();
+            for w in [2, 4, 8, 16, 32, 64, 128] {
+                for (mx, my) in [(0i16, 0i16), (5, 0), (0, 11), (5, 11)] {
+                    let mut got = vec![0xa5; DST_STRIDE * H];
+                    let mut expected = got.clone();
+                    for y in 0..H {
+                        for x in 0..w {
+                            let a = i32::from(src[y * SRC_STRIDE + x]);
+                            let b = i32::from(src[y * SRC_STRIDE + x + 1]);
+                            let c = i32::from(src[(y + 1) * SRC_STRIDE + x]);
+                            let d = i32::from(src[(y + 1) * SRC_STRIDE + x + 1]);
+                            expected[y * DST_STRIDE + x] = if mx != 0 && my != 0 {
+                                let top = 16 * a + i32::from(mx) * (b - a);
+                                let bottom = 16 * c + i32::from(mx) * (d - c);
+                                ((16 * top + i32::from(my) * (bottom - top) + 128) >> 8) as u8
+                            } else if mx != 0 {
+                                ((16 * a + i32::from(mx) * (b - a) + 8) >> 4) as u8
+                            } else if my != 0 {
+                                ((16 * a + i32::from(my) * (c - a) + 8) >> 4) as u8
+                            } else {
+                                a as u8
+                            };
+                        }
+                    }
+                    // SAFETY: test rows provide the exact width-specific bilinear load contract.
+                    unsafe {
+                        put_bilin_8bpc_ssse3_inner(
+                            got.as_mut_ptr(),
+                            DST_STRIDE as isize,
+                            src.as_ptr(),
+                            SRC_STRIDE as isize,
+                            w,
+                            H,
+                            mx,
+                            my,
+                        )
+                    };
+                    for y in 0..H {
+                        let row = y * DST_STRIDE;
+                        assert_eq!(
+                            &got[row..row + w],
+                            &expected[row..row + w],
+                            "{w}x{H}, y={y}, mx={mx}, my={my}",
+                        );
+                    }
+                }
             }
         }
 

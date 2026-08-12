@@ -49,6 +49,19 @@ where
             _phantom: PhantomData,
         }
     }
+
+    /// Return this map with one entry replaced by its known array index.
+    ///
+    /// This is intentionally index-based because [`EnumKey::as_usize`] is not
+    /// const yet, while DSP initialization needs to remain const.
+    #[allow(dead_code)] // Used by architecture-specific const DSP initialization.
+    pub const fn with_index(mut self, index: usize, value: V) -> Self
+    where
+        V: Copy,
+    {
+        self.array[index] = value;
+        self
+    }
 }
 
 impl<K, V, const N: usize> EnumMap<K, V, N>
