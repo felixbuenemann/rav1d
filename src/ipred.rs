@@ -566,7 +566,8 @@ mod sse2 {
         _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16,
         _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
-        _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128,
+        _mm_slli_epi16, _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64,
+        _mm_storeu_si128,
         _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
         _mm_unpacklo_epi8, _mm_xor_si128,
     };
@@ -997,6 +998,128 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn load_4_pixels_sse2<BD: BitDepth>(src: *const BD::Pixel) -> __m128i {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values = unsafe { _mm_cvtsi32_si128(std::ptr::read_unaligned(src.cast())) };
+            _mm_unpacklo_epi8(values, _mm_setzero_si128())
+        } else {
+            unsafe { _mm_loadl_epi64(src.cast::<__m128i>()) }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn load_8_pixels_sse2<BD: BitDepth>(src: *const BD::Pixel) -> __m128i {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values = unsafe { _mm_loadl_epi64(src.cast::<__m128i>()) };
+            _mm_unpacklo_epi8(values, _mm_setzero_si128())
+        } else {
+            unsafe { _mm_loadu_si128(src.cast::<__m128i>()) }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn cfl_ac_sse2<BD: BitDepth, const IS_SS_HOR: bool, const IS_SS_VER: bool>(
+        ac: &mut [i16; SCRATCH_AC_TXTP_LEN],
+        y_src: Rav1dPictureDataComponentOffset,
+        w_pad: c_int,
+        h_pad: c_int,
+        width: usize,
+        height: usize,
+    ) {
+        let ac = &mut ac[..width * height];
+        let [w_pad, h_pad] = [w_pad, h_pad].map(|pad| usize::try_from(pad).unwrap() * 4);
+        assert!(w_pad < width);
+        assert!(h_pad < height);
+        let y_pxstride = y_src.pixel_stride::<BD>();
+        let valid_width = width - w_pad;
+        let valid_height = height - h_pad;
+        let ones = _mm_set1_epi16(1);
+
+        for y in 0..valid_height {
+            let src = y_src + (y as isize * y_pxstride << IS_SS_VER as u8);
+            let src0 = src.as_ptr::<BD>();
+            let aci = y * width;
+            let mut x = 0;
+            while x + 4 <= valid_width {
+                let values = if IS_SS_HOR {
+                    let mut values = unsafe { load_8_pixels_sse2::<BD>(src0.add(x * 2)) };
+                    if IS_SS_VER {
+                        let src1 = (src + y_pxstride).as_ptr::<BD>();
+                        values = _mm_add_epi16(values, unsafe {
+                            load_8_pixels_sse2::<BD>(src1.add(x * 2))
+                        });
+                    }
+                    let values = _mm_packs_epi32(_mm_madd_epi16(values, ones), _mm_setzero_si128());
+                    if IS_SS_VER {
+                        _mm_slli_epi16::<1>(values)
+                    } else {
+                        _mm_slli_epi16::<2>(values)
+                    }
+                } else {
+                    let mut values = unsafe { load_4_pixels_sse2::<BD>(src0.add(x)) };
+                    if IS_SS_VER {
+                        let src1 = (src + y_pxstride).as_ptr::<BD>();
+                        values =
+                            _mm_add_epi16(values, unsafe { load_4_pixels_sse2::<BD>(src1.add(x)) });
+                        _mm_slli_epi16::<2>(values)
+                    } else {
+                        _mm_slli_epi16::<3>(values)
+                    }
+                };
+                // SAFETY: This four-sample group is in bounds in the CFL scratch buffer.
+                unsafe { _mm_storel_epi64(ac.as_mut_ptr().add(aci + x).cast::<__m128i>(), values) };
+                x += 4;
+            }
+            while x < valid_width {
+                let sx = (x << IS_SS_HOR as usize) as isize;
+                let mut sum = (*(src + sx).index::<BD>()).as_::<i32>();
+                if IS_SS_HOR {
+                    sum += (*(src + sx + 1_isize).index::<BD>()).as_::<i32>();
+                }
+                if IS_SS_VER {
+                    sum += (*(src + sx + y_pxstride).index::<BD>()).as_::<i32>();
+                    if IS_SS_HOR {
+                        sum += (*(src + sx + y_pxstride + 1_isize).index::<BD>()).as_::<i32>();
+                    }
+                }
+                ac[aci + x] = (sum << 1 + !IS_SS_VER as u8 + !IS_SS_HOR as u8) as i16;
+                x += 1;
+            }
+            for x in valid_width..width {
+                ac[aci + x] = ac[aci + x - 1];
+            }
+        }
+        for y in valid_height..height {
+            let aci = y * width;
+            let (src, dst) = ac.split_at_mut(aci);
+            dst[..width].copy_from_slice(&src[src.len() - width..]);
+        }
+
+        let log2sz = width.trailing_zeros() + height.trailing_zeros();
+        let mut sum = 1 << log2sz >> 1;
+        for &value in ac.iter() {
+            sum += i32::from(value);
+        }
+        let sum = (sum >> log2sz) as i16;
+        let sum_v = _mm_set1_epi16(sum);
+        let mut chunks = ac.chunks_exact_mut(4);
+        for values in &mut chunks {
+            // SAFETY: `values` contains four initialized i16 CFL samples.
+            let values_v = unsafe { _mm_loadl_epi64(values.as_ptr().cast::<__m128i>()) };
+            // SAFETY: `values` contains four writable i16 CFL samples.
+            unsafe {
+                _mm_storel_epi64(
+                    values.as_mut_ptr().cast::<__m128i>(),
+                    _mm_sub_epi16(values_v, sum_v),
+                )
+            };
+        }
+        for value in chunks.into_remainder() {
+            *value -= sum;
+        }
+    }
+
     /// # Safety
     ///
     /// Must be called by [`angular_ipred::Fn::call`].
@@ -1320,6 +1443,32 @@ mod sse2 {
                 x += 1;
             }
         }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_ac::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn cfl_ac_sse2_erased<
+        BD: BitDepth,
+        const IS_SS_HOR: bool,
+        const IS_SS_VER: bool,
+    >(
+        ac: &mut [i16; SCRATCH_AC_TXTP_LEN],
+        _y_ptr: *const DynPixel,
+        _stride: ptrdiff_t,
+        w_pad: c_int,
+        h_pad: c_int,
+        cw: c_int,
+        ch: c_int,
+        y: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cfl_ac::Fn::call`.
+        let y = unsafe { FFISafe::from_with_offset(y) };
+        // SAFETY: The dispatch checks SSE2 before calling this implementation.
+        unsafe {
+            cfl_ac_sse2::<BD, IS_SS_HOR, IS_SS_VER>(ac, y, w_pad, h_pad, cw as usize, ch as usize)
+        };
     }
 
     /// # Safety
@@ -1780,6 +1929,47 @@ mod sse2 {
                     "alpha={alpha}, dc={dc}, bitdepth_max={bitdepth_max}"
                 );
             }
+        }
+
+        #[test]
+        fn cfl_ac_sse2_accumulation_matches_scalar_formula() {
+            let top = [11i16, 23, 37, 41, 53, 67, 71, 83];
+            let bottom = [7i16, 19, 29, 43, 47, 59, 73, 79];
+            // SAFETY: The source and result arrays have the lane counts used below.
+            let (got_444, got_422, got_420) = unsafe {
+                let top_4 = _mm_loadl_epi64(top.as_ptr().cast::<__m128i>());
+                let got_444 = _mm_slli_epi16::<3>(top_4);
+                let top_8 = _mm_loadu_si128(top.as_ptr().cast::<__m128i>());
+                let bottom_8 = _mm_loadu_si128(bottom.as_ptr().cast::<__m128i>());
+                let ones = _mm_set1_epi16(1);
+                let got_422 = _mm_slli_epi16::<2>(_mm_packs_epi32(
+                    _mm_madd_epi16(top_8, ones),
+                    _mm_setzero_si128(),
+                ));
+                let got_420 = _mm_slli_epi16::<1>(_mm_packs_epi32(
+                    _mm_madd_epi16(_mm_add_epi16(top_8, bottom_8), ones),
+                    _mm_setzero_si128(),
+                ));
+                let mut out_444 = [0i16; 4];
+                let mut out_422 = [0i16; 4];
+                let mut out_420 = [0i16; 4];
+                _mm_storel_epi64(out_444.as_mut_ptr().cast::<__m128i>(), got_444);
+                _mm_storel_epi64(out_422.as_mut_ptr().cast::<__m128i>(), got_422);
+                _mm_storel_epi64(out_420.as_mut_ptr().cast::<__m128i>(), got_420);
+                (out_444, out_422, out_420)
+            };
+            assert_eq!(got_444, std::array::from_fn(|lane| top[lane] << 3));
+            assert_eq!(
+                got_422,
+                std::array::from_fn(|lane| (top[lane * 2] + top[lane * 2 + 1]) << 2)
+            );
+            assert_eq!(
+                got_420,
+                std::array::from_fn(|lane| {
+                    (top[lane * 2] + top[lane * 2 + 1] + bottom[lane * 2] + bottom[lane * 2 + 1])
+                        << 1
+                })
+            );
         }
     }
 }
@@ -3470,6 +3660,11 @@ impl Rav1dIntraPredDSPContext {
                 cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::Top as u8 }>);
             self.cfl_pred[LEFT_DC_PRED as usize] =
                 cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::Left as u8 }>);
+            self.cfl_ac = enum_map!(Rav1dPixelLayoutSubSampled => cfl_ac::Fn; match key {
+                I420 => cfl_ac::Fn::new(sse2::cfl_ac_sse2_erased::<BD, true, true>),
+                I422 => cfl_ac::Fn::new(sse2::cfl_ac_sse2_erased::<BD, true, false>),
+                I444 => cfl_ac::Fn::new(sse2::cfl_ac_sse2_erased::<BD, false, false>),
+            });
         }
         if flags.contains(CpuFlags::SSSE3) {
             self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
