@@ -6242,6 +6242,110 @@ mod sse2 {
             test_w_mask::<true, true>();
         }
 
+        fn test_w_mask_16<const SS_HOR: bool, const SS_VER: bool>() {
+            const STRIDE: usize = 160;
+            for (w, h) in [(4, 4), (8, 2), (16, 2), (32, 2), (64, 2), (128, 2)] {
+                let mut tmp1 = [0i16; COMPINTER_LEN];
+                let mut tmp2 = [0i16; COMPINTER_LEN];
+                for i in 0..w * h {
+                    tmp1[i] = ((i * 191 % 57_572) as i32 - 28_780) as i16;
+                    tmp2[i] = ((i * 457 % 57_572) as i32 - 28_780) as i16;
+                }
+                for bitdepth_max in [1023u16, 4095] {
+                    let (round, shift) = if bitdepth_max == 1023 {
+                        (524_800, 10)
+                    } else {
+                        (524_416, 8)
+                    };
+                    for sign in 0..=1 {
+                        let mut got_dst = vec![0xa5a5; STRIDE * h];
+                        let mut expected_dst = got_dst.clone();
+                        let mut got_mask = [0xa5; SEG_MASK_LEN];
+                        let mut expected_mask =
+                            vec![0xa5; (w >> SS_HOR as usize) * (h >> SS_VER as usize)];
+                        for y in 0..h {
+                            let mut x = 0;
+                            while x < w {
+                                let offset = y * w + x;
+                                let m = w_mask_16bpc_weight(tmp1[offset], tmp2[offset]);
+                                expected_dst[y * STRIDE + x] = ((i32::from(tmp1[offset])
+                                    * i32::from(m)
+                                    + i32::from(tmp2[offset]) * i32::from(64 - m)
+                                    + round)
+                                    >> shift)
+                                    .clamp(0, i32::from(bitdepth_max))
+                                    as u16;
+                                if SS_HOR {
+                                    let n = w_mask_16bpc_weight(tmp1[offset + 1], tmp2[offset + 1]);
+                                    expected_dst[y * STRIDE + x + 1] = ((i32::from(tmp1[offset + 1])
+                                        * i32::from(n)
+                                        + i32::from(tmp2[offset + 1]) * i32::from(64 - n)
+                                        + round)
+                                        >> shift)
+                                        .clamp(0, i32::from(bitdepth_max))
+                                        as u16;
+                                    let index = (y >> SS_VER as usize) * (w >> 1) + (x >> 1);
+                                    expected_mask[index] = if SS_VER {
+                                        if y & 1 == 0 {
+                                            m + n
+                                        } else {
+                                            ((u16::from(m + n + 2 - sign)
+                                                + u16::from(expected_mask[index]))
+                                                >> 2) as u8
+                                        }
+                                    } else {
+                                        (m + n + 1 - sign) >> 1
+                                    };
+                                    x += 2;
+                                } else {
+                                    expected_mask[y * w + x] = m;
+                                    x += 1;
+                                }
+                            }
+                        }
+                        // SAFETY: test buffers provide h rows of w writable u16 pixels and enough mask entries.
+                        unsafe {
+                            w_mask_16bpc_ssse3_inner::<SS_HOR, SS_VER>(
+                                got_dst.as_mut_ptr(),
+                                (STRIDE * size_of::<u16>()) as isize,
+                                &tmp1,
+                                &tmp2,
+                                w,
+                                h,
+                                got_mask.as_mut_ptr(),
+                                sign,
+                                bitdepth_max,
+                            )
+                        };
+                        assert_eq!(
+                            got_dst, expected_dst,
+                            "{w}px, bitdepth_max={bitdepth_max}, sign={sign}"
+                        );
+                        assert_eq!(
+                            &got_mask[..expected_mask.len()],
+                            expected_mask.as_slice(),
+                            "{w}px, bitdepth_max={bitdepth_max}, sign={sign}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn w_mask_444_16bpc_ssse3_matches_scalar_formula() {
+            test_w_mask_16::<false, false>();
+        }
+
+        #[test]
+        fn w_mask_422_16bpc_ssse3_matches_scalar_formula() {
+            test_w_mask_16::<true, false>();
+        }
+
+        #[test]
+        fn w_mask_420_16bpc_ssse3_matches_scalar_formula() {
+            test_w_mask_16::<true, true>();
+        }
+
         #[test]
         fn blend_8bpc_ssse3_matches_scalar_formula() {
             const STRIDE: usize = 48;
@@ -12235,14 +12339,14 @@ impl Rav1dMCDSPContext {
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
-            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
-                I420 => w_mask::Fn::new(sse2::w_mask_420_16bpc_sse2),
-                I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_sse2),
-                I444 => w_mask::Fn::new(sse2::w_mask_444_16bpc_sse2),
-            });
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
+            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
+                I420 => w_mask::Fn::new(sse2::w_mask_420_16bpc_ssse3),
+                I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_ssse3),
+                I444 => w_mask::Fn::new(sse2::w_mask_444_16bpc_ssse3),
+            });
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
@@ -12263,6 +12367,11 @@ impl Rav1dMCDSPContext {
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
+            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
+                I420 => w_mask::Fn::new(sse2::w_mask_420_16bpc_ssse3),
+                I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_ssse3),
+                I444 => w_mask::Fn::new(sse2::w_mask_444_16bpc_ssse3),
+            });
             self.blend = blend::Fn::new(sse2::blend_16bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_16bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_16bpc_ssse3);
