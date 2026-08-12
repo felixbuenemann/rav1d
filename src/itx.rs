@@ -332,11 +332,161 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 mod sse2 {
     use std::arch::x86_64::{
-        __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_srai_epi32, _mm_storeu_si128, _mm_sub_epi32,
-        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+        __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_set1_epi32, _mm_slli_epi32, _mm_srai_epi32,
+        _mm_storeu_si128, _mm_sub_epi32, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+        _mm_unpacklo_epi32, _mm_unpacklo_epi64,
     };
 
     use super::*;
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn identity_1d_sse2<const N: usize>(values: __m128i) -> __m128i {
+        match N {
+            4 => {
+                let scaled = _mm_add_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(
+                            _mm_add_epi32(
+                                _mm_slli_epi32::<10>(values),
+                                _mm_slli_epi32::<9>(values),
+                            ),
+                            _mm_slli_epi32::<7>(values),
+                        ),
+                        _mm_slli_epi32::<5>(values),
+                    ),
+                    values,
+                );
+                _mm_add_epi32(
+                    values,
+                    _mm_srai_epi32::<12>(_mm_add_epi32(scaled, _mm_set1_epi32(2048))),
+                )
+            }
+            8 => _mm_slli_epi32::<1>(values),
+            16 => {
+                let scaled = _mm_add_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(
+                            _mm_add_epi32(
+                                _mm_slli_epi32::<10>(values),
+                                _mm_slli_epi32::<9>(values),
+                            ),
+                            _mm_slli_epi32::<7>(values),
+                        ),
+                        _mm_slli_epi32::<5>(values),
+                    ),
+                    values,
+                );
+                _mm_add_epi32(
+                    _mm_slli_epi32::<1>(values),
+                    _mm_srai_epi32::<11>(_mm_add_epi32(scaled, _mm_set1_epi32(1024))),
+                )
+            }
+            32 => _mm_slli_epi32::<2>(values),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_idtx_sse2<const W: usize, const H: usize, BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        coeff: &mut [BD::Coef],
+        bd: BD,
+    ) {
+        let shift = match (W, H) {
+            (4, 4) | (4, 8) | (8, 4) => 0,
+            (4, 16) | (8, 8) | (8, 16) | (16, 4) | (16, 8) | (16, 32) | (32, 16) => 1,
+            (8, 32) | (32, 8) | (16, 16) | (32, 32) => 2,
+            _ => unreachable!(),
+        };
+        let bitdepth_max = bd.bitdepth_max().as_::<i32>();
+        let is_rect2 = W * 2 == H || H * 2 == W;
+        let col_clip_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 5
+        };
+        let col_clip_max = !col_clip_min;
+        let mut tmp = [0i32; 32 * 32];
+
+        for y in 0..H {
+            for x in 0..W {
+                let value = coeff[y + x * H].as_::<i32>();
+                tmp[y * W + x] = if is_rect2 {
+                    value * 181 + 128 >> 8
+                } else {
+                    value
+                };
+            }
+            for x in (0..W).step_by(4) {
+                // SAFETY: Each transform row contains a four-lane block at this offset.
+                let values =
+                    unsafe { _mm_loadu_si128(tmp[y * W + x..].as_ptr().cast::<__m128i>()) };
+                // SAFETY: The dispatch checks SSE2 before calling this implementation.
+                let values = unsafe { identity_1d_sse2::<W>(values) };
+                // SAFETY: Each transform row contains a four-lane block at this offset.
+                unsafe {
+                    _mm_storeu_si128(tmp[y * W + x..].as_mut_ptr().cast::<__m128i>(), values)
+                };
+            }
+        }
+        coeff[..W * H].fill(0.into());
+
+        let rnd = 1 << shift >> 1;
+        for value in &mut tmp[..W * H] {
+            *value = iclip(*value + rnd >> shift, col_clip_min, col_clip_max);
+        }
+
+        for x in 0..W {
+            for y in (0..H).step_by(4) {
+                let values: [i32; 4] = core::array::from_fn(|lane| tmp[(y + lane) * W + x]);
+                // SAFETY: The local array contains exactly four i32 lanes.
+                let values = unsafe { _mm_loadu_si128(values.as_ptr().cast::<__m128i>()) };
+                // SAFETY: The dispatch checks SSE2 before calling this implementation.
+                let values = unsafe { identity_1d_sse2::<H>(values) };
+                let mut values_out = [0i32; 4];
+                // SAFETY: The local result contains exactly four i32 lanes.
+                unsafe { _mm_storeu_si128(values_out.as_mut_ptr().cast::<__m128i>(), values) };
+                for (lane, value) in values_out.into_iter().enumerate() {
+                    tmp[(y + lane) * W + x] = value;
+                }
+            }
+        }
+
+        for y in 0..H {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(W);
+            for (dst, value) in row.iter_mut().zip(&tmp[y * W..][..W]) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + (*value + 8 >> 4));
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_idtx_sse2_erased<
+        const W: usize,
+        const H: usize,
+        BD: BitDepth,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `fn itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let bd = BD::from_c(bitdepth_max);
+        // SAFETY: The dispatch checks SSE2 before calling this implementation.
+        unsafe { inv_txfm_add_idtx_sse2::<W, H, BD>(dst, coeff, bd) };
+    }
 
     #[target_feature(enable = "sse2")]
     unsafe fn wht4_sse2(values: __m128i) -> __m128i {
@@ -420,6 +570,8 @@ mod sse2 {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
 
         #[test]
         fn wht4_sse2_matches_scalar_formula() {
@@ -439,6 +591,137 @@ mod sse2 {
                 let t3 = t4 - in3;
                 let t1 = t4 - in1;
                 assert_eq!(actual, [t0 - t3, t3, t1, t2 + t1]);
+            }
+        }
+
+        #[test]
+        fn identity_1d_sse2_matches_scalar_formula() {
+            let values = [-4096i32, -17, 511, 4095];
+            for n in [4, 8, 16, 32] {
+                // SAFETY: The helper accepts and returns four i32 lanes.
+                let got = unsafe {
+                    let values = _mm_loadu_si128(values.as_ptr().cast::<__m128i>());
+                    let values = match n {
+                        4 => identity_1d_sse2::<4>(values),
+                        8 => identity_1d_sse2::<8>(values),
+                        16 => identity_1d_sse2::<16>(values),
+                        32 => identity_1d_sse2::<32>(values),
+                        _ => unreachable!(),
+                    };
+                    let mut got = [0i32; 4];
+                    _mm_storeu_si128(got.as_mut_ptr().cast::<__m128i>(), values);
+                    got
+                };
+                let expected = values.map(|value| match n {
+                    4 => value + (value * 1697 + 2048 >> 12),
+                    8 => value * 2,
+                    16 => value * 2 + (value * 1697 + 1024 >> 11),
+                    32 => value * 4,
+                    _ => unreachable!(),
+                });
+                assert_eq!(got, expected, "n={n}");
+            }
+        }
+
+        #[test]
+        fn idtx_sse2_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned([u8; 1024]);
+
+            fn check<const W: usize, const H: usize>() {
+                let mut scalar_pixels = Aligned(core::array::from_fn(|i| 96 + (i % 32) as u8));
+                let mut simd_pixels = Aligned(scalar_pixels.0);
+                let scalar_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, W);
+                let simd_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut simd_pixels.0, W);
+                let coeff: [i16; 1024] =
+                    core::array::from_fn(|i| ((i as i32 * 83 + 17) % 31 - 15) as i16);
+                let mut scalar_coeff = coeff;
+                let mut simd_coeff = coeff;
+                let bd = BitDepth8::new(());
+
+                inv_txfm_add_rust::<W, H, IDTX, BitDepth8>(
+                    scalar_dst.with_offset::<BitDepth8>(),
+                    &mut scalar_coeff,
+                    1,
+                    bd,
+                );
+                itxfm::Fn::new(inv_txfm_add_idtx_sse2_erased::<W, H, BitDepth8>).call::<BitDepth8>(
+                    simd_dst.with_offset::<BitDepth8>(),
+                    &mut simd_coeff,
+                    1,
+                    bd,
+                );
+
+                assert_eq!(scalar_pixels.0, simd_pixels.0, "{W}x{H}");
+                assert_eq!(scalar_coeff, simd_coeff, "{W}x{H}");
+            }
+
+            check::<4, 8>();
+            check::<4, 16>();
+            check::<8, 4>();
+            check::<8, 8>();
+            check::<8, 16>();
+            check::<8, 32>();
+            check::<16, 4>();
+            check::<16, 8>();
+            check::<16, 16>();
+            check::<16, 32>();
+            check::<32, 8>();
+            check::<32, 16>();
+            check::<32, 32>();
+
+            #[repr(align(64))]
+            struct Aligned16([u16; 1024]);
+
+            fn check_16bpc<const W: usize, const H: usize>(bitdepth_max: u16) {
+                let mut scalar_pixels = Aligned16(core::array::from_fn(|i| 384 + (i % 128) as u16));
+                let mut simd_pixels = Aligned16(scalar_pixels.0);
+                let scalar_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+                let simd_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut simd_pixels.0, W);
+                let coeff: [i32; 1024] = core::array::from_fn(|i| (i as i32 * 1237 + 89) % 31 - 15);
+                let mut scalar_coeff = coeff;
+                let mut simd_coeff = coeff;
+                let bd = BitDepth16::new(bitdepth_max);
+
+                inv_txfm_add_rust::<W, H, IDTX, BitDepth16>(
+                    scalar_dst.with_offset::<BitDepth16>(),
+                    &mut scalar_coeff,
+                    1,
+                    bd,
+                );
+                itxfm::Fn::new(inv_txfm_add_idtx_sse2_erased::<W, H, BitDepth16>)
+                    .call::<BitDepth16>(
+                        simd_dst.with_offset::<BitDepth16>(),
+                        &mut simd_coeff,
+                        1,
+                        bd,
+                    );
+
+                assert_eq!(
+                    scalar_pixels.0, simd_pixels.0,
+                    "{W}x{H}, bpc={bitdepth_max}"
+                );
+                assert_eq!(scalar_coeff, simd_coeff, "{W}x{H}, bpc={bitdepth_max}");
+            }
+
+            for bitdepth_max in [1023, 4095] {
+                check_16bpc::<4, 8>(bitdepth_max);
+                check_16bpc::<4, 16>(bitdepth_max);
+                check_16bpc::<8, 4>(bitdepth_max);
+                check_16bpc::<8, 8>(bitdepth_max);
+                check_16bpc::<8, 16>(bitdepth_max);
+                check_16bpc::<8, 32>(bitdepth_max);
+                check_16bpc::<16, 4>(bitdepth_max);
+                check_16bpc::<16, 8>(bitdepth_max);
+                check_16bpc::<16, 16>(bitdepth_max);
+                check_16bpc::<16, 32>(bitdepth_max);
+                check_16bpc::<32, 8>(bitdepth_max);
+                check_16bpc::<32, 16>(bitdepth_max);
+                check_16bpc::<32, 32>(bitdepth_max);
             }
         }
     }
@@ -861,9 +1144,31 @@ impl Rav1dInvTxfmDSPContext {
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
+            macro_rules! assign_idtx {
+                ($w:literal, $h:literal) => {{
+                    let tx = TxfmSize::from_wh($w, $h) as usize;
+                    self.itxfm_add[tx][IDTX as usize] =
+                        itxfm::Fn::new(sse2::inv_txfm_add_idtx_sse2_erased::<$w, $h, BD>);
+                }};
+            }
+
             let tx = TxfmSize::S4x4 as usize;
             self.itxfm_add[tx][WHT_WHT as usize] =
                 itxfm::Fn::new(sse2::inv_txfm_add_wht_wht_4x4_sse2_erased::<BD>);
+            // 4x4 IDTX remains on its existing backend pending a decoder-level discrepancy.
+            assign_idtx!(4, 8);
+            assign_idtx!(4, 16);
+            assign_idtx!(8, 4);
+            assign_idtx!(8, 8);
+            assign_idtx!(8, 16);
+            assign_idtx!(8, 32);
+            assign_idtx!(16, 4);
+            assign_idtx!(16, 8);
+            assign_idtx!(16, 16);
+            assign_idtx!(16, 32);
+            assign_idtx!(32, 8);
+            assign_idtx!(32, 16);
+            assign_idtx!(32, 32);
         }
         self
     }
