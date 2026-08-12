@@ -560,12 +560,13 @@ unsafe extern "C" fn ipred_h_c_erased<BD: BitDepth>(
 mod sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
-        _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_loadl_epi64,
+        _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64,
         _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16, _mm_maddubs_epi16,
-        _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16,
-        _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
+        _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16,
+        _mm_set1_epi16,
+        _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
-        _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128,
+        _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128,
         _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
         _mm_unpacklo_epi8, _mm_xor_si128,
     };
@@ -879,6 +880,20 @@ mod sse2 {
         )
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn smooth_v_4_sse2(top: __m128i, bottom: i16, weight: i16) -> __m128i {
+        let bottom_v = _mm_set1_epi16(bottom);
+        let diff = _mm_sub_epi16(top, bottom_v);
+        let values = _mm_unpacklo_epi16(diff, _mm_setzero_si128());
+        let weights = _mm_unpacklo_epi16(_mm_set1_epi16(weight), _mm_setzero_si128());
+        let products = _mm_madd_epi16(values, weights);
+        let values = _mm_add_epi32(
+            _mm_srai_epi32::<8>(_mm_add_epi32(products, _mm_set1_epi32(128))),
+            _mm_set1_epi32(bottom as i32),
+        );
+        _mm_packs_epi32(values, _mm_setzero_si128())
+    }
+
     /// # Safety
     ///
     /// Must be called by [`angular_ipred::Fn::call`].
@@ -997,6 +1012,71 @@ mod sse2 {
                 };
                 // SAFETY: `x < width` is a row-local destination store.
                 unsafe { row.add(x).write(value.as_::<BD::Pixel>()) };
+                x += 1;
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_smooth_v_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        tl_ptr: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let tl = unsafe { reconstruct_topleft::<BD>(tl_ptr, topleft_off) };
+        let width = width as usize;
+        let height = height as usize;
+        let weights = &dav1d_sm_weights.0[height..][..height];
+        let bottom = tl[topleft_off - height].as_::<i16>();
+        let top = tl[topleft_off + 1..].as_ptr();
+
+        for y in 0..height {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            let weight = weights[y] as i16;
+            let mut x = 0;
+            while x + 4 <= width {
+                let top_values = if matches!(BD::BPC, BPC::BPC8) {
+                    // SAFETY: The prediction edge contains four readable bytes.
+                    let values =
+                        unsafe { _mm_cvtsi32_si128(std::ptr::read_unaligned(top.add(x).cast())) };
+                    _mm_unpacklo_epi8(values, _mm_setzero_si128())
+                } else {
+                    // SAFETY: The prediction edge contains four readable 16-bit pixels.
+                    unsafe { _mm_loadl_epi64(top.add(x).cast::<__m128i>()) }
+                };
+                // SAFETY: The helper operates on four widened pixel lanes.
+                let values = unsafe { smooth_v_4_sse2(top_values, bottom, weight) };
+                // SAFETY: The destination contains four writable pixels.
+                if matches!(BD::BPC, BPC::BPC8) {
+                    let values = _mm_packus_epi16(values, _mm_setzero_si128());
+                    unsafe {
+                        std::ptr::write_unaligned(row.add(x).cast(), _mm_cvtsi128_si32(values))
+                    };
+                } else {
+                    unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), values) };
+                }
+                x += 4;
+            }
+            while x < width {
+                let value = tl[topleft_off + 1 + x].as_::<c_int>() * weight as c_int
+                    + bottom as c_int * (256 - weight as c_int);
+                // SAFETY: `x < width` is a row-local destination store.
+                unsafe { row.add(x).write((value + 128 >> 8).as_::<BD::Pixel>()) };
                 x += 1;
             }
         }
@@ -1235,7 +1315,9 @@ mod sse2 {
 
     #[cfg(test)]
     mod tests {
-        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+        use std::arch::x86_64::{
+            __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128,
+        };
 
         use super::*;
 
@@ -1302,6 +1384,28 @@ mod sse2 {
                     }
                 });
                 assert_eq!(got, expected, "case={case}");
+            }
+        }
+
+        #[test]
+        fn smooth_v_4_sse2_matches_scalar_formula() {
+            for &(bottom, weight) in &[(0i16, 0i16), (255, 64), (1023, 127), (4095, 255)] {
+                let top = [17i16, 301, 777, 4095];
+                // SAFETY: Both arrays hold exactly four 16-bit lanes.
+                let got = unsafe {
+                    let top = _mm_loadl_epi64(top.as_ptr().cast::<__m128i>());
+                    let values = smooth_v_4_sse2(top, bottom, weight);
+                    let mut got = [0i16; 4];
+                    _mm_storel_epi64(got.as_mut_ptr().cast::<__m128i>(), values);
+                    got
+                };
+                let expected = top.map(|top| {
+                    ((i32::from(top) * i32::from(weight)
+                        + i32::from(bottom) * (256 - i32::from(weight))
+                        + 128)
+                        >> 8) as i16
+                });
+                assert_eq!(got, expected, "bottom={bottom}, weight={weight}");
             }
         }
     }
@@ -2979,6 +3083,8 @@ impl Rav1dIntraPredDSPContext {
                 BPC::BPC8 => angular_ipred::Fn::new(sse2::ipred_paeth_8bpc_sse2_erased::<BD>),
                 BPC::BPC16 => angular_ipred::Fn::new(sse2::ipred_paeth_16bpc_sse2_erased::<BD>),
             };
+            self.intra_pred[SMOOTH_V_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_smooth_v_sse2_erased::<BD>);
         }
         if flags.contains(CpuFlags::SSSE3) {
             self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
