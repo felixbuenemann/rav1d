@@ -660,9 +660,9 @@ mod sse2 {
         _mm_packus_epi16,
         _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi16, _mm_setzero_si128,
         _mm_hadd_epi16, _mm_hadd_epi32, _mm_slli_epi16,
-        _mm_srai_epi32, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_shufflehi_epi16,
+        _mm_srai_epi32, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_shuffle_pd, _mm_shufflehi_epi16,
         _mm_shufflelo_epi16, _mm_shuffle_ps, _mm_srli_epi16, _mm_srli_epi64, _mm_srli_si128,
-        _mm_storeh_pd, _mm_storel_epi64, _mm_storeu_si128, _mm_storeu_si32, _mm_sub_epi16, _mm_subs_epi16,
+        _mm_storeh_pd, _mm_storel_epi64, _mm_store_si128, _mm_storeu_si128, _mm_storeu_si32, _mm_sub_epi16, _mm_subs_epi16,
         _mm_subs_epu16,
         _mm_sub_epi8,
         _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
@@ -4079,6 +4079,514 @@ mod sse2 {
         };
     }
 
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_copy_8px_ssse3(bytes: __m128i) -> __m128i {
+        // `punpcklbw; psllw 4` from `.prep_w*`.
+        _mm_slli_epi16::<4>(_mm_unpacklo_epi8(bytes, _mm_setzero_si128()))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_v_8px_ssse3(top: __m128i, bottom: __m128i, weights: __m128i) -> __m128i {
+        // `punpcklbw; pmaddubsw` from `.v_w*`.
+        _mm_maddubs_epi16(_mm_unpacklo_epi8(top, bottom), weights)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_hv_8px_ssse3(top: __m128i, bottom: __m128i, my: __m128i) -> __m128i {
+        // `psubw; pmulhrsw; paddw` from `.hv_w*`.
+        _mm_add_epi16(top, _mm_mulhrs_epi16(_mm_sub_epi16(bottom, top), my))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn store_prep_bilin_8px_ssse3(tmp: *mut i16, values: __m128i) {
+        // The original writes are `mova`; mct scratch storage is 16-byte aligned.
+        unsafe { _mm_store_si128(tmp.cast(), values) };
+    }
+
+    /// # Safety
+    ///
+    /// Direct SSSE3 translation of `prep_bilin_8bpc` from `mc_sse.asm`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn prep_bilin_8bpc_ssse3_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && (0..16).contains(&mx) && (0..16).contains(&my));
+        let grouped = match (mx == 0, my == 0, w) {
+            (true, true, 4 | 8) | (false, true, 4 | 8) | (true, false, 4 | 8 | 16)
+            | (false, false, 4) => 4,
+            (true, true, 16) | (false, true, 16) | (false, false, _) | (true, false, _) => 2,
+            _ => 1,
+        };
+        assert!(h % grouped == 0, "the assembly width path groups this many rows");
+
+        if mx == 0 && my == 0 {
+            match w {
+                4 => {
+                    for y in (0..h).step_by(4) {
+                        let row = |n| unsafe { src.offset((y + n) as isize * src_stride) };
+                        let a = unsafe { _mm_loadu_si32(row(0).cast()) };
+                        let b = unsafe { _mm_loadu_si32(row(1).cast()) };
+                        let c = unsafe { _mm_loadu_si32(row(2).cast()) };
+                        let d = unsafe { _mm_loadu_si32(row(3).cast()) };
+                        unsafe {
+                            store_prep_bilin_8px_ssse3(
+                                tmp.add(y * w),
+                                prep_bilin_copy_8px_ssse3(_mm_unpacklo_epi32(a, b)),
+                            );
+                            store_prep_bilin_8px_ssse3(
+                                tmp.add((y + 2) * w),
+                                prep_bilin_copy_8px_ssse3(_mm_unpacklo_epi32(c, d)),
+                            );
+                        }
+                    }
+                }
+                8 => {
+                    for y in (0..h).step_by(4) {
+                        for n in 0..4 {
+                            let row = unsafe { src.offset((y + n) as isize * src_stride) };
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(
+                                    tmp.add((y + n) * w),
+                                    prep_bilin_copy_8px_ssse3(_mm_loadl_epi64(row.cast())),
+                                )
+                            };
+                        }
+                    }
+                }
+                16 => {
+                    for y in (0..h).step_by(2) {
+                        for n in 0..2 {
+                            let row = unsafe { src.offset((y + n) as isize * src_stride) };
+                            let bytes = unsafe { _mm_loadu_si128(row.cast()) };
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w), prep_bilin_copy_8px_ssse3(bytes));
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w + 8), _mm_slli_epi16::<4>(_mm_unpackhi_epi8(bytes, _mm_setzero_si128())));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for y in 0..h {
+                        let row = unsafe { src.offset(y as isize * src_stride) };
+                        for x in (0..w).step_by(16) {
+                            let bytes = unsafe { _mm_loadu_si128(row.add(x).cast()) };
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x), prep_bilin_copy_8px_ssse3(bytes));
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x + 8), _mm_slli_epi16::<4>(_mm_unpackhi_epi8(bytes, _mm_setzero_si128())));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if my == 0 {
+            let weights = unsafe { bilin_weights_8bpc_ssse3(mx) };
+            let shuffle = unsafe { subpel_h_shuffle_d_8bpc_ssse3() };
+            match w {
+                4 => {
+                    let shuffle = unsafe { bilin_h_shuffle_8bpc_ssse3() };
+                    for y in (0..h).step_by(4) {
+                        for n in [0, 2] {
+                            let row0 = unsafe { src.offset((y + n) as isize * src_stride) };
+                            let row1 = unsafe { row0.offset(src_stride) };
+                            let bytes = unsafe { _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(row0.cast())), row1.cast())) };
+                            unsafe { store_prep_bilin_8px_ssse3(tmp.add((y + n) * w), bilin_h_8px_ssse3(bytes, shuffle, weights)) };
+                        }
+                    }
+                }
+                8 => {
+                    for y in (0..h).step_by(4) {
+                        for n in 0..4 {
+                            let row = unsafe { src.offset((y + n) as isize * src_stride) };
+                            unsafe { store_prep_bilin_8px_ssse3(tmp.add((y + n) * w), bilin_h_8px_from_ptr_ssse3(row, shuffle, weights)) };
+                        }
+                    }
+                }
+                16 => {
+                    for y in (0..h).step_by(2) {
+                        for n in 0..2 {
+                            let row = unsafe { src.offset((y + n) as isize * src_stride) };
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w), bilin_h_8px_from_ptr_ssse3(row, shuffle, weights));
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w + 8), bilin_h_8px_from_ptr_ssse3(row.add(8), shuffle, weights));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for y in 0..h {
+                        let row = unsafe { src.offset(y as isize * src_stride) };
+                        for x in (0..w).step_by(32) {
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x), bilin_h_8px_from_ptr_ssse3(row.add(x), shuffle, weights));
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x + 8), bilin_h_8px_from_ptr_ssse3(row.add(x + 8), shuffle, weights));
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x + 16), bilin_h_8px_from_ptr_ssse3(row.add(x + 16), shuffle, weights));
+                                store_prep_bilin_8px_ssse3(tmp.add(y * w + x + 24), bilin_h_8px_from_ptr_ssse3(row.add(x + 24), shuffle, weights));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if mx == 0 {
+            let weights = unsafe { bilin_weights_8bpc_ssse3(my) };
+            match w {
+                4 => {
+                    let mut top = unsafe { _mm_loadu_si32(src.cast()) };
+                    for y in (0..h).step_by(4) {
+                        let row = |n| unsafe { src.offset((y + n) as isize * src_stride) };
+                        let one = unsafe { _mm_loadu_si32(row(1).cast()) };
+                        let two = unsafe { _mm_loadu_si32(row(2).cast()) };
+                        let three = unsafe { _mm_loadu_si32(row(3).cast()) };
+                        let next = unsafe { _mm_loadu_si32(row(4).cast()) };
+                        unsafe {
+                            let out01 = prep_bilin_v_8px_ssse3(_mm_unpacklo_epi32(top, one), _mm_unpacklo_epi32(one, two), weights);
+                            let out23 = prep_bilin_v_8px_ssse3(_mm_unpacklo_epi32(two, three), _mm_unpacklo_epi32(three, next), weights);
+                            store_prep_bilin_8px_ssse3(tmp.add(y * w), out01);
+                            store_prep_bilin_8px_ssse3(tmp.add((y + 2) * w), out23);
+                        }
+                        top = next;
+                    }
+                }
+                8 => {
+                    let mut top = unsafe { _mm_loadl_epi64(src.cast()) };
+                    for y in (0..h).step_by(4) {
+                        let row = |n| unsafe { src.offset((y + n) as isize * src_stride) };
+                        let one = unsafe { _mm_loadl_epi64(row(1).cast()) };
+                        let two = unsafe { _mm_loadl_epi64(row(2).cast()) };
+                        let three = unsafe { _mm_loadl_epi64(row(3).cast()) };
+                        let next = unsafe { _mm_loadl_epi64(row(4).cast()) };
+                        unsafe {
+                            store_prep_bilin_8px_ssse3(tmp.add(y * w), prep_bilin_v_8px_ssse3(top, one, weights));
+                            store_prep_bilin_8px_ssse3(tmp.add((y + 1) * w), prep_bilin_v_8px_ssse3(one, two, weights));
+                            store_prep_bilin_8px_ssse3(tmp.add((y + 2) * w), prep_bilin_v_8px_ssse3(two, three, weights));
+                            store_prep_bilin_8px_ssse3(tmp.add((y + 3) * w), prep_bilin_v_8px_ssse3(three, next, weights));
+                        }
+                        top = next;
+                    }
+                }
+                16 => {
+                    let mut top = unsafe { _mm_loadu_si128(src.cast()) };
+                    for y in (0..h).step_by(4) {
+                        let row = |n| unsafe { src.offset((y + n) as isize * src_stride) };
+                        let one = unsafe { _mm_loadu_si128(row(1).cast()) };
+                        let two = unsafe { _mm_loadu_si128(row(2).cast()) };
+                        let three = unsafe { _mm_loadu_si128(row(3).cast()) };
+                        let next = unsafe { _mm_loadu_si128(row(4).cast()) };
+                        for (n, a, b) in [(0, top, one), (1, one, two), (2, two, three), (3, three, next)] {
+                            unsafe {
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w), prep_bilin_v_8px_ssse3(a, b, weights));
+                                store_prep_bilin_8px_ssse3(tmp.add((y + n) * w + 8), _mm_maddubs_epi16(_mm_unpackhi_epi8(a, b), weights));
+                            }
+                        }
+                        top = next;
+                    }
+                }
+                _ => {
+                    for x in (0..w).step_by(32) {
+                        let mut top0 = unsafe { _mm_loadu_si128(src.add(x).cast()) };
+                        let mut top1 = unsafe { _mm_loadu_si128(src.add(x + 16).cast()) };
+                        for y in (0..h).step_by(2) {
+                            let row1 = unsafe { src.offset((y + 1) as isize * src_stride).add(x) };
+                            let row2 = unsafe { src.offset((y + 2) as isize * src_stride).add(x) };
+                            let mid0 = unsafe { _mm_loadu_si128(row1.cast()) };
+                            let mid1 = unsafe { _mm_loadu_si128(row1.add(16).cast()) };
+                            let bottom0 = unsafe { _mm_loadu_si128(row2.cast()) };
+                            let bottom1 = unsafe { _mm_loadu_si128(row2.add(16).cast()) };
+                            for (n, a0, a1, b0, b1) in [(0, top0, top1, mid0, mid1), (1, mid0, mid1, bottom0, bottom1)] {
+                                let out = unsafe { tmp.add((y + n) * w + x) };
+                                unsafe {
+                                    store_prep_bilin_8px_ssse3(out, prep_bilin_v_8px_ssse3(a0, b0, weights));
+                                    store_prep_bilin_8px_ssse3(out.add(8), _mm_maddubs_epi16(_mm_unpackhi_epi8(a0, b0), weights));
+                                    store_prep_bilin_8px_ssse3(out.add(16), prep_bilin_v_8px_ssse3(a1, b1, weights));
+                                    store_prep_bilin_8px_ssse3(out.add(24), _mm_maddubs_epi16(_mm_unpackhi_epi8(a1, b1), weights));
+                                }
+                            }
+                            top0 = bottom0;
+                            top1 = bottom1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let h_weights = unsafe { bilin_weights_8bpc_ssse3(mx) };
+        let my = _mm_set1_epi16(my << 11);
+        let shuffle = unsafe { subpel_h_shuffle_d_8bpc_ssse3() };
+        match w {
+            4 => {
+                let shuffle = unsafe { bilin_h_shuffle_8bpc_ssse3() };
+                let mut top = unsafe { bilin_h_8px_ssse3(_mm_castpd_si128(_mm_loaddup_pd(src.cast())), shuffle, h_weights) };
+                for y in (0..h).step_by(4) {
+                    let row = |n| unsafe { src.offset((y + n) as isize * src_stride) };
+                    let one_two = unsafe { _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(row(1).cast())), row(2).cast())) };
+                    let three_four = unsafe { _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(row(3).cast())), row(4).cast())) };
+                    let one_two = unsafe { bilin_h_8px_ssse3(one_two, shuffle, h_weights) };
+                    let three_four = unsafe { bilin_h_8px_ssse3(three_four, shuffle, h_weights) };
+                    unsafe {
+                        let pair01 = _mm_castpd_si128(_mm_shuffle_pd::<1>(_mm_castsi128_pd(top), _mm_castsi128_pd(one_two)));
+                        let pair23 = _mm_castpd_si128(_mm_shuffle_pd::<1>(_mm_castsi128_pd(one_two), _mm_castsi128_pd(three_four)));
+                        store_prep_bilin_8px_ssse3(tmp.add(y * w), prep_bilin_hv_8px_ssse3(pair01, one_two, my));
+                        store_prep_bilin_8px_ssse3(tmp.add((y + 2) * w), prep_bilin_hv_8px_ssse3(pair23, three_four, my));
+                    }
+                    top = three_four;
+                }
+            }
+            8 => {
+                let mut top = unsafe { bilin_h_8px_from_ptr_ssse3(src, shuffle, h_weights) };
+                for y in (0..h).step_by(2) {
+                    let row1 = unsafe { src.offset((y + 1) as isize * src_stride) };
+                    let row2 = unsafe { src.offset((y + 2) as isize * src_stride) };
+                    let middle = unsafe { bilin_h_8px_from_ptr_ssse3(row1, shuffle, h_weights) };
+                    let bottom = unsafe { bilin_h_8px_from_ptr_ssse3(row2, shuffle, h_weights) };
+                    unsafe {
+                        store_prep_bilin_8px_ssse3(tmp.add(y * w), prep_bilin_hv_8px_ssse3(top, middle, my));
+                        store_prep_bilin_8px_ssse3(tmp.add((y + 1) * w), prep_bilin_hv_8px_ssse3(middle, bottom, my));
+                    }
+                    top = bottom;
+                }
+            }
+            _ => {
+                for x in (0..w).step_by(16) {
+                    let mut top0 = unsafe { bilin_h_8px_from_ptr_ssse3(src.add(x), shuffle, h_weights) };
+                    let mut top1 = unsafe { bilin_h_8px_from_ptr_ssse3(src.add(x + 8), shuffle, h_weights) };
+                    for y in (0..h).step_by(2) {
+                        let row1 = unsafe { src.offset((y + 1) as isize * src_stride).add(x) };
+                        let row2 = unsafe { src.offset((y + 2) as isize * src_stride).add(x) };
+                        let middle0 = unsafe { bilin_h_8px_from_ptr_ssse3(row1, shuffle, h_weights) };
+                        let middle1 = unsafe { bilin_h_8px_from_ptr_ssse3(row1.add(8), shuffle, h_weights) };
+                        let bottom0 = unsafe { bilin_h_8px_from_ptr_ssse3(row2, shuffle, h_weights) };
+                        let bottom1 = unsafe { bilin_h_8px_from_ptr_ssse3(row2.add(8), shuffle, h_weights) };
+                        unsafe {
+                            let out0 = tmp.add(y * w + x);
+                            let out1 = tmp.add((y + 1) * w + x);
+                            store_prep_bilin_8px_ssse3(out0, prep_bilin_hv_8px_ssse3(top0, middle0, my));
+                            store_prep_bilin_8px_ssse3(out0.add(8), prep_bilin_hv_8px_ssse3(top1, middle1, my));
+                            store_prep_bilin_8px_ssse3(out1, prep_bilin_hv_8px_ssse3(middle0, bottom0, my));
+                            store_prep_bilin_8px_ssse3(out1.add(8), prep_bilin_hv_8px_ssse3(middle1, bottom1, my));
+                        }
+                        top0 = bottom0;
+                        top1 = bottom1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the 8-bit `mct` bilinear DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn prep_bilin_8bpc_ssse3(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        unsafe {
+            prep_bilin_8bpc_ssse3_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+            )
+        };
+    }
+    #[target_feature(enable = "sse2")]
+    unsafe fn prep_bilin_v_8bpc_sse2(
+        dst: *mut i16,
+        top: __m128i,
+        bottom: __m128i,
+        my: i16,
+        shift: u32,
+        round: i32,
+    ) {
+        let weights = _mm_set1_epi32((i32::from(my) << 16) | i32::from(16 - my));
+        let sum = _mm_madd_epi16(_mm_unpacklo_epi16(top, bottom), weights);
+        let value = match shift {
+            0 => sum,
+            4 => _mm_srai_epi32::<4>(_mm_add_epi32(sum, _mm_set1_epi32(round))),
+            _ => unreachable!(),
+        };
+        let values = _mm_packs_epi32(value, _mm_setzero_si128());
+        // SAFETY: the caller provides four writable i16 values.
+        unsafe { _mm_storel_epi64(dst.cast::<__m128i>(), values) };
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 8-bit unscaled bilinear prepared-MC raw-pointer memory
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn prep_bilin_8bpc_sse2_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && (0..16).contains(&mx) && (0..16).contains(&my));
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                let mut x = 0;
+                let src_row = unsafe { src.offset(y as isize * src_stride) };
+                let tmp_row = unsafe { tmp.add(y * w) };
+                while x + 4 <= w {
+                    // SAFETY: x + 4 <= w covers four source bytes.
+                    let pixels = unsafe { load_4_u8_sse2(src_row.add(x)) };
+                    // SAFETY: x + 4 <= w covers four temporary values.
+                    unsafe {
+                        _mm_storel_epi64(
+                            tmp_row.add(x).cast::<__m128i>(),
+                            _mm_slli_epi16::<4>(pixels),
+                        )
+                    };
+                    x += 4;
+                }
+                while x < w {
+                    // SAFETY: x < w is a row-local load and store.
+                    unsafe { tmp_row.add(x).write(i16::from(src_row.add(x).read()) << 4) };
+                    x += 1;
+                }
+            }
+        } else if mx != 0 && my == 0 {
+            for y in 0..h {
+                // SAFETY: each source row provides the horizontal bilinear input contract.
+                unsafe {
+                    put_bilin_h_mid_8bpc_sse2(
+                        tmp.add(y * w),
+                        src.offset(y as isize * src_stride),
+                        w,
+                        mx,
+                    )
+                };
+            }
+        } else if mx == 0 {
+            for y in 0..h {
+                let mut x = 0;
+                let top = unsafe { src.offset(y as isize * src_stride) };
+                let bottom = unsafe { top.offset(src_stride) };
+                let tmp_row = unsafe { tmp.add(y * w) };
+                while x + 4 <= w {
+                    // SAFETY: x + 4 <= w covers both four-byte input groups.
+                    let a = unsafe { load_4_u8_sse2(top.add(x)) };
+                    // SAFETY: same bounds as the top-row load.
+                    let b = unsafe { load_4_u8_sse2(bottom.add(x)) };
+                    // SAFETY: x + 4 <= w covers four temporary values.
+                    unsafe { prep_bilin_v_8bpc_sse2(tmp_row.add(x), a, b, my, 0, 0) };
+                    x += 4;
+                }
+                while x < w {
+                    // SAFETY: x < w is valid in both vertically-adjacent source rows.
+                    let a = i16::from(unsafe { top.add(x).read() });
+                    let b = i16::from(unsafe { bottom.add(x).read() });
+                    // SAFETY: x < w is a row-local store.
+                    unsafe { tmp_row.add(x).write(a * (16 - my) + b * my) };
+                    x += 1;
+                }
+            }
+        } else {
+            let mut mid = [[0i16; MID_STRIDE]; 129];
+            for y in 0..=h {
+                // SAFETY: each source row provides the horizontal bilinear input contract.
+                unsafe {
+                    put_bilin_h_mid_8bpc_sse2(
+                        mid[y].as_mut_ptr(),
+                        src.offset(y as isize * src_stride),
+                        w,
+                        mx,
+                    )
+                };
+            }
+            for y in 0..h {
+                let mut x = 0;
+                let tmp_row = unsafe { tmp.add(y * w) };
+                while x + 4 <= w {
+                    // SAFETY: x + 4 <= w covers each four-i16 intermediate group.
+                    let a = unsafe { _mm_loadl_epi64(mid[y].as_ptr().add(x).cast::<__m128i>()) };
+                    // SAFETY: same bounds as the first intermediate load.
+                    let b =
+                        unsafe { _mm_loadl_epi64(mid[y + 1].as_ptr().add(x).cast::<__m128i>()) };
+                    // SAFETY: x + 4 <= w covers four temporary values.
+                    unsafe { prep_bilin_v_8bpc_sse2(tmp_row.add(x), a, b, my, 4, 8) };
+                    x += 4;
+                }
+                while x < w {
+                    let a = i32::from(mid[y][x]);
+                    let b = i32::from(mid[y + 1][x]);
+                    // SAFETY: x < w is a row-local store.
+                    unsafe {
+                        tmp_row
+                            .add(x)
+                            .write(((a * i32::from(16 - my) + b * i32::from(my) + 8) >> 4) as i16)
+                    };
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the 8-bit `mct` bilinear DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn prep_bilin_8bpc_sse2(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            prep_bilin_8bpc_sse2_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+            )
+        };
+    }
+
     /// # Safety
     ///
     /// `dst` must address `h` rows of `w` writable bytes, and the temporary
@@ -6641,6 +7149,52 @@ mod sse2 {
                         );
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn prep_bilin_8bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 16;
+            const W: usize = 4;
+            const H: usize = 8;
+            let src = (0..SRC_STRIDE * (H + 1))
+                .map(|i| (i * 97) as u8)
+                .collect::<Vec<_>>();
+            for (mx, my) in [(0i16, 0i16), (5, 0), (0, 11), (5, 11)] {
+                let mut got = vec![0xa5a5u16 as i16; W * H];
+                let mut expected = got.clone();
+                for y in 0..H {
+                    for x in 0..W {
+                        let a = i32::from(src[y * SRC_STRIDE + x]);
+                        let b = i32::from(src[y * SRC_STRIDE + x + 1]);
+                        let c = i32::from(src[(y + 1) * SRC_STRIDE + x]);
+                        let d = i32::from(src[(y + 1) * SRC_STRIDE + x + 1]);
+                        expected[y * W + x] = if mx != 0 && my != 0 {
+                            let top = 16 * a + i32::from(mx) * (b - a);
+                            let bottom = 16 * c + i32::from(mx) * (d - c);
+                            ((16 * top + i32::from(my) * (bottom - top) + 8) >> 4) as i16
+                        } else if mx != 0 {
+                            (16 * a + i32::from(mx) * (b - a)) as i16
+                        } else if my != 0 {
+                            (16 * a + i32::from(my) * (c - a)) as i16
+                        } else {
+                            (a << 4) as i16
+                        };
+                    }
+                }
+                // SAFETY: test rows provide the bilinear source and temporary contracts.
+                unsafe {
+                    prep_bilin_8bpc_ssse3_inner(
+                        got.as_mut_ptr(),
+                        src.as_ptr(),
+                        SRC_STRIDE as isize,
+                        W,
+                        H,
+                        mx,
+                        my,
+                    )
+                };
+                assert_eq!(got, expected, "mx={mx}, my={my}");
             }
         }
 
@@ -12936,7 +13490,7 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mct::Fn::new(sse2::prep_8tap_8bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
                 Smooth8Tap => mct::Fn::new(sse2::prep_8tap_8bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
                 SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_8bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
-                Bilinear => mct::Fn::new(sse2::prep_bilin_8bpc_sse2),
+                Bilinear => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
             self.mc_scaled = enum_map!(Filter2d => mc_scaled::Fn; match key {
                 Regular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
@@ -12978,6 +13532,10 @@ impl Rav1dMCDSPContext {
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(sse2::put_bilin_8bpc_ssse3),
+            );
+            self.mct = self.mct.with_index(
+                Filter2d::Bilinear as usize,
+                mct::Fn::new(sse2::prep_bilin_8bpc_ssse3),
             );
             self.avg = avg::Fn::new(sse2::avg_8bpc_ssse3);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_8bpc_ssse3);
