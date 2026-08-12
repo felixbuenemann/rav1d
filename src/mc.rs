@@ -1368,25 +1368,6 @@ mod sse2 {
         unsafe { dot_8_i16_sse2(samples, filter) }
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn dot_8_u16_vertical_sse2(src: *const u16, stride: isize, filter: &[i8; 8]) -> i32 {
-        // SAFETY: the caller provides the eight vertically adjacent source pixels.
-        let samples = unsafe {
-            _mm_setr_epi16(
-                src.cast::<u8>().offset(-3 * stride).cast::<u16>().read() as i16,
-                src.cast::<u8>().offset(-2 * stride).cast::<u16>().read() as i16,
-                src.cast::<u8>().offset(-stride).cast::<u16>().read() as i16,
-                src.read() as i16,
-                src.cast::<u8>().offset(stride).cast::<u16>().read() as i16,
-                src.cast::<u8>().offset(2 * stride).cast::<u16>().read() as i16,
-                src.cast::<u8>().offset(3 * stride).cast::<u16>().read() as i16,
-                src.cast::<u8>().offset(4 * stride).cast::<u16>().read() as i16,
-            )
-        };
-        // SAFETY: `samples` contains the eight source values.
-        unsafe { dot_8_i16_sse2(samples, filter) }
-    }
-
     #[inline]
     fn clip_u16(value: i32, bitdepth_max: u16) -> u16 {
         value.clamp(0, i32::from(bitdepth_max)) as u16
@@ -1397,12 +1378,129 @@ mod sse2 {
         (value + (1 << (6 - ib - 1))) >> (6 - ib)
     }
 
-    /// # Safety
-    ///
-    /// Implements the 16-bit unscaled 8-tap MC raw-pointer memory contract.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_shuffle_a_ssse3() -> __m128i {
+        // `spel_h_shufA` from `mc16_sse.asm`: 01, 12, 23, 34.
+        _mm_setr_epi16(0x0100, 0x0302, 0x0302, 0x0504, 0x0504, 0x0706, 0x0706, 0x0908)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_shuffle_b_ssse3() -> __m128i {
+        // `spel_h_shufB` from `mc16_sse.asm`: 23, 34, 45, 56.
+        _mm_setr_epi16(0x0504, 0x0706, 0x0706, 0x0908, 0x0908, 0x0b0a, 0x0b0a, 0x0d0c)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_coeff_pair_ssse3(a: i8, b: i8) -> __m128i {
+        _mm_setr_epi16(
+            i16::from(a), i16::from(b), i16::from(a), i16::from(b),
+            i16::from(a), i16::from(b), i16::from(a), i16::from(b),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_load_lanes_ssse3(src: *const u16, lanes: usize) -> __m128i {
+        match lanes {
+            2 => unsafe { load_2_u16_sse2(src) },
+            4 => unsafe { _mm_loadl_epi64(src.cast()) },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_store_lanes_ssse3(dst: *mut u16, lanes: usize, values: __m128i) {
+        match lanes {
+            2 => unsafe { store_2_u16_sse2(dst, values) },
+            4 => unsafe { _mm_storel_epi64(dst.cast(), values) },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_h_raw_ssse3(
+        src: *const u16,
+        kernel: Mc8TapKernel,
+        filter: &[i8; 8],
+    ) -> __m128i {
+        let a = unsafe { mc_16tap_shuffle_a_ssse3() };
+        let b = unsafe { mc_16tap_shuffle_b_ssse3() };
+        let dot = |pixels: __m128i, shuffle: __m128i, c0: i8, c1: i8| unsafe {
+            _mm_madd_epi16(
+                _mm_shuffle_epi8(pixels, shuffle),
+                mc_16tap_coeff_pair_ssse3(c0, c1),
+            )
+        };
+        match kernel {
+            Mc8TapKernel::Four => {
+                let pixels = unsafe { _mm_loadu_si128(src.offset(-1).cast()) };
+                _mm_add_epi32(dot(pixels, a, filter[2], filter[3]), dot(pixels, b, filter[4], filter[5]))
+            }
+            Mc8TapKernel::Six => {
+                let first = unsafe { _mm_loadu_si128(src.offset(-2).cast()) };
+                let last = unsafe { _mm_loadu_si128(src.add(2).cast()) };
+                _mm_add_epi32(
+                    _mm_add_epi32(dot(first, a, filter[1], filter[2]), dot(first, b, filter[3], filter[4])),
+                    dot(last, a, filter[5], filter[6]),
+                )
+            }
+            Mc8TapKernel::Eight => {
+                let first = unsafe { _mm_loadu_si128(src.offset(-3).cast()) };
+                let last = unsafe { _mm_loadu_si128(src.add(1).cast()) };
+                _mm_add_epi32(
+                    _mm_add_epi32(dot(first, a, filter[0], filter[1]), dot(first, b, filter[2], filter[3])),
+                    _mm_add_epi32(dot(last, a, filter[4], filter[5]), dot(last, b, filter[6], filter[7])),
+                )
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_v_raw_ssse3(
+        rows: &[__m128i; 8],
+        kernel: Mc8TapKernel,
+        filter: &[i8; 8],
+    ) -> __m128i {
+        let mut sum = _mm_setzero_si128();
+        let offset = kernel.filter_offset();
+        for pair in 0..kernel.pairs() {
+            sum = _mm_add_epi32(
+                sum,
+                _mm_madd_epi16(
+                    _mm_unpacklo_epi16(rows[pair * 2], rows[pair * 2 + 1]),
+                    unsafe { mc_16tap_coeff_pair_ssse3(filter[offset + pair * 2], filter[offset + pair * 2 + 1]) },
+                ),
+            );
+        }
+        sum
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_mid_ssse3(raw: __m128i, ib: u8) -> __m128i {
+        match ib {
+            4 => _mm_packs_epi32(_mm_srai_epi32::<2>(_mm_add_epi32(raw, _mm_set1_epi32(2))), _mm_setzero_si128()),
+            2 => _mm_packs_epi32(_mm_srai_epi32::<4>(_mm_add_epi32(raw, _mm_set1_epi32(8))), _mm_setzero_si128()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mc_16tap_clip_ssse3(values: __m128i, bitdepth_max: u16) -> __m128i {
+        _mm_min_epi16(_mm_max_epi16(values, _mm_setzero_si128()), _mm_set1_epi16(bitdepth_max as i16))
+    }
+
+    /// Direct packed SSSE3 translation of unscaled 16-bit 6/8-tap MC in `mc16_sse.asm`.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn put_8tap_16bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn put_8tap_16bpc_ssse3_inner(
         dst: *mut u16,
         dst_stride: isize,
         src: *const u16,
@@ -1414,108 +1512,176 @@ mod sse2 {
         bitdepth_max: u16,
         filter: Filter2d,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 16 && my < 16);
         let ib = if bitdepth_max == 1023 { 4 } else { 2 };
         let (h_filter, v_filter) = filter.hv();
         let fh = get_filter(mx, w, h_filter);
         let fv = get_filter(my, h, v_filter);
-        if let (Some(fh), Some(fv)) = (fh, fv) {
-            let mut mid = [[0i16; MID_STRIDE]; 135];
-            for y in 0..h + 7 {
-                let row = unsafe {
-                    src.cast::<u8>()
-                        .offset((y as isize - 3) * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
-                    mid[y][x] = round_8tap_h(
-                        unsafe { dot_8_u16_sse2(row.offset(x as isize - 3), fh) },
-                        ib,
-                    ) as i16;
+        let use_8tap = matches!(h_filter, Rav1dFilterMode::Sharp8Tap)
+            || matches!(v_filter, Rav1dFilterMode::Sharp8Tap);
+        let row = |y: isize| unsafe { src.cast::<u8>().offset(y * src_stride).cast::<u16>() };
+
+        if fh.is_none() && fv.is_none() {
+            for y in 0..h {
+                let dst_row = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                for x in (0..w).step_by(4) {
+                    let lanes = (w - x).min(4);
+                    unsafe { mc_16tap_store_lanes_ssse3(dst_row.add(x), lanes, mc_16tap_load_lanes_ssse3(row(y as isize).add(x), lanes)) };
                 }
             }
-            for y in 0..h {
-                let dst_row = unsafe {
-                    dst.cast::<u8>()
-                        .offset(y as isize * dst_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: `mid[y..]` contains the eight rows prepared above.
-                    let value = (unsafe { dot_8_mid_sse2(&mid[y..], x, fv) } + (1 << (6 + ib - 1)))
-                        >> (6 + ib);
-                    // SAFETY: x is within the current destination row.
-                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+            return;
+        }
+        if let Some(fh) = fh {
+            if fv.is_none() {
+                let kernel = mc_8tap_kernel(w, use_8tap);
+                let round = _mm_set1_epi32(32 + (1 << (6 - ib - 1)));
+                for y in 0..h {
+                    let dst_row = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                    for x in (0..w).step_by(4) {
+                        let lanes = (w - x).min(4);
+                        let values = unsafe { mc_16tap_clip_ssse3(_mm_packs_epi32(_mm_srai_epi32::<6>(_mm_add_epi32(mc_16tap_h_raw_ssse3(row(y as isize).add(x), kernel, fh), round)), _mm_setzero_si128()), bitdepth_max) };
+                        unsafe { mc_16tap_store_lanes_ssse3(dst_row.add(x), lanes, values) };
+                    }
                 }
+                return;
             }
-        } else if let Some(fh) = fh {
-            let round = 32 + (1 << (6 - ib - 1));
-            for y in 0..h {
-                let dst_row = unsafe {
-                    dst.cast::<u8>()
-                        .offset(y as isize * dst_stride)
-                        .cast::<u16>()
-                };
-                let src_row = unsafe {
-                    src.cast::<u8>()
-                        .offset(y as isize * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
-                    let value = (unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), fh) }
-                        + round)
-                        >> 6;
-                    // SAFETY: x is within the current destination row.
-                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+        }
+        if let Some(fv) = fv {
+            if fh.is_none() {
+                let kernel = mc_8tap_kernel(h, use_8tap);
+                for y in 0..h {
+                    let dst_row = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                    for x in (0..w).step_by(4) {
+                        let lanes = (w - x).min(4);
+                        let mut rows = [_mm_setzero_si128(); 8];
+                        for n in 0..kernel.pairs() * 2 {
+                            rows[n] = unsafe { mc_16tap_load_lanes_ssse3(row(y as isize + kernel.source_offset() + n as isize).add(x), lanes) };
+                        }
+                        let values = unsafe { mc_16tap_clip_ssse3(_mm_packs_epi32(_mm_srai_epi32::<6>(_mm_add_epi32(mc_16tap_v_raw_ssse3(&rows, kernel, fv), _mm_set1_epi32(32))), _mm_setzero_si128()), bitdepth_max) };
+                        unsafe { mc_16tap_store_lanes_ssse3(dst_row.add(x), lanes, values) };
+                    }
                 }
+                return;
             }
-        } else if let Some(fv) = fv {
-            for y in 0..h {
-                let dst_row = unsafe {
-                    dst.cast::<u8>()
-                        .offset(y as isize * dst_stride)
-                        .cast::<u16>()
-                };
-                let src_row = unsafe {
-                    src.cast::<u8>()
-                        .offset(y as isize * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies rows y - 3 through y + 4.
-                    let value =
-                        (unsafe { dot_8_u16_vertical_sse2(src_row.add(x), src_stride, fv) } + 32)
-                            >> 6;
-                    // SAFETY: x is within the current destination row.
-                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+        }
+        let fh = fh.expect("horizontal filter exists");
+        let fv = fv.expect("vertical filter exists");
+        let h_kernel = mc_8tap_kernel(w, use_8tap);
+        let v_kernel = mc_8tap_kernel(h, use_8tap);
+        for y in 0..h {
+            let dst_row = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+            for x in (0..w).step_by(4) {
+                let lanes = (w - x).min(4);
+                let mut rows = [_mm_setzero_si128(); 8];
+                for n in 0..v_kernel.pairs() * 2 {
+                    rows[n] = unsafe { mc_16tap_mid_ssse3(mc_16tap_h_raw_ssse3(row(y as isize + v_kernel.source_offset() + n as isize).add(x), h_kernel, fh), ib) };
                 }
-            }
-        } else {
-            for y in 0..h {
-                // SAFETY: each source and destination row covers w pixels.
-                unsafe {
-                    copy_u16_sse2(
-                        dst.cast::<u8>()
-                            .offset(y as isize * dst_stride)
-                            .cast::<u16>(),
-                        src.cast::<u8>()
-                            .offset(y as isize * src_stride)
-                            .cast::<u16>(),
-                        w,
-                    )
+                let values = unsafe {
+                    let raw = mc_16tap_v_raw_ssse3(&rows, v_kernel, fv);
+                    let pixels = match ib {
+                        4 => _mm_srai_epi32::<10>(_mm_add_epi32(raw, _mm_set1_epi32(512))),
+                        2 => _mm_srai_epi32::<8>(_mm_add_epi32(raw, _mm_set1_epi32(128))),
+                        _ => unreachable!(),
+                    };
+                    mc_16tap_clip_ssse3(_mm_packs_epi32(pixels, _mm_setzero_si128()), bitdepth_max)
                 };
+                unsafe { mc_16tap_store_lanes_ssse3(dst_row.add(x), lanes, values) };
             }
         }
     }
 
     /// # Safety
     ///
-    /// Has the same contract as a 16-bit `mc` 8-tap DSP raw function pointer.
+    /// Direct packed SSSE3 translation of unscaled 16-bit prepared 6/8-tap MC.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn put_8tap_16bpc_sse2<const FILTER: usize>(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn prep_8tap_16bpc_ssse3_inner(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        bitdepth_max: u16,
+        filter: Filter2d,
+    ) {
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 16 && my < 16);
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let (h_filter, v_filter) = filter.hv();
+        let fh = get_filter(mx, w, h_filter);
+        let fv = get_filter(my, h, v_filter);
+        let use_8tap = matches!(h_filter, Rav1dFilterMode::Sharp8Tap)
+            || matches!(v_filter, Rav1dFilterMode::Sharp8Tap);
+        let row = |y: isize| unsafe { src.cast::<u8>().offset(y * src_stride).cast::<u16>() };
+        let prep = |values: __m128i| {
+            _mm_sub_epi16(
+                match ib { 4 => _mm_slli_epi16::<4>(values), 2 => _mm_slli_epi16::<2>(values), _ => unreachable!() },
+                _mm_set1_epi16(8192),
+            )
+        };
+
+        if fh.is_none() && fv.is_none() {
+            for y in 0..h {
+                for x in (0..w).step_by(4) {
+                    let lanes = (w - x).min(4);
+                    unsafe { mc_16tap_store_lanes_ssse3(tmp.add(y * w + x).cast(), lanes, prep(mc_16tap_load_lanes_ssse3(row(y as isize).add(x), lanes))) };
+                }
+            }
+            return;
+        }
+        if let Some(fh) = fh {
+            if fv.is_none() {
+                let kernel = mc_8tap_kernel(w, use_8tap);
+                for y in 0..h {
+                    for x in (0..w).step_by(4) {
+                        let lanes = (w - x).min(4);
+                        unsafe { mc_16tap_store_lanes_ssse3(tmp.add(y * w + x).cast(), lanes, _mm_sub_epi16(mc_16tap_mid_ssse3(mc_16tap_h_raw_ssse3(row(y as isize).add(x), kernel, fh), ib), _mm_set1_epi16(8192))) };
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(fv) = fv {
+            if fh.is_none() {
+                let kernel = mc_8tap_kernel(h, use_8tap);
+                for y in 0..h {
+                    for x in (0..w).step_by(4) {
+                        let lanes = (w - x).min(4);
+                        let mut rows = [_mm_setzero_si128(); 8];
+                        for n in 0..kernel.pairs() * 2 {
+                            rows[n] = unsafe { mc_16tap_load_lanes_ssse3(row(y as isize + kernel.source_offset() + n as isize).add(x), lanes) };
+                        }
+                        unsafe { mc_16tap_store_lanes_ssse3(tmp.add(y * w + x).cast(), lanes, _mm_sub_epi16(mc_16tap_mid_ssse3(mc_16tap_v_raw_ssse3(&rows, kernel, fv), ib), _mm_set1_epi16(8192))) };
+                    }
+                }
+                return;
+            }
+        }
+        let fh = fh.expect("horizontal filter exists");
+        let fv = fv.expect("vertical filter exists");
+        let h_kernel = mc_8tap_kernel(w, use_8tap);
+        let v_kernel = mc_8tap_kernel(h, use_8tap);
+        for y in 0..h {
+            for x in (0..w).step_by(4) {
+                let lanes = (w - x).min(4);
+                let mut rows = [_mm_setzero_si128(); 8];
+                for n in 0..v_kernel.pairs() * 2 {
+                    rows[n] = unsafe { mc_16tap_mid_ssse3(mc_16tap_h_raw_ssse3(row(y as isize + v_kernel.source_offset() + n as isize).add(x), h_kernel, fh), ib) };
+                }
+                unsafe { mc_16tap_store_lanes_ssse3(tmp.add(y * w + x).cast(), lanes, _mm_sub_epi16(_mm_packs_epi32(_mm_srai_epi32::<6>(_mm_add_epi32(mc_16tap_v_raw_ssse3(&rows, v_kernel, fv), _mm_set1_epi32(32))), _mm_setzero_si128()), _mm_set1_epi16(8192))) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the 16-bit 8-tap `mc` DSP raw-pointer contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn put_8tap_16bpc_ssse3<const FILTER: usize>(
         dst: *mut DynPixel,
         dst_stride: isize,
         src: *const DynPixel,
@@ -1532,131 +1698,20 @@ mod sse2 {
         assert!(matches!(bitdepth_max, 1023 | 4095));
         let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
         assert!(filter != Filter2d::Bilinear);
-        // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            put_8tap_16bpc_sse2_inner(
-                dst.cast(),
-                dst_stride,
-                src.cast(),
-                src_stride,
-                w as usize,
-                h as usize,
-                mx as usize,
-                my as usize,
-                bitdepth_max as u16,
-                filter,
+            put_8tap_16bpc_ssse3_inner(
+                dst.cast(), dst_stride, src.cast(), src_stride, w as usize, h as usize,
+                mx as usize, my as usize, bitdepth_max as u16, filter,
             )
         };
     }
 
     /// # Safety
     ///
-    /// Implements the 16-bit unscaled 8-tap prepared-MC raw-pointer memory contract.
+    /// Has the 16-bit 8-tap `mct` DSP raw-pointer contract.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn prep_8tap_16bpc_sse2_inner(
-        tmp: *mut i16,
-        src: *const u16,
-        src_stride: isize,
-        w: usize,
-        h: usize,
-        mx: usize,
-        my: usize,
-        bitdepth_max: u16,
-        filter: Filter2d,
-    ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
-        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
-        let (h_filter, v_filter) = filter.hv();
-        let fh = get_filter(mx, w, h_filter);
-        let fv = get_filter(my, h, v_filter);
-        if let (Some(fh), Some(fv)) = (fh, fv) {
-            let mut mid = [[0i16; MID_STRIDE]; 135];
-            for y in 0..h + 7 {
-                let row = unsafe {
-                    src.cast::<u8>()
-                        .offset((y as isize - 3) * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
-                    mid[y][x] = round_8tap_h(
-                        unsafe { dot_8_u16_sse2(row.offset(x as isize - 3), fh) },
-                        ib,
-                    ) as i16;
-                }
-            }
-            for y in 0..h {
-                let tmp_row = unsafe { tmp.add(y * w) };
-                for x in 0..w {
-                    // SAFETY: `mid[y..]` contains the eight rows prepared above.
-                    let value = (unsafe { dot_8_mid_sse2(&mid[y..], x, fv) } + 32) >> 6;
-                    // SAFETY: x is within the current temporary row.
-                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
-                }
-            }
-        } else if let Some(fh) = fh {
-            for y in 0..h {
-                let tmp_row = unsafe { tmp.add(y * w) };
-                let src_row = unsafe {
-                    src.cast::<u8>()
-                        .offset(y as isize * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
-                    let value = round_8tap_h(
-                        unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), fh) },
-                        ib,
-                    );
-                    // SAFETY: x is within the current temporary row.
-                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
-                }
-            }
-        } else if let Some(fv) = fv {
-            for y in 0..h {
-                let tmp_row = unsafe { tmp.add(y * w) };
-                let src_row = unsafe {
-                    src.cast::<u8>()
-                        .offset(y as isize * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: the 8-tap MC source contract supplies rows y - 3 through y + 4.
-                    let value = round_8tap_h(
-                        unsafe { dot_8_u16_vertical_sse2(src_row.add(x), src_stride, fv) },
-                        ib,
-                    );
-                    // SAFETY: x is within the current temporary row.
-                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
-                }
-            }
-        } else {
-            for y in 0..h {
-                let tmp_row = unsafe { tmp.add(y * w) };
-                let src_row = unsafe {
-                    src.cast::<u8>()
-                        .offset(y as isize * src_stride)
-                        .cast::<u16>()
-                };
-                for x in 0..w {
-                    // SAFETY: x is within the current source and temporary rows.
-                    unsafe {
-                        tmp_row
-                            .add(x)
-                            .write(((src_row.add(x).read() as i16) << ib) - 8192)
-                    };
-                }
-            }
-        }
-    }
-
-    /// # Safety
-    ///
-    /// Has the same contract as a 16-bit `mct` 8-tap DSP raw function pointer.
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn prep_8tap_16bpc_sse2<const FILTER: usize>(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn prep_8tap_16bpc_ssse3<const FILTER: usize>(
         tmp: *mut i16,
         src: *const DynPixel,
         src_stride: isize,
@@ -1671,18 +1726,10 @@ mod sse2 {
         assert!(matches!(bitdepth_max, 1023 | 4095));
         let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
         assert!(filter != Filter2d::Bilinear);
-        // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            prep_8tap_16bpc_sse2_inner(
-                tmp,
-                src.cast(),
-                src_stride,
-                w as usize,
-                h as usize,
-                mx as usize,
-                my as usize,
-                bitdepth_max as u16,
-                filter,
+            prep_8tap_16bpc_ssse3_inner(
+                tmp, src.cast(), src_stride, w as usize, h as usize, mx as usize, my as usize,
+                bitdepth_max as u16, filter,
             )
         };
     }
@@ -4203,6 +4250,333 @@ mod sse2 {
     #[inline]
     fn clip_u8(value: i32) -> u8 {
         value.clamp(0, 255) as u8
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn dot_8_u16_sse2(src: *const u16, filter: &[i8; 8]) -> i32 {
+        // SAFETY: the caller provides the eight horizontally adjacent source pixels.
+        let samples = unsafe { _mm_loadu_si128(src.cast()) };
+        // SAFETY: 10/12-bit source values fit in signed i16 lanes.
+        unsafe { dot_8_i16_sse2(samples, filter) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn dot_8_u16_vertical_sse2(src: *const u16, stride: isize, filter: &[i8; 8]) -> i32 {
+        // SAFETY: the caller provides the eight vertically adjacent source pixels.
+        let samples = unsafe {
+            _mm_setr_epi16(
+                src.cast::<u8>().offset(-3 * stride).cast::<u16>().read() as i16,
+                src.cast::<u8>().offset(-2 * stride).cast::<u16>().read() as i16,
+                src.cast::<u8>().offset(-stride).cast::<u16>().read() as i16,
+                src.read() as i16,
+                src.cast::<u8>().offset(stride).cast::<u16>().read() as i16,
+                src.cast::<u8>().offset(2 * stride).cast::<u16>().read() as i16,
+                src.cast::<u8>().offset(3 * stride).cast::<u16>().read() as i16,
+                src.cast::<u8>().offset(4 * stride).cast::<u16>().read() as i16,
+            )
+        };
+        // SAFETY: `samples` contains the eight source values.
+        unsafe { dot_8_i16_sse2(samples, filter) }
+    }
+
+    #[inline]
+    fn clip_u16(value: i32, bitdepth_max: u16) -> u16 {
+        value.clamp(0, i32::from(bitdepth_max)) as u16
+    }
+
+    #[inline]
+    fn round_8tap_h(value: i32, ib: u8) -> i32 {
+        (value + (1 << (6 - ib - 1))) >> (6 - ib)
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 16-bit unscaled 8-tap MC raw-pointer memory contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn put_8tap_16bpc_sse2_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        bitdepth_max: u16,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let (h_filter, v_filter) = filter.hv();
+        let fh = get_filter(mx, w, h_filter);
+        let fv = get_filter(my, h, v_filter);
+        if let (Some(fh), Some(fv)) = (fh, fv) {
+            let mut mid = [[0i16; MID_STRIDE]; 135];
+            for y in 0..h + 7 {
+                let row = unsafe {
+                    src.cast::<u8>()
+                        .offset((y as isize - 3) * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
+                    mid[y][x] = round_8tap_h(
+                        unsafe { dot_8_u16_sse2(row.offset(x as isize - 3), fh) },
+                        ib,
+                    ) as i16;
+                }
+            }
+            for y in 0..h {
+                let dst_row = unsafe {
+                    dst.cast::<u8>()
+                        .offset(y as isize * dst_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: `mid[y..]` contains the eight rows prepared above.
+                    let value = (unsafe { dot_8_mid_sse2(&mid[y..], x, fv) } + (1 << (6 + ib - 1)))
+                        >> (6 + ib);
+                    // SAFETY: x is within the current destination row.
+                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+                }
+            }
+        } else if let Some(fh) = fh {
+            let round = 32 + (1 << (6 - ib - 1));
+            for y in 0..h {
+                let dst_row = unsafe {
+                    dst.cast::<u8>()
+                        .offset(y as isize * dst_stride)
+                        .cast::<u16>()
+                };
+                let src_row = unsafe {
+                    src.cast::<u8>()
+                        .offset(y as isize * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
+                    let value = (unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), fh) }
+                        + round)
+                        >> 6;
+                    // SAFETY: x is within the current destination row.
+                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+                }
+            }
+        } else if let Some(fv) = fv {
+            for y in 0..h {
+                let dst_row = unsafe {
+                    dst.cast::<u8>()
+                        .offset(y as isize * dst_stride)
+                        .cast::<u16>()
+                };
+                let src_row = unsafe {
+                    src.cast::<u8>()
+                        .offset(y as isize * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies rows y - 3 through y + 4.
+                    let value =
+                        (unsafe { dot_8_u16_vertical_sse2(src_row.add(x), src_stride, fv) } + 32)
+                            >> 6;
+                    // SAFETY: x is within the current destination row.
+                    unsafe { dst_row.add(x).write(clip_u16(value, bitdepth_max)) };
+                }
+            }
+        } else {
+            for y in 0..h {
+                // SAFETY: each source and destination row covers w pixels.
+                unsafe {
+                    copy_u16_sse2(
+                        dst.cast::<u8>()
+                            .offset(y as isize * dst_stride)
+                            .cast::<u16>(),
+                        src.cast::<u8>()
+                            .offset(y as isize * src_stride)
+                            .cast::<u16>(),
+                        w,
+                    )
+                };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as a 16-bit `mc` 8-tap DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn put_8tap_16bpc_sse2<const FILTER: usize>(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        assert!(filter != Filter2d::Bilinear);
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            put_8tap_16bpc_sse2_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                bitdepth_max as u16,
+                filter,
+            )
+        };
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 16-bit unscaled 8-tap prepared-MC raw-pointer memory contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn prep_8tap_16bpc_sse2_inner(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        bitdepth_max: u16,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let (h_filter, v_filter) = filter.hv();
+        let fh = get_filter(mx, w, h_filter);
+        let fv = get_filter(my, h, v_filter);
+        if let (Some(fh), Some(fv)) = (fh, fv) {
+            let mut mid = [[0i16; MID_STRIDE]; 135];
+            for y in 0..h + 7 {
+                let row = unsafe {
+                    src.cast::<u8>()
+                        .offset((y as isize - 3) * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
+                    mid[y][x] = round_8tap_h(
+                        unsafe { dot_8_u16_sse2(row.offset(x as isize - 3), fh) },
+                        ib,
+                    ) as i16;
+                }
+            }
+            for y in 0..h {
+                let tmp_row = unsafe { tmp.add(y * w) };
+                for x in 0..w {
+                    // SAFETY: `mid[y..]` contains the eight rows prepared above.
+                    let value = (unsafe { dot_8_mid_sse2(&mid[y..], x, fv) } + 32) >> 6;
+                    // SAFETY: x is within the current temporary row.
+                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+                }
+            }
+        } else if let Some(fh) = fh {
+            for y in 0..h {
+                let tmp_row = unsafe { tmp.add(y * w) };
+                let src_row = unsafe {
+                    src.cast::<u8>()
+                        .offset(y as isize * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies x - 3 through x + 4.
+                    let value = round_8tap_h(
+                        unsafe { dot_8_u16_sse2(src_row.offset(x as isize - 3), fh) },
+                        ib,
+                    );
+                    // SAFETY: x is within the current temporary row.
+                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+                }
+            }
+        } else if let Some(fv) = fv {
+            for y in 0..h {
+                let tmp_row = unsafe { tmp.add(y * w) };
+                let src_row = unsafe {
+                    src.cast::<u8>()
+                        .offset(y as isize * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: the 8-tap MC source contract supplies rows y - 3 through y + 4.
+                    let value = round_8tap_h(
+                        unsafe { dot_8_u16_vertical_sse2(src_row.add(x), src_stride, fv) },
+                        ib,
+                    );
+                    // SAFETY: x is within the current temporary row.
+                    unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+                }
+            }
+        } else {
+            for y in 0..h {
+                let tmp_row = unsafe { tmp.add(y * w) };
+                let src_row = unsafe {
+                    src.cast::<u8>()
+                        .offset(y as isize * src_stride)
+                        .cast::<u16>()
+                };
+                for x in 0..w {
+                    // SAFETY: x is within the current source and temporary rows.
+                    unsafe {
+                        tmp_row
+                            .add(x)
+                            .write(((src_row.add(x).read() as i16) << ib) - 8192)
+                    };
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as a 16-bit `mct` 8-tap DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn prep_8tap_16bpc_sse2<const FILTER: usize>(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        assert!(filter != Filter2d::Bilinear);
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            prep_8tap_16bpc_sse2_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                bitdepth_max as u16,
+                filter,
+            )
+        };
     }
 
     #[target_feature(enable = "sse2")]
@@ -8036,6 +8410,172 @@ mod sse2 {
                         assert_eq!(
                             prep_got, prep_expected,
                             "prep w={w}, h={h}, filter={}, mx={mx}, my={my}",
+                            filter as usize,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn reference_8tap_16bpc(
+            src: &[u16],
+            src_stride: usize,
+            src_base: usize,
+            w: usize,
+            h: usize,
+            mx: usize,
+            my: usize,
+            bitdepth_max: u16,
+            filter: Filter2d,
+        ) -> (Vec<u16>, Vec<i16>) {
+            let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+            let dot = |row: isize, x: isize, taps: &[i8; 8]| {
+                (0..8)
+                    .map(|k| {
+                        i32::from(taps[k])
+                            * i32::from(
+                                src[(src_base as isize + row * src_stride as isize + x + k as isize)
+                                    as usize],
+                            )
+                    })
+                    .sum::<i32>()
+            };
+            let (h_filter, v_filter) = filter.hv();
+            let fh = get_filter(mx, w, h_filter);
+            let fv = get_filter(my, h, v_filter);
+            let mut put = vec![0; w * h];
+            let mut prep = vec![0; w * h];
+            if let (Some(fh), Some(fv)) = (fh, fv) {
+                let mut mid = vec![0i16; (h + 7) * w];
+                for y in 0..h + 7 {
+                    for x in 0..w {
+                        mid[y * w + x] =
+                            round_8tap_h(dot(y as isize - 3, x as isize - 3, fh), ib) as i16;
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let value = (0..8)
+                            .map(|k| i32::from(fv[k]) * i32::from(mid[(y + k) * w + x]))
+                            .sum::<i32>();
+                        put[y * w + x] =
+                            clip_u16((value + (1 << (6 + ib - 1))) >> (6 + ib), bitdepth_max);
+                        prep[y * w + x] = ((value + 32) >> 6) as i16 - 8192;
+                    }
+                }
+            } else if let Some(fh) = fh {
+                let round = 32 + (1 << (6 - ib - 1));
+                for y in 0..h {
+                    for x in 0..w {
+                        let value = dot(y as isize, x as isize - 3, fh);
+                        put[y * w + x] = clip_u16((value + round) >> 6, bitdepth_max);
+                        prep[y * w + x] = round_8tap_h(value, ib) as i16 - 8192;
+                    }
+                }
+            } else if let Some(fv) = fv {
+                for y in 0..h {
+                    for x in 0..w {
+                        let value = (0..8)
+                            .map(|k| {
+                                i32::from(fv[k])
+                                    * i32::from(
+                                        src[(src_base as isize
+                                            + (y as isize + k as isize - 3) * src_stride as isize
+                                            + x as isize)
+                                            as usize],
+                                    )
+                            })
+                            .sum::<i32>();
+                        put[y * w + x] = clip_u16((value + 32) >> 6, bitdepth_max);
+                        prep[y * w + x] = round_8tap_h(value, ib) as i16 - 8192;
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let value = src[src_base + y * src_stride + x];
+                        put[y * w + x] = value;
+                        prep[y * w + x] = ((value as i16) << ib) - 8192;
+                    }
+                }
+            }
+            (put, prep)
+        }
+
+        #[test]
+        fn unscaled_8tap_16bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 32;
+            const DST_STRIDE: usize = 20;
+            const W: usize = 8;
+            const H: usize = 8;
+            const PAD: usize = 4;
+            let src_base = PAD * SRC_STRIDE + PAD;
+            for bitdepth_max in [1023u16, 4095] {
+                let src = (0..SRC_STRIDE * (H + PAD * 2))
+                    .map(|i| (i * 977 % (usize::from(bitdepth_max) + 1)) as u16)
+                    .collect::<Vec<_>>();
+                for filter in [
+                    Filter2d::Regular8Tap,
+                    Filter2d::RegularSmooth8Tap,
+                    Filter2d::RegularSharp8Tap,
+                    Filter2d::SharpRegular8Tap,
+                    Filter2d::SharpSmooth8Tap,
+                    Filter2d::Sharp8Tap,
+                    Filter2d::SmoothRegular8Tap,
+                    Filter2d::Smooth8Tap,
+                    Filter2d::SmoothSharp8Tap,
+                ] {
+                    for (mx, my) in [(0, 0), (5, 0), (0, 11), (5, 11)] {
+                        let (put_expected, prep_expected) = reference_8tap_16bpc(
+                            &src,
+                            SRC_STRIDE,
+                            src_base,
+                            W,
+                            H,
+                            mx,
+                            my,
+                            bitdepth_max,
+                            filter,
+                        );
+                        let mut put_got = vec![0xa5a5; DST_STRIDE * H];
+                        let mut prep_got = vec![0xa5a5u16 as i16; W * H];
+                        // SAFETY: `src_base` leaves the three-pixel/row 8-tap padding required by MC.
+                        unsafe {
+                            put_8tap_16bpc_ssse3_inner(
+                                put_got.as_mut_ptr(),
+                                (DST_STRIDE * size_of::<u16>()) as isize,
+                                src.as_ptr().add(src_base),
+                                (SRC_STRIDE * size_of::<u16>()) as isize,
+                                W,
+                                H,
+                                mx,
+                                my,
+                                bitdepth_max,
+                                filter,
+                            );
+                            prep_8tap_16bpc_ssse3_inner(
+                                prep_got.as_mut_ptr(),
+                                src.as_ptr().add(src_base),
+                                (SRC_STRIDE * size_of::<u16>()) as isize,
+                                W,
+                                H,
+                                mx,
+                                my,
+                                bitdepth_max,
+                                filter,
+                            );
+                        }
+                        for y in 0..H {
+                            assert_eq!(
+                                &put_got[y * DST_STRIDE..][..W],
+                                &put_expected[y * W..][..W],
+                                "put bitdepth_max={bitdepth_max}, filter={}, mx={mx}, my={my}",
+                                filter as usize,
+                            );
+                        }
+                        assert_eq!(
+                            prep_got, prep_expected,
+                            "prep bitdepth_max={bitdepth_max}, filter={}, mx={mx}, my={my}",
                             filter as usize,
                         );
                     }
@@ -14674,27 +15214,27 @@ impl Rav1dMCDSPContext {
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSE2) {
             self.mc = enum_map!(Filter2d => mc::Fn; match key {
-                Regular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
-                RegularSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
-                RegularSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
-                SharpRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
-                SharpSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
-                Sharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
-                SmoothRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
-                Smooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
-                SmoothSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Regular8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mc::Fn::new(put_c_erased::<BD, { Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mc::Fn::new(put_c_erased::<BD, { Filter2d::Bilinear as _ }>),
             });
             self.mct = enum_map!(Filter2d => mct::Fn; match key {
-                Regular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
-                RegularSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
-                RegularSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
-                SharpRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
-                SharpSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
-                Sharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
-                SmoothRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
-                Smooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
-                SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Regular8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mct::Fn::new(prep_c_erased::<BD, { Filter2d::SmoothSharp8Tap as usize }>),
                 // `prep_bilin_16bpc` is an SSSE3 implementation; retain the generic
                 // fallback until the SSSE3 block below selects its exact port.
                 Bilinear => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Bilinear as _ }>),
@@ -14739,6 +15279,30 @@ impl Rav1dMCDSPContext {
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_16bpc_sse2);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSSE3) {
+            self.mc = enum_map!(Filter2d => mc::Fn; match key {
+                Regular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mc::Fn::new(sse2::put_bilin_16bpc_ssse3),
+            });
+            self.mct = enum_map!(Filter2d => mct::Fn; match key {
+                Regular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mct::Fn::new(sse2::prep_bilin_16bpc_ssse3),
+            });
             self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
                 I420 => w_mask::Fn::new(sse2::w_mask_420_16bpc_ssse3),
                 I422 => w_mask::Fn::new(sse2::w_mask_422_16bpc_ssse3),
@@ -14766,14 +15330,30 @@ impl Rav1dMCDSPContext {
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_8bpc_ssse3);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSE2) {
-            self.mc = self.mc.with_index(
-                Filter2d::Bilinear as usize,
-                mc::Fn::new(sse2::put_bilin_16bpc_sse2),
-            );
-            self.mct = self.mct.with_index(
-                Filter2d::Bilinear as usize,
-                mct::Fn::new(sse2::prep_bilin_16bpc_sse2),
-            );
+            self.mc = enum_map!(Filter2d => mc::Fn; match key {
+                Regular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mc::Fn::new(sse2::put_8tap_16bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mc::Fn::new(sse2::put_bilin_16bpc_sse2),
+            });
+            self.mct = enum_map!(Filter2d => mct::Fn; match key {
+                Regular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
+                RegularSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::RegularSmooth8Tap as usize }>),
+                RegularSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::RegularSharp8Tap as usize }>),
+                SharpRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SharpRegular8Tap as usize }>),
+                SharpSmooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                Sharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Sharp8Tap as usize }>),
+                SmoothRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
+                Smooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
+                SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                Bilinear => mct::Fn::new(sse2::prep_bilin_16bpc_sse2),
+            });
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
             self.mask = mask::Fn::new(sse2::mask_16bpc_sse2);
