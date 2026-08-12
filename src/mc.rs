@@ -641,7 +641,8 @@ mod sse2 {
     use std::ffi::c_int;
 
     use super::{
-        dav1d_mc_warp_filter, dav1d_obmc_masks, dav1d_resize_filter, get_filter, iclip,
+        dav1d_mc_subpel_filters, dav1d_mc_warp_filter, dav1d_obmc_masks, dav1d_resize_filter,
+        get_filter, iclip,
         AlignedVec64, AsPrimitive, BitDepth, DynPixel, FFISafe,
         FFISafeRav1dPictureDataComponentOffset, Filter2d, PicOrBuf, Rav1dPictureDataComponent,
         Rav1dFilterMode, WithOffset, COMPINTER_LEN, EMU_EDGE_LEN, MID_STRIDE, SCRATCH_INTER_INTRA_BUF_LEN,
@@ -1734,20 +1735,194 @@ mod sse2 {
         };
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn bilin_8bpc_sse2(a: u8, b: u8, fraction: i16) -> i32 {
-        let a = _mm_cvtsi32_si128(i32::from(a));
-        let b = _mm_cvtsi32_si128(i32::from(b));
-        // SAFETY: each vector's low lane contains one 8-bit source value.
-        unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) }
+    // `BILIN_SCALED_FN` reaches the generic 8-tap scaler with the sixth filter bank.
+    // Phase zero is synthesized by the assembly's `pcmpeqd`/`pand` selection.
+    const BILIN_ZERO_FILTER: [i8; 8] = [0, 0, 0, 64, 0, 0, 0, 0];
+
+    #[inline]
+    fn scaled_bilin_filter(phase: usize) -> &'static [i8; 8] {
+        assert!(phase < 16);
+        if phase == 0 {
+            &BILIN_ZERO_FILTER
+        } else {
+            &dav1d_mc_subpel_filters.0[5][phase - 1]
+        }
     }
 
-    /// # Safety
-    ///
-    /// Implements the 8-bit scaled bilinear MC raw-pointer memory contract.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_h_pair_ssse3(
+        src: *const u8,
+        offset0: usize,
+        phase0: usize,
+        offset1: usize,
+        phase1: usize,
+    ) -> __m128i {
+        // `movq/movhps; pmaddubsw; phaddw; phaddw; pmulhrsw pw_8192`.
+        let samples = unsafe {
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(src.add(offset0).offset(-3).cast()),
+                _mm_loadl_epi64(src.add(offset1).offset(-3).cast()),
+            )
+        };
+        let coefficients = unsafe {
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(scaled_bilin_filter(phase0).as_ptr().cast()),
+                _mm_loadl_epi64(scaled_bilin_filter(phase1).as_ptr().cast()),
+            )
+        };
+        let sums = _mm_maddubs_epi16(samples, coefficients);
+        let sums = _mm_hadd_epi16(sums, sums);
+        let sums = _mm_hadd_epi16(sums, sums);
+        _mm_mulhrs_epi16(sums, _mm_set1_epi16(8192))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_h_8px_ssse3(
+        src: *const u8,
+        offsets: &[usize; MID_STRIDE],
+        phases: &[usize; MID_STRIDE],
+        x: usize,
+        lanes: usize,
+    ) -> __m128i {
+        let pair01 = unsafe {
+            scaled_bilin_h_pair_ssse3(src, offsets[x], phases[x], offsets[x + 1], phases[x + 1])
+        };
+        if lanes == 2 {
+            return pair01;
+        }
+        let pair23 = unsafe {
+            scaled_bilin_h_pair_ssse3(
+                src,
+                offsets[x + 2],
+                phases[x + 2],
+                offsets[x + 3],
+                phases[x + 3],
+            )
+        };
+        let values03 = _mm_unpacklo_epi32(pair01, pair23);
+        if lanes == 4 {
+            return values03;
+        }
+        let pair45 = unsafe {
+            scaled_bilin_h_pair_ssse3(
+                src,
+                offsets[x + 4],
+                phases[x + 4],
+                offsets[x + 5],
+                phases[x + 5],
+            )
+        };
+        let pair67 = unsafe {
+            scaled_bilin_h_pair_ssse3(
+                src,
+                offsets[x + 6],
+                phases[x + 6],
+                offsets[x + 7],
+                phases[x + 7],
+            )
+        };
+        _mm_unpacklo_epi64(values03, _mm_unpacklo_epi32(pair45, pair67))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_store_i16_ssse3(dst: *mut i16, lanes: usize, values: __m128i) {
+        match lanes {
+            2 => unsafe { store_2_u16_sse2(dst.cast(), values) },
+            4 => unsafe { _mm_storel_epi64(dst.cast(), values) },
+            8 => unsafe { _mm_storeu_si128(dst.cast(), values) },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_store_u8_ssse3(dst: *mut u8, lanes: usize, values: __m128i) {
+        match lanes {
+            2 => unsafe {
+                dst.cast::<u16>()
+                    .write_unaligned(_mm_cvtsi128_si32(values) as u16)
+            },
+            4 => unsafe { _mm_storeu_si32(dst.cast(), values) },
+            8 => unsafe { _mm_storel_epi64(dst.cast(), values) },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_coeff_pair_ssse3(a: i8, b: i8) -> __m128i {
+        _mm_setr_epi16(
+            i16::from(a), i16::from(b), i16::from(a), i16::from(b),
+            i16::from(a), i16::from(b), i16::from(a), i16::from(b),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_v_raw_8px_ssse3(
+        mid: &[[i16; MID_STRIDE]; 263],
+        row: usize,
+        x: usize,
+        filter: &[i8; 8],
+    ) -> (__m128i, __m128i) {
+        // Four `pmaddwd` pairs in the generic scaled 8-tap vertical loop.
+        let mut lo = _mm_setzero_si128();
+        let mut hi = _mm_setzero_si128();
+        for pair in 0..4 {
+            let top = unsafe { _mm_loadu_si128(mid[row + pair * 2].as_ptr().add(x).cast()) };
+            let bottom = unsafe { _mm_loadu_si128(mid[row + pair * 2 + 1].as_ptr().add(x).cast()) };
+            let coefficients = unsafe {
+                scaled_bilin_coeff_pair_ssse3(filter[pair * 2], filter[pair * 2 + 1])
+            };
+            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(top, bottom), coefficients));
+            hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(top, bottom), coefficients));
+        }
+        (lo, hi)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn put_bilin_scaled_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scaled_bilin_8bpc_mid_ssse3(
+        mid: &mut [[i16; MID_STRIDE]; 263],
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        dx: usize,
+        dy: usize,
+    ) {
+        let tmp_h = ((h - 1) * dy + my >> 10) + 8;
+        assert!(tmp_h <= mid.len());
+        let mut offsets = [0usize; MID_STRIDE];
+        let mut phases = [0usize; MID_STRIDE];
+        let mut imx = mx;
+        let mut offset = 0usize;
+        for x in 0..w {
+            offsets[x] = offset;
+            phases[x] = imx >> 6;
+            imx += dx;
+            offset += imx >> 10;
+            imx &= 0x3ff;
+        }
+        for y in 0..tmp_h {
+            let src_row = unsafe { src.offset((y as isize - 3) * src_stride) };
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let values = unsafe { scaled_bilin_h_8px_ssse3(src_row, &offsets, &phases, x, lanes) };
+                unsafe { scaled_bilin_store_i16_ssse3(mid[y].as_mut_ptr().add(x), lanes, values) };
+            }
+        }
+    }
+
+    /// Direct SSSE3 translation of the `BILIN_SCALED_FN` 8-tap-scaled path in `mc_sse.asm`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn put_bilin_scaled_8bpc_ssse3_inner(
         dst: *mut u8,
         dst_stride: isize,
         src: *const u8,
@@ -1759,38 +1934,24 @@ mod sse2 {
         dx: usize,
         dy: usize,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
-        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
-        assert!(tmp_h <= 257);
-        let mut mid = [[0i16; MID_STRIDE]; 257];
-        for y in 0..tmp_h {
-            let src_row = unsafe { src.offset(y as isize * src_stride) };
-            let mut imx = mx;
-            let mut ioff = 0usize;
-            for x in 0..w {
-                let fraction = (imx >> 6) as i16;
-                // SAFETY: scaled bilinear input provides the current and next source pixel.
-                let a = unsafe { src_row.add(ioff).read() };
-                let b = unsafe { src_row.add(ioff + 1).read() };
-                // SAFETY: `a` and `b` are the two bilinear source values.
-                mid[y][x] = unsafe { bilin_8bpc_sse2(a, b, fraction) } as i16;
-                imx += dx;
-                ioff += imx >> 10;
-                imx &= 0x3ff;
-            }
-        }
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 1024 && my < 1024);
+        let mut mid = [[0i16; MID_STRIDE]; 263];
+        unsafe { scaled_bilin_8bpc_mid_ssse3(&mut mid, src, src_stride, w, h, mx, my, dx, dy) };
         let mut row = 0usize;
         for y in 0..h {
-            let fraction = (my >> 6) as i16;
+            let filter = scaled_bilin_filter(my >> 6);
             let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
-            for x in 0..w {
-                let a = _mm_cvtsi32_si128(i32::from(mid[row][x]));
-                let b = _mm_cvtsi32_si128(i32::from(mid[row + 1][x]));
-                // SAFETY: the low lanes carry the adjacent intermediate values.
-                let value =
-                    (unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) } + 128) >> 8;
-                // SAFETY: x is within the current destination row.
-                unsafe { dst_row.add(x).write(clip_u8(value)) };
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let (lo, hi) = unsafe { scaled_bilin_v_raw_8px_ssse3(&mid, row, x, filter) };
+                // `paddd pd_512; psrad 10; packssdw; packuswb`.
+                let values = _mm_packs_epi32(
+                    _mm_srai_epi32::<10>(_mm_add_epi32(lo, _mm_set1_epi32(512))),
+                    _mm_srai_epi32::<10>(_mm_add_epi32(hi, _mm_set1_epi32(512))),
+                );
+                let pixels = _mm_packus_epi16(values, _mm_setzero_si128());
+                unsafe { scaled_bilin_store_u8_ssse3(dst_row.add(x), lanes, pixels) };
             }
             my += dy;
             row += my >> 10;
@@ -1802,8 +1963,8 @@ mod sse2 {
     ///
     /// Has the same contract as the 8-bit `mc_scaled` bilinear DSP raw function pointer.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn put_bilin_scaled_8bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn put_bilin_scaled_8bpc_ssse3(
         dst: *mut DynPixel,
         dst_stride: isize,
         src: *const DynPixel,
@@ -1819,29 +1980,18 @@ mod sse2 {
         _src: FFISafeRav1dPictureDataComponentOffset,
     ) {
         assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
-        // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            put_bilin_scaled_8bpc_sse2_inner(
-                dst.cast(),
-                dst_stride,
-                src.cast(),
-                src_stride,
-                w as usize,
-                h as usize,
-                mx as usize,
-                my as usize,
-                dx as usize,
-                dy as usize,
+            put_bilin_scaled_8bpc_ssse3_inner(
+                dst.cast(), dst_stride, src.cast(), src_stride, w as usize, h as usize,
+                mx as usize, my as usize, dx as usize, dy as usize,
             )
         };
     }
 
-    /// # Safety
-    ///
-    /// Implements the 8-bit scaled bilinear prepared-MC raw-pointer memory contract.
+    /// Direct SSSE3 translation of the prepared `BILIN_SCALED_FN` path in `mc_sse.asm`.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn prep_bilin_scaled_8bpc_sse2_inner(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn prep_bilin_scaled_8bpc_ssse3_inner(
         tmp: *mut i16,
         src: *const u8,
         src_stride: isize,
@@ -1852,38 +2002,26 @@ mod sse2 {
         dx: usize,
         dy: usize,
     ) {
-        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
-        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
-        assert!(tmp_h <= 257);
-        let mut mid = [[0i16; MID_STRIDE]; 257];
-        for y in 0..tmp_h {
-            let src_row = unsafe { src.offset(y as isize * src_stride) };
-            let mut imx = mx;
-            let mut ioff = 0usize;
-            for x in 0..w {
-                let fraction = (imx >> 6) as i16;
-                // SAFETY: scaled bilinear input provides the current and next source pixel.
-                let a = unsafe { src_row.add(ioff).read() };
-                let b = unsafe { src_row.add(ioff + 1).read() };
-                // SAFETY: `a` and `b` are the two bilinear source values.
-                mid[y][x] = unsafe { bilin_8bpc_sse2(a, b, fraction) } as i16;
-                imx += dx;
-                ioff += imx >> 10;
-                imx &= 0x3ff;
-            }
-        }
+        assert!(matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && mx < 1024 && my < 1024);
+        let mut mid = [[0i16; MID_STRIDE]; 263];
+        unsafe { scaled_bilin_8bpc_mid_ssse3(&mut mid, src, src_stride, w, h, mx, my, dx, dy) };
         let mut row = 0usize;
         for y in 0..h {
-            let fraction = (my >> 6) as i16;
+            let filter = scaled_bilin_filter(my >> 6);
             let tmp_row = unsafe { tmp.add(y * w) };
-            for x in 0..w {
-                let a = _mm_cvtsi32_si128(i32::from(mid[row][x]));
-                let b = _mm_cvtsi32_si128(i32::from(mid[row + 1][x]));
-                // SAFETY: the low lanes carry the adjacent intermediate values.
-                let value =
-                    (unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) } + 8) >> 4;
-                // SAFETY: x is within the current temporary row.
-                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            for x in (0..w).step_by(8) {
+                let lanes = (w - x).min(8);
+                let (lo, hi) = unsafe { scaled_bilin_v_raw_8px_ssse3(&mid, row, x, filter) };
+                // `paddd pd_32; psrad 6; packssdw; psubw pw_8192`.
+                let values = _mm_sub_epi16(
+                    _mm_packs_epi32(
+                        _mm_srai_epi32::<6>(_mm_add_epi32(lo, _mm_set1_epi32(32))),
+                        _mm_srai_epi32::<6>(_mm_add_epi32(hi, _mm_set1_epi32(32))),
+                    ),
+                    _mm_set1_epi16(8192),
+                );
+                unsafe { scaled_bilin_store_i16_ssse3(tmp_row.add(x), lanes, values) };
             }
             my += dy;
             row += my >> 10;
@@ -1895,8 +2033,8 @@ mod sse2 {
     ///
     /// Has the same contract as the 8-bit `mct_scaled` bilinear DSP raw function pointer.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn prep_bilin_scaled_8bpc_sse2(
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn prep_bilin_scaled_8bpc_ssse3(
         tmp: *mut i16,
         src: *const DynPixel,
         src_stride: isize,
@@ -1910,18 +2048,10 @@ mod sse2 {
         _src: FFISafeRav1dPictureDataComponentOffset,
     ) {
         assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
-        // SAFETY: forwards the validated dimensions and the raw DSP contract.
         unsafe {
-            prep_bilin_scaled_8bpc_sse2_inner(
-                tmp,
-                src.cast(),
-                src_stride,
-                w as usize,
-                h as usize,
-                mx as usize,
-                my as usize,
-                dx as usize,
-                dy as usize,
+            prep_bilin_scaled_8bpc_ssse3_inner(
+                tmp, src.cast(), src_stride, w as usize, h as usize, mx as usize,
+                my as usize, dx as usize, dy as usize,
             )
         };
     }
@@ -4575,6 +4705,198 @@ mod sse2 {
                 my as usize,
                 bitdepth_max as u16,
                 filter,
+            )
+        };
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn bilin_8bpc_sse2(a: u8, b: u8, fraction: i16) -> i32 {
+        let a = _mm_cvtsi32_si128(i32::from(a));
+        let b = _mm_cvtsi32_si128(i32::from(b));
+        // SAFETY: each vector's low lane contains one 8-bit source value.
+        unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) }
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 8-bit scaled bilinear MC raw-pointer memory contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn put_bilin_scaled_8bpc_sse2_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
+        assert!(tmp_h <= 257);
+        let mut mid = [[0i16; MID_STRIDE]; 257];
+        for y in 0..tmp_h {
+            let src_row = unsafe { src.offset(y as isize * src_stride) };
+            let mut imx = mx;
+            let mut ioff = 0usize;
+            for x in 0..w {
+                let fraction = (imx >> 6) as i16;
+                // SAFETY: scaled bilinear input provides the current and next source pixel.
+                let a = unsafe { src_row.add(ioff).read() };
+                let b = unsafe { src_row.add(ioff + 1).read() };
+                // SAFETY: `a` and `b` are the two bilinear source values.
+                mid[y][x] = unsafe { bilin_8bpc_sse2(a, b, fraction) } as i16;
+                imx += dx;
+                ioff += imx >> 10;
+                imx &= 0x3ff;
+            }
+        }
+        let mut row = 0usize;
+        for y in 0..h {
+            let fraction = (my >> 6) as i16;
+            let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+            for x in 0..w {
+                let a = _mm_cvtsi32_si128(i32::from(mid[row][x]));
+                let b = _mm_cvtsi32_si128(i32::from(mid[row + 1][x]));
+                // SAFETY: the low lanes carry the adjacent intermediate values.
+                let value =
+                    (unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) } + 128) >> 8;
+                // SAFETY: x is within the current destination row.
+                unsafe { dst_row.add(x).write(clip_u8(value)) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 0x3ff;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the 8-bit `mc_scaled` bilinear DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn put_bilin_scaled_8bpc_sse2(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            put_bilin_scaled_8bpc_sse2_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
+            )
+        };
+    }
+
+    /// # Safety
+    ///
+    /// Implements the 8-bit scaled bilinear prepared-MC raw-pointer memory contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn prep_bilin_scaled_8bpc_sse2_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 1024 && my < 1024);
+        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
+        assert!(tmp_h <= 257);
+        let mut mid = [[0i16; MID_STRIDE]; 257];
+        for y in 0..tmp_h {
+            let src_row = unsafe { src.offset(y as isize * src_stride) };
+            let mut imx = mx;
+            let mut ioff = 0usize;
+            for x in 0..w {
+                let fraction = (imx >> 6) as i16;
+                // SAFETY: scaled bilinear input provides the current and next source pixel.
+                let a = unsafe { src_row.add(ioff).read() };
+                let b = unsafe { src_row.add(ioff + 1).read() };
+                // SAFETY: `a` and `b` are the two bilinear source values.
+                mid[y][x] = unsafe { bilin_8bpc_sse2(a, b, fraction) } as i16;
+                imx += dx;
+                ioff += imx >> 10;
+                imx &= 0x3ff;
+            }
+        }
+        let mut row = 0usize;
+        for y in 0..h {
+            let fraction = (my >> 6) as i16;
+            let tmp_row = unsafe { tmp.add(y * w) };
+            for x in 0..w {
+                let a = _mm_cvtsi32_si128(i32::from(mid[row][x]));
+                let b = _mm_cvtsi32_si128(i32::from(mid[row + 1][x]));
+                // SAFETY: the low lanes carry the adjacent intermediate values.
+                let value =
+                    (unsafe { _mm_cvtsi128_si32(bilin_sum_2_sse2(a, b, fraction)) } + 8) >> 4;
+                // SAFETY: x is within the current temporary row.
+                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 0x3ff;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the same contract as the 8-bit `mct_scaled` bilinear DSP raw function pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn prep_bilin_scaled_8bpc_sse2(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && mx >= 0 && my >= 0 && dx > 0 && dy > 0);
+        // SAFETY: forwards the validated dimensions and the raw DSP contract.
+        unsafe {
+            prep_bilin_scaled_8bpc_sse2_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
             )
         };
     }
@@ -8579,6 +8901,88 @@ mod sse2 {
                             filter as usize,
                         );
                     }
+                }
+            }
+        }
+
+        #[test]
+        fn scaled_bilin_8bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 192;
+            const DST_STRIDE: usize = 160;
+            const H: usize = 8;
+            for w in [2, 4, 8, 16, 32, 64, 128] {
+                for (mx, my, dx, dy) in [
+                    (0, 0, 1024, 1024),
+                    (37, 499, 1056, 960),
+                    (1023, 1023, 1, 1),
+                    (960, 64, 97, 2048),
+                ] {
+                    let tmp_h = ((H - 1) * dy + my >> 10) + 8;
+                    let src = (0..SRC_STRIDE * (tmp_h + 6))
+                        .map(|i| (i * 37 % 256) as u8)
+                        .collect::<Vec<_>>();
+                    let src_base = 3 * SRC_STRIDE + 3;
+                    let mut mid = vec![0i16; tmp_h * w];
+                    for y in 0..tmp_h {
+                        let mut imx = mx;
+                        let mut ioff = 0usize;
+                        for x in 0..w {
+                            let a = i32::from(src[(y + 3) * SRC_STRIDE + ioff + 3]);
+                            let b = i32::from(src[(y + 3) * SRC_STRIDE + ioff + 4]);
+                            mid[y * w + x] = (16 * a + ((imx >> 6) as i32) * (b - a)) as i16;
+                            imx += dx;
+                            ioff += imx >> 10;
+                            imx &= 0x3ff;
+                        }
+                    }
+                    let mut put_expected = vec![0; w * H];
+                    let mut prep_expected = vec![0; w * H];
+                    let mut current_my = my;
+                    let mut row = 0usize;
+                    for y in 0..H {
+                        for x in 0..w {
+                            let a = i32::from(mid[row * w + x]);
+                            let b = i32::from(mid[(row + 1) * w + x]);
+                            let value = 16 * a + ((current_my >> 6) as i32) * (b - a);
+                            put_expected[y * w + x] = clip_u8((value + 128) >> 8);
+                            prep_expected[y * w + x] = ((value + 8) >> 4) as i16 - 8192;
+                        }
+                        current_my += dy;
+                        row += current_my >> 10;
+                        current_my &= 0x3ff;
+                    }
+                    let mut put_got = vec![0xa5; DST_STRIDE * H];
+                    let mut prep_got = vec![0xa5a5u16 as i16; w * H];
+                    // SAFETY: source has the original three-pixel/row 8-tap padding.
+                    unsafe {
+                        put_bilin_scaled_8bpc_ssse3_inner(
+                            put_got.as_mut_ptr(),
+                            DST_STRIDE as isize,
+                            src.as_ptr().add(src_base),
+                            SRC_STRIDE as isize,
+                            w,
+                            H,
+                            mx,
+                            my,
+                            dx,
+                            dy,
+                        );
+                        prep_bilin_scaled_8bpc_ssse3_inner(
+                            prep_got.as_mut_ptr(),
+                            src.as_ptr().add(src_base),
+                            SRC_STRIDE as isize,
+                            w,
+                            H,
+                            mx,
+                            my,
+                            dx,
+                            dy,
+                        );
+                    }
+                    for y in 0..H {
+                        assert_eq!(&put_got[y * DST_STRIDE..][..w], &put_expected[y * w..][..w]);
+                    }
+                    assert_eq!(prep_got, prep_expected);
                 }
             }
         }
@@ -15149,7 +15553,7 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
                 Smooth8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
                 SmoothSharp8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
-                Bilinear => mc_scaled::Fn::new(sse2::put_bilin_scaled_8bpc_sse2),
+                Bilinear => mc_scaled::Fn::new(put_scaled_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
             self.mct_scaled = enum_map!(Filter2d => mct_scaled::Fn; match key {
                 Regular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
@@ -15161,16 +15565,8 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
                 Smooth8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
                 SmoothSharp8Tap => mct_scaled::Fn::new(sse2::prep_8tap_scaled_8bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
-                Bilinear => mct_scaled::Fn::new(sse2::prep_bilin_scaled_8bpc_sse2),
+                Bilinear => mct_scaled::Fn::new(prep_scaled_c_erased::<BD, { Filter2d::Bilinear as usize }>),
             });
-            self.mc_scaled = self.mc_scaled.with_index(
-                Filter2d::Bilinear as usize,
-                mc_scaled::Fn::new(sse2::put_bilin_scaled_8bpc_sse2),
-            );
-            self.mct_scaled = self.mct_scaled.with_index(
-                Filter2d::Bilinear as usize,
-                mct_scaled::Fn::new(sse2::prep_bilin_scaled_8bpc_sse2),
-            );
             self.warp8x8 = warp8x8::Fn::new(sse2::warp_affine_8x8_8bpc_sse2);
             self.warp8x8t = warp8x8t::Fn::new(sse2::warp_affine_8x8t_8bpc_sse2);
             self.emu_edge = emu_edge::Fn::new(sse2::emu_edge_8bpc_sse2);
@@ -15200,6 +15596,14 @@ impl Rav1dMCDSPContext {
                 SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_8bpc_ssse3::<{ Filter2d::SmoothSharp8Tap as usize }>),
                 Bilinear => mct::Fn::new(sse2::prep_bilin_8bpc_ssse3),
             });
+            self.mc_scaled = self.mc_scaled.with_index(
+                Filter2d::Bilinear as usize,
+                mc_scaled::Fn::new(sse2::put_bilin_scaled_8bpc_ssse3),
+            );
+            self.mct_scaled = self.mct_scaled.with_index(
+                Filter2d::Bilinear as usize,
+                mct_scaled::Fn::new(sse2::prep_bilin_scaled_8bpc_ssse3),
+            );
             self.avg = avg::Fn::new(sse2::avg_8bpc_ssse3);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_8bpc_ssse3);
             self.mask = mask::Fn::new(sse2::mask_8bpc_ssse3);
