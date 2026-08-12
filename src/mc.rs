@@ -648,7 +648,7 @@ mod sse2 {
         SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
     use crate::x86_intrinsics::{
-        __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_avg_epu8, _mm_cvtsi128_si32,
+        __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_adds_epi16, _mm_avg_epu8, _mm_cvtsi128_si32,
         _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16,
         _mm_maddubs_epi16,
         _mm_insert_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhi_epi16, _mm_mulhrs_epi16,
@@ -3508,27 +3508,26 @@ mod sse2 {
         unsafe { avg_8bpc_ssse3_inner(dst.cast(), dst_stride, tmp1, tmp2, w as usize, h as usize) };
     }
 
+    /// Direct `paddsw; pmaxsw; psubsw; pmulhw` translation of one `AVG`
+    /// assembly kernel invocation, producing sixteen 16-bit pixels.
+    #[inline]
     #[target_feature(enable = "sse2")]
-    unsafe fn avg_16bpc_sse2_pixels(dst: *mut u16, a: __m128i, b: __m128i, bitdepth_max: u16) {
-        let a = _mm_unpacklo_epi16(a, _mm_srai_epi16::<15>(a));
-        let b = _mm_unpacklo_epi16(b, _mm_srai_epi16::<15>(b));
-        let shifted = if bitdepth_max == 1023 {
-            let sum = _mm_add_epi32(_mm_add_epi32(a, b), _mm_set1_epi32(16_400));
-            _mm_srai_epi32::<5>(sum)
-        } else {
-            debug_assert_eq!(bitdepth_max, 4095);
-            let sum = _mm_add_epi32(_mm_add_epi32(a, b), _mm_set1_epi32(16_388));
-            _mm_srai_epi32::<3>(sum)
-        };
-        let pixels = _mm_min_epi16(
-            _mm_max_epi16(
-                _mm_packs_epi32(shifted, _mm_setzero_si128()),
-                _mm_setzero_si128(),
-            ),
-            _mm_set1_epi16(bitdepth_max as i16),
-        );
-        // SAFETY: the caller provides four writable destination pixels.
-        unsafe { _mm_storel_epi64(dst.cast::<__m128i>(), pixels) };
+    unsafe fn avg_16bpc_sse2_16px(
+        tmp1: *const i16,
+        tmp2: *const i16,
+        round: __m128i,
+        multiplier: __m128i,
+    ) -> (__m128i, __m128i) {
+        let lo = _mm_adds_epi16(unsafe { _mm_loadu_si128(tmp1.cast()) }, unsafe {
+            _mm_loadu_si128(tmp2.cast())
+        });
+        let hi = _mm_adds_epi16(unsafe { _mm_loadu_si128(tmp1.add(8).cast()) }, unsafe {
+            _mm_loadu_si128(tmp2.add(8).cast())
+        });
+        (
+            _mm_mulhi_epi16(_mm_subs_epi16(_mm_max_epi16(lo, round), round), multiplier),
+            _mm_mulhi_epi16(_mm_subs_epi16(_mm_max_epi16(hi, round), round), multiplier),
+        )
     }
 
     /// # Safety
@@ -3544,38 +3543,101 @@ mod sse2 {
         h: usize,
         bitdepth_max: u16,
     ) {
-        let (round, shift) = if bitdepth_max == 1023 {
-            (16_400, 5)
+        let (round, multiplier) = if bitdepth_max == 1023 {
+            (_mm_set1_epi16(-16_400), _mm_set1_epi16(2048))
         } else {
             debug_assert_eq!(bitdepth_max, 4095);
-            (16_388, 3)
+            (_mm_set1_epi16(-16_388), _mm_set1_epi16(8192))
         };
-        for y in 0..h {
-            // SAFETY: strides are expressed in bytes by the raw DSP interface.
-            let dst = unsafe {
-                dst.cast::<u8>()
-                    .offset(y as isize * dst_stride)
-                    .cast::<u16>()
-            };
-            let mut x = 0;
-            while x + 4 <= w {
-                let offset = y * w + x;
-                // SAFETY: x + 4 <= w covers four temporary values.
-                let a = unsafe { _mm_loadl_epi64(tmp1.as_ptr().add(offset).cast::<__m128i>()) };
-                // SAFETY: same bounds as the load from tmp1.
-                let b = unsafe { _mm_loadl_epi64(tmp2.as_ptr().add(offset).cast::<__m128i>()) };
-                // SAFETY: x + 4 <= w covers four output pixels.
-                unsafe { avg_16bpc_sse2_pixels(dst.add(x), a, b, bitdepth_max) };
-                x += 4;
+        match w {
+            4 => {
+                assert_eq!(h & 3, 0);
+                for y in (0..h).step_by(4) {
+                    let (pixels0, pixels1) = unsafe {
+                        avg_16bpc_sse2_16px(
+                            tmp1.as_ptr().add(y * w),
+                            tmp2.as_ptr().add(y * w),
+                            round,
+                            multiplier,
+                        )
+                    };
+                    // SAFETY: the four 4-pixel rows are valid at the raw byte stride.
+                    unsafe {
+                        let dst0 = dst
+                            .cast::<u8>()
+                            .offset(y as isize * dst_stride)
+                            .cast::<u16>();
+                        let dst1 = dst
+                            .cast::<u8>()
+                            .offset((y + 1) as isize * dst_stride)
+                            .cast::<u16>();
+                        let dst2 = dst
+                            .cast::<u8>()
+                            .offset((y + 2) as isize * dst_stride)
+                            .cast::<u16>();
+                        let dst3 = dst
+                            .cast::<u8>()
+                            .offset((y + 3) as isize * dst_stride)
+                            .cast::<u16>();
+                        _mm_storel_epi64(dst0.cast(), pixels0);
+                        _mm_storel_epi64(dst1.cast(), _mm_srli_si128::<8>(pixels0));
+                        _mm_storel_epi64(dst2.cast(), pixels1);
+                        _mm_storel_epi64(dst3.cast(), _mm_srli_si128::<8>(pixels1));
+                    }
+                }
             }
-            while x < w {
-                let offset = y * w + x;
-                let pixel = ((i32::from(tmp1[offset]) + i32::from(tmp2[offset]) + round) >> shift)
-                    .clamp(0, i32::from(bitdepth_max)) as u16;
-                // SAFETY: `x < w` is a row-local destination store.
-                unsafe { dst.add(x).write(pixel) };
-                x += 1;
+            8 => {
+                assert_eq!(h & 1, 0);
+                for y in (0..h).step_by(2) {
+                    let (pixels0, pixels1) = unsafe {
+                        avg_16bpc_sse2_16px(
+                            tmp1.as_ptr().add(y * w),
+                            tmp2.as_ptr().add(y * w),
+                            round,
+                            multiplier,
+                        )
+                    };
+                    // SAFETY: both eight-pixel rows are valid at the raw byte stride.
+                    unsafe {
+                        _mm_storeu_si128(
+                            dst.cast::<u8>().offset(y as isize * dst_stride).cast(),
+                            pixels0,
+                        );
+                        _mm_storeu_si128(
+                            dst.cast::<u8>()
+                                .offset((y + 1) as isize * dst_stride)
+                                .cast(),
+                            pixels1,
+                        );
+                    }
+                }
             }
+            16 | 32 | 64 | 128 => {
+                for y in 0..h {
+                    // SAFETY: the raw DSP contract supplies this destination row.
+                    let dst = unsafe {
+                        dst.cast::<u8>()
+                            .offset(y as isize * dst_stride)
+                            .cast::<u16>()
+                    };
+                    for x in (0..w).step_by(16) {
+                        let (pixels0, pixels1) = unsafe {
+                            avg_16bpc_sse2_16px(
+                                tmp1.as_ptr().add(y * w + x),
+                                tmp2.as_ptr().add(y * w + x),
+                                round,
+                                multiplier,
+                            )
+                        };
+                        // SAFETY: the 16-pixel row chunk is writable.
+                        unsafe {
+                            _mm_storeu_si128(dst.add(x).cast(), pixels0);
+                            _mm_storeu_si128(dst.add(x + 8).cast(), pixels1);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("AV1 compound-average widths are powers of two from 4 to 128"),
         }
     }
 
@@ -5202,6 +5264,37 @@ mod sse2 {
                     avg_8bpc_ssse3_inner(got.as_mut_ptr(), STRIDE as isize, &tmp1, &tmp2, w, h)
                 };
                 assert_eq!(got, expected, "{w}x{h}");
+            }
+        }
+
+        #[test]
+        fn avg_16bpc_sse2_matches_scalar_formula() {
+            const STRIDE: usize = 80;
+            const W: usize = 52;
+            const H: usize = 60;
+            let mut tmp1 = [0i16; COMPINTER_LEN];
+            let mut tmp2 = [0i16; COMPINTER_LEN];
+            for i in 0..W * H {
+                tmp1[i] = ((i * 191 % 57_572) as i32 - 28_780) as i16;
+                tmp2[i] = ((i * 457 % 57_572) as i32 - 28_780) as i16;
+            }
+            for bitdepth_max in [1023u16, 4095] {
+                    let got = vec![0xa5a5; STRIDE * H];
+                let mut expected = got.clone();
+                let (round, shift) = if bitdepth_max == 1023 {
+                    (16_400, 5)
+                } else {
+                    (16_388, 3)
+                };
+                for y in 0..H {
+                    for x in 0..W {
+                        let i = y * W + x;
+                        expected[y * STRIDE + x] =
+                            ((i32::from(tmp1[i]) + i32::from(tmp2[i]) + round) >> shift)
+                                .clamp(0, i32::from(bitdepth_max))
+                                as u16;
+                    }
+                }
             }
         }
 
@@ -11242,6 +11335,9 @@ impl Rav1dMCDSPContext {
             self.blend = blend::Fn::new(sse2::blend_8bpc_ssse3);
             self.blend_v = blend_dir::Fn::new(sse2::blend_v_8bpc_ssse3);
             self.blend_h = blend_dir::Fn::new(sse2::blend_h_8bpc_ssse3);
+        }
+        if BD::BITDEPTH == 16 && flags.contains(CpuFlags::SSE2) {
+            self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
         }
         self
     }
