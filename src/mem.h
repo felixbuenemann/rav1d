@@ -39,8 +39,8 @@
 #include "src/thread.h"
 
 typedef struct Dav1dMemPoolBuffer {
-    void *data;
     struct Dav1dMemPoolBuffer *next;
+    size_t size;
 } Dav1dMemPoolBuffer;
 
 typedef struct Dav1dMemPool {
@@ -50,8 +50,8 @@ typedef struct Dav1dMemPool {
     int end;
 } Dav1dMemPool;
 
-void dav1d_mem_pool_push(Dav1dMemPool *pool, Dav1dMemPoolBuffer *buf);
-Dav1dMemPoolBuffer *dav1d_mem_pool_pop(Dav1dMemPool *pool, size_t size);
+void dav1d_mem_pool_push(Dav1dMemPool *pool, void *ptr);
+void *dav1d_mem_pool_pop(Dav1dMemPool *pool, size_t size);
 int dav1d_mem_pool_init(Dav1dMemPool **pool);
 void dav1d_mem_pool_end(Dav1dMemPool *pool);
 
