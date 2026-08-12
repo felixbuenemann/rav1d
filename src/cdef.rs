@@ -530,14 +530,16 @@ fn cdef_find_dir_from_partial_sums(
 mod sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32,
-        _mm_cmpgt_epi32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_load_si128, _mm_loadl_epi64,
-        _mm_madd_epi16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
-        _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi16, _mm_setr_epi16,
-        _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shuffle_epi8,
-        _mm_shufflelo_epi16, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_si128, _mm_srli_si128,
-        _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi32,
-        _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
-        _mm_unpacklo_epi8,
+        _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cmpeq_epi32, _mm_cvtsi32_si128, _mm_hadd_epi16,
+        _mm_hadd_epi32, _mm_load_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16,
+        _mm_max_epi16, _mm_min_epi16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16,
+        _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi16,
+        _mm_set1_epi32, _mm_setr_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
+        _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_si128,
+        _mm_sra_epi16, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_si128,
+        _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16,
+        _mm_unpackhi_epi32, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
+        _mm_unpacklo_epi64, _mm_unpacklo_epi8, _mm_xor_si128,
     };
 
     use super::*;
@@ -550,6 +552,185 @@ mod sse2 {
         let high = _mm_mulhi_epu16(value, factors);
         let low = _mm_mullo_epi16(value, factors);
         _mm_add_epi32(low, _mm_slli_epi32::<16>(high))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn constrain_4_sse2(
+        px: __m128i,
+        neighbor: __m128i,
+        threshold: c_int,
+        shift: c_int,
+    ) -> __m128i {
+        let diff = _mm_sub_epi16(neighbor, px);
+        let sign = _mm_srai_epi16::<15>(diff);
+        let abs = _mm_sub_epi16(_mm_xor_si128(diff, sign), sign);
+        let limit = _mm_max_epi16(
+            _mm_sub_epi16(
+                _mm_set1_epi16(threshold as i16),
+                _mm_sra_epi16(abs, _mm_cvtsi32_si128(shift)),
+            ),
+            _mm_setzero_si128(),
+        );
+        let constrained = _mm_min_epi16(abs, limit);
+        _mm_sub_epi16(_mm_xor_si128(constrained, sign), sign)
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn widen_4_sse2(values: __m128i) -> __m128i {
+        _mm_unpacklo_epi16(values, _mm_srai_epi16::<15>(values))
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn mul_small_4_sse2(values: __m128i, multiplier: c_int) -> __m128i {
+        match multiplier {
+            1 => values,
+            2 => _mm_add_epi32(values, values),
+            3 => _mm_add_epi32(_mm_add_epi32(values, values), values),
+            4 => {
+                let doubled = _mm_add_epi32(values, values);
+                _mm_add_epi32(doubled, doubled)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn min_unsigned_4_sse2(current: __m128i, candidate: __m128i) -> __m128i {
+        // The padding sentinel is `i16::MIN`. The scalar implementation compares its
+        // minimum as an unsigned value, thereby excluding that sentinel from the clamp.
+        let sentinel = _mm_cmpgt_epi16(_mm_setzero_si128(), candidate);
+        let candidate = _mm_or_si128(
+            _mm_andnot_si128(sentinel, candidate),
+            _mm_and_si128(sentinel, _mm_set1_epi16(i16::MAX)),
+        );
+        _mm_min_epi16(current, candidate)
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cdef::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn cdef_filter_4x4_16bpc_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        left: *const [LeftPixelRow2px<DynPixel>; 8],
+        _top_ptr: *const DynPixel,
+        _bottom_ptr: *const DynPixel,
+        pri_strength: c_int,
+        sec_strength: c_int,
+        dir: c_int,
+        damping: c_int,
+        edges: CdefEdgeFlags,
+        bitdepth_max: c_int,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+        top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
+        bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
+    ) {
+        debug_assert!(matches!(BD::BPC, BPC::BPC16));
+        // SAFETY: Was passed through `cdef::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: Reverse of cast in `cdef::Fn::call`.
+        let left = unsafe { &*left.cast::<[LeftPixelRow2px<BD::Pixel>; 8]>() };
+        // SAFETY: Was passed through `cdef::Fn::call`.
+        let top = unsafe { FFISafe::from_with_offset(top) };
+        // SAFETY: Was passed through `cdef::Fn::call`.
+        let bottom = unsafe { FFISafe::from_with_offset(bottom) };
+        let bd = BD::from_c(bitdepth_max);
+        let mut tmp = [0i16; TMP_STRIDE * TMP_STRIDE];
+        padding::<BD>(
+            &mut tmp,
+            dst,
+            left,
+            top,
+            bottom.map(|bottom| *bottom),
+            4,
+            4,
+            edges,
+        );
+
+        let dirs = &DAV1D_CDEF_DIRECTIONS[dir as usize..];
+        let tmp_offset = 2 * TMP_STRIDE + 2;
+        for y in 0..4 {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            // SAFETY: A 4x4 CDEF row has four writable/readable 16-bit pixels.
+            let px = unsafe { _mm_loadl_epi64(row.cast::<__m128i>()) };
+            let mut sum = _mm_setzero_si128();
+            let mut min = px;
+            let mut max = px;
+            let load_neighbor = |offset: isize| unsafe {
+                _mm_loadl_epi64(
+                    tmp.as_ptr()
+                        .add((y * TMP_STRIDE + tmp_offset).wrapping_add_signed(offset))
+                        .cast::<__m128i>(),
+                )
+            };
+            let mut add_constrained =
+                |neighbor: __m128i, strength: c_int, shift: c_int, tap: c_int| {
+                    let constrained = unsafe { constrain_4_sse2(px, neighbor, strength, shift) };
+                    let constrained = unsafe { widen_4_sse2(constrained) };
+                    sum = _mm_add_epi32(sum, unsafe { mul_small_4_sse2(constrained, tap) });
+                };
+
+            if pri_strength != 0 {
+                let bitdepth_min_8 = bd.bitdepth() - 8;
+                let pri_tap = 4 - (pri_strength >> bitdepth_min_8 & 1);
+                let pri_shift = cmp::max(0, damping - pri_strength.ilog2() as c_int);
+                for k in 0..2 {
+                    let tap = if k == 0 { pri_tap } else { pri_tap & 3 | 2 };
+                    let off = dirs[2][k] as isize;
+                    let p0 = load_neighbor(off);
+                    let p1 = load_neighbor(-off);
+                    add_constrained(p0, pri_strength, pri_shift, tap);
+                    add_constrained(p1, pri_strength, pri_shift, tap);
+                    if sec_strength != 0 {
+                        min = unsafe { min_unsigned_4_sse2(min, p0) };
+                        min = unsafe { min_unsigned_4_sse2(min, p1) };
+                        max = _mm_max_epi16(max, _mm_max_epi16(p0, p1));
+                        let sec_tap = 2 - k as c_int;
+                        for off in [dirs[4][k], -dirs[4][k], dirs[0][k], -dirs[0][k]] {
+                            let neighbor = load_neighbor(off as isize);
+                            add_constrained(
+                                neighbor,
+                                sec_strength,
+                                damping - sec_strength.ilog2() as c_int,
+                                sec_tap,
+                            );
+                            min = unsafe { min_unsigned_4_sse2(min, neighbor) };
+                            max = _mm_max_epi16(max, neighbor);
+                        }
+                    }
+                }
+            } else {
+                let sec_shift = damping - sec_strength.ilog2() as c_int;
+                for k in 0..2 {
+                    let sec_tap = 2 - k as c_int;
+                    for off in [dirs[4][k], -dirs[4][k], dirs[0][k], -dirs[0][k]] {
+                        add_constrained(
+                            load_neighbor(off as isize),
+                            sec_strength,
+                            sec_shift,
+                            sec_tap,
+                        );
+                    }
+                }
+            }
+
+            let sign = _mm_cmpgt_epi32(_mm_setzero_si128(), sum);
+            let delta = _mm_srai_epi32::<4>(_mm_sub_epi32(
+                _mm_add_epi32(sum, _mm_set1_epi32(8)),
+                _mm_and_si128(sign, _mm_set1_epi32(1)),
+            ));
+            let mut output = _mm_packs_epi32(
+                _mm_add_epi32(unsafe { widen_4_sse2(px) }, delta),
+                _mm_setzero_si128(),
+            );
+            if pri_strength != 0 && sec_strength != 0 {
+                output = _mm_min_epi16(_mm_max_epi16(output, min), max);
+            }
+            // SAFETY: A 4x4 CDEF row has four writable 16-bit pixels.
+            unsafe { _mm_storel_epi64(row.cast::<__m128i>(), output) };
+        }
     }
 
     /// # Safety
@@ -822,6 +1003,69 @@ mod sse2 {
         *variance = (selected >> 10) as c_uint;
         (byte_index >> 1) as c_int
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn constrain_4_sse2_matches_scalar() {
+            let pixels = [0i16, 15, 511, 4095];
+            let neighbors = [63i16, 3, 448, 0];
+
+            for &(strength, shift) in &[(1, 0), (3, 1), (8, 2), (15, 3)] {
+                // SAFETY: Both arrays have the four 16-bit values loaded and stored below.
+                let actual = unsafe {
+                    let pixels = _mm_loadl_epi64(pixels.as_ptr().cast::<__m128i>());
+                    let neighbors = _mm_loadl_epi64(neighbors.as_ptr().cast::<__m128i>());
+                    let constrained = constrain_4_sse2(pixels, neighbors, strength, shift);
+                    let mut result = [0i16; 4];
+                    _mm_storel_epi64(result.as_mut_ptr().cast::<__m128i>(), constrained);
+                    result
+                };
+                let expected = std::array::from_fn(|lane| {
+                    constrain((neighbors[lane] - pixels[lane]).into(), strength, shift) as i16
+                });
+                assert_eq!(actual, expected, "strength={strength}, shift={shift}");
+            }
+        }
+
+        #[test]
+        fn mul_small_4_sse2_matches_scalar() {
+            let values = [-12i32, -1, 7, 123];
+
+            for multiplier in 1..=4 {
+                // SAFETY: `values` and `actual` each contain exactly four i32 lanes.
+                let actual = unsafe {
+                    let values = _mm_loadu_si128(values.as_ptr().cast::<__m128i>());
+                    let result = mul_small_4_sse2(values, multiplier);
+                    let mut actual = [0i32; 4];
+                    _mm_storeu_si128(actual.as_mut_ptr().cast::<__m128i>(), result);
+                    actual
+                };
+                assert_eq!(actual, values.map(|value| value * multiplier));
+            }
+        }
+
+        #[test]
+        fn min_unsigned_4_sse2_ignores_padding_sentinel() {
+            let pixels = [0i16, 15, 511, 4095];
+            let neighbors = [i16::MIN, 3, 448, 0];
+            // SAFETY: Both arrays have the four 16-bit values loaded and stored below.
+            let actual = unsafe {
+                let pixels = _mm_loadl_epi64(pixels.as_ptr().cast::<__m128i>());
+                let neighbors = _mm_loadl_epi64(neighbors.as_ptr().cast::<__m128i>());
+                let result = min_unsigned_4_sse2(pixels, neighbors);
+                let mut actual = [0i16; 4];
+                _mm_storel_epi64(actual.as_mut_ptr().cast::<__m128i>(), result);
+                actual
+            };
+            let expected = std::array::from_fn(|lane| {
+                cmp::min(neighbors[lane] as c_uint, pixels[lane] as c_uint) as i16
+            });
+            assert_eq!(actual, expected);
+        }
+    }
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
@@ -1074,6 +1318,9 @@ impl Rav1dCdefDSPContext {
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSSE3) {
             self.dir = cdef_dir::Fn::new(sse2::cdef_find_dir_ssse3_erased::<BD>);
+        }
+        if flags.contains(CpuFlags::SSE2) && matches!(BD::BPC, BPC::BPC16) {
+            self.fb[2] = cdef::Fn::new(sse2::cdef_filter_4x4_16bpc_sse2_erased::<BD>);
         }
         self
     }
