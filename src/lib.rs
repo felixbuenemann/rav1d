@@ -213,7 +213,7 @@ fn init_internal() {
     rav1d_init_cpu();
 }
 
-const DAV1D_VERSION: &CStr = c"966d63c1";
+const DAV1D_VERSION: &CStr = c"54706fc6";
 const RAV1D_VERSION: &str = match DAV1D_VERSION.to_str() {
     Ok(version) => version,
     Err(_) => unreachable!(),

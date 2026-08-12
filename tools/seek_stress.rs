@@ -251,12 +251,12 @@ unsafe fn main_0(argc: c_int, argv: *const *mut c_char) -> c_int {
     let mut shift: c_uint;
     let mut current_block: u64;
     let version: *const c_char = dav1d_version();
-    if libc::strcmp(version, b"966d63c1\0" as *const u8 as *const c_char) != 0 {
+    if libc::strcmp(version, b"54706fc6\0" as *const u8 as *const c_char) != 0 {
         libc::fprintf(
             stderr(),
             b"Version mismatch (library: %s, executable: %s)\n\0" as *const u8 as *const c_char,
             version,
-            b"966d63c1\0" as *const u8 as *const c_char,
+            b"54706fc6\0" as *const u8 as *const c_char,
         );
         return 1 as c_int;
     }
