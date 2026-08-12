@@ -4440,41 +4440,6 @@ mod sse2 {
         _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weights)
     }
 
-    #[target_feature(enable = "sse2")]
-    unsafe fn bilin_h_mid_16bpc_sse2(dst: *mut i16, src: *const u16, w: usize, mx: i16, ib: u8) {
-        let mut x = 0;
-        while x + 2 <= w {
-            // SAFETY: x + 2 <= w covers each two-pixel input group.
-            let a = unsafe { load_2_u16_sse2(src.add(x)) };
-            // SAFETY: x + 2 <= w covers pixels x + 1 through x + 2.
-            let b = unsafe { load_2_u16_sse2(src.add(x + 1)) };
-            let sum = unsafe { bilin_sum_2_sse2(a, b, mx) };
-            let mid = match ib {
-                4 => sum,
-                2 => _mm_srai_epi32::<2>(_mm_add_epi32(sum, _mm_set1_epi32(2))),
-                _ => unreachable!(),
-            };
-            let values = _mm_packs_epi32(mid, _mm_setzero_si128());
-            // SAFETY: x + 2 <= w covers two intermediate values.
-            unsafe { _mm_storel_epi64(dst.add(x).cast::<__m128i>(), values) };
-            x += 2;
-        }
-        while x < w {
-            // SAFETY: x < w and x + 1 is provided by the bilinear MC source contract.
-            let a = i32::from(unsafe { src.add(x).read() });
-            let b = i32::from(unsafe { src.add(x + 1).read() });
-            let sum = 16 * a + i32::from(mx) * (b - a);
-            let value = match ib {
-                4 => sum,
-                2 => (sum + 2) >> 2,
-                _ => unreachable!(),
-            };
-            // SAFETY: x < w is a row-local store.
-            unsafe { dst.add(x).write(value as i16) };
-            x += 1;
-        }
-    }
-
     #[inline]
     #[target_feature(enable = "ssse3")]
     unsafe fn bilin_weight_16bpc_ssse3(fraction: i16) -> __m128i {
@@ -4715,6 +4680,225 @@ mod sse2 {
             put_bilin_16bpc_ssse3_inner(
                 dst.cast(), dst_stride, src.cast(), src_stride, w as usize, h as usize,
                 mx as i16, my as i16, bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_copy_16bpc_ssse3(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        bitdepth_max: u16,
+    ) {
+        // Direct `pmullw prep_mul; psubw pw_8192` translation.
+        let multiplier = _mm_set1_epi16(if bitdepth_max == 1023 { 16 } else { 4 });
+        let offset = _mm_set1_epi16(8192);
+        for y in 0..h {
+            let src = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+            let dst = unsafe { tmp.add(y * w) };
+            for x in (0..w).step_by(8) {
+                let width = (w - x).min(8);
+                let pixels = unsafe { load_bilin_16bpc_ssse3(src.add(x), width) };
+                let values = _mm_sub_epi16(_mm_mullo_epi16(pixels, multiplier), offset);
+                unsafe { store_bilin_16bpc_ssse3(dst.add(x).cast(), width, values) };
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_h_16bpc_ssse3_pixels(
+        left: __m128i,
+        right: __m128i,
+        left_weight: __m128i,
+        right_weight: __m128i,
+        offset: __m128i,
+    ) -> __m128i {
+        // Direct `pmullw; pmullw; psubw pw_32766; paddw; psraw 2` translation.
+        let left = _mm_sub_epi16(_mm_mullo_epi16(left, left_weight), offset);
+        _mm_srai_epi16::<2>(_mm_add_epi16(left, _mm_mullo_epi16(right, right_weight)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_h_16bpc_ssse3_row(
+        dst: *mut i16,
+        src: *const u16,
+        w: usize,
+        left_weight: __m128i,
+        right_weight: __m128i,
+        offset: __m128i,
+    ) {
+        for x in (0..w).step_by(8) {
+            let width = (w - x).min(8);
+            let values = unsafe {
+                prep_bilin_h_16bpc_ssse3_pixels(
+                    load_bilin_16bpc_ssse3(src.add(x), width),
+                    load_bilin_16bpc_ssse3(src.add(x + 1), width),
+                    left_weight,
+                    right_weight,
+                    offset,
+                )
+            };
+            unsafe { store_bilin_16bpc_ssse3(dst.add(x).cast(), width, values) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_v_16bpc_ssse3_pixels(
+        top: __m128i,
+        bottom: __m128i,
+        top_weight: __m128i,
+        bottom_weight: __m128i,
+        offset: __m128i,
+    ) -> __m128i {
+        // Direct `pmullw; pmullw; psubw pw_32766; paddw; psraw 2` translation.
+        let top = _mm_sub_epi16(_mm_mullo_epi16(top, top_weight), offset);
+        _mm_srai_epi16::<2>(_mm_add_epi16(top, _mm_mullo_epi16(bottom, bottom_weight)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn prep_bilin_hv_16bpc_ssse3_pixels(
+        top: __m128i,
+        bottom: __m128i,
+        my: __m128i,
+    ) -> __m128i {
+        // Direct `psubw; pmulhrsw; paddw` translation.
+        _mm_add_epi16(top, _mm_mulhrs_epi16(_mm_sub_epi16(bottom, top), my))
+    }
+
+    /// # Safety
+    ///
+    /// Direct SSSE3 translation of `prep_bilin_16bpc` in `mc16_sse.asm`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn prep_bilin_16bpc_ssse3_inner(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+        bitdepth_max: u16,
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        assert!(h <= 128 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        let paired_rows = match (mx == 0, my == 0, w) {
+            (true, true, 4 | 8) | (false, true, 4 | 8) | (true, false, _) | (false, false, _) => true,
+            (true, true, 16) => true,
+            _ => false,
+        };
+        if paired_rows {
+            assert_eq!(h & 1, 0);
+        }
+        if matches!((mx == 0, my == 0, w), (true, true, 4 | 8)) {
+            assert_eq!(h & 3, 0);
+        }
+
+        if mx == 0 && my == 0 {
+            unsafe { prep_bilin_copy_16bpc_ssse3(tmp, src, src_stride, w, h, bitdepth_max) };
+            return;
+        }
+
+        let mut right_weight = unsafe { bilin_weight_16bpc_ssse3(if mx != 0 { mx } else { my }) };
+        let mut left_weight = _mm_sub_epi16(_mm_set1_epi16(16), right_weight);
+        if bitdepth_max == 1023 {
+            left_weight = _mm_slli_epi16::<2>(left_weight);
+            right_weight = _mm_slli_epi16::<2>(right_weight);
+        }
+        let offset = _mm_set1_epi16(32766);
+
+        if my == 0 {
+            for y in 0..h {
+                let src_row = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                unsafe {
+                    prep_bilin_h_16bpc_ssse3_row(
+                        tmp.add(y * w), src_row, w, left_weight, right_weight, offset,
+                    )
+                };
+            }
+            return;
+        }
+
+        if mx == 0 {
+            for y in 0..h {
+                let top = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let bottom = unsafe { top.cast::<u8>().offset(src_stride).cast::<u16>() };
+                let dst = unsafe { tmp.add(y * w) };
+                for x in (0..w).step_by(8) {
+                    let width = (w - x).min(8);
+                    let values = unsafe {
+                        prep_bilin_v_16bpc_ssse3_pixels(
+                            load_bilin_16bpc_ssse3(top.add(x), width),
+                            load_bilin_16bpc_ssse3(bottom.add(x), width),
+                            left_weight,
+                            right_weight,
+                            offset,
+                        )
+                    };
+                    unsafe { store_bilin_16bpc_ssse3(dst.add(x).cast(), width, values) };
+                }
+            }
+            return;
+        }
+
+        let my = unsafe { bilin_weight_16bpc_ssse3(my << 11) };
+        for y in 0..h {
+            let top = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+            let bottom = unsafe { top.cast::<u8>().offset(src_stride).cast::<u16>() };
+            let dst = unsafe { tmp.add(y * w) };
+            for x in (0..w).step_by(8) {
+                let width = (w - x).min(8);
+                let top = unsafe {
+                    prep_bilin_h_16bpc_ssse3_pixels(
+                        load_bilin_16bpc_ssse3(top.add(x), width),
+                        load_bilin_16bpc_ssse3(top.add(x + 1), width),
+                        left_weight, right_weight, offset,
+                    )
+                };
+                let bottom = unsafe {
+                    prep_bilin_h_16bpc_ssse3_pixels(
+                        load_bilin_16bpc_ssse3(bottom.add(x), width),
+                        load_bilin_16bpc_ssse3(bottom.add(x + 1), width),
+                        left_weight, right_weight, offset,
+                    )
+                };
+                let values = unsafe { prep_bilin_hv_16bpc_ssse3_pixels(top, bottom, my) };
+                unsafe { store_bilin_16bpc_ssse3(dst.add(x).cast(), width, values) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Has the 16-bit prepared-bilinear DSP raw-pointer contract.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn prep_bilin_16bpc_ssse3(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        unsafe {
+            prep_bilin_16bpc_ssse3_inner(
+                tmp, src.cast(), src_stride, w as usize, h as usize, mx as i16, my as i16,
+                bitdepth_max as u16,
             )
         };
     }
@@ -7544,6 +7728,76 @@ mod sse2 {
                             put_bilin_16bpc_ssse3_inner(
                                 got.as_mut_ptr(),
                                 (DST_STRIDE * size_of::<u16>()) as isize,
+                                src.as_ptr(),
+                                (SRC_STRIDE * size_of::<u16>()) as isize,
+                                w,
+                                H,
+                                mx,
+                                my,
+                                bitdepth_max,
+                            )
+                        };
+                        assert_eq!(
+                            got, expected,
+                            "{w}x{H}, bitdepth_max={bitdepth_max}, mx={mx}, my={my}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prep_bilin_16bpc_ssse3_matches_scalar_formula() {
+            const SRC_STRIDE: usize = 160;
+            const H: usize = 8;
+            for w in [4, 8, 16, 32, 64, 128] {
+                for bitdepth_max in [1023u16, 4095] {
+                    let src = (0..SRC_STRIDE * (H + 1))
+                        .map(|i| (i * 977 % (usize::from(bitdepth_max) + 1)) as u16)
+                        .collect::<Vec<_>>();
+                    let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+                    for (mx, my) in [(0i16, 0i16), (5, 0), (0, 11), (5, 11)] {
+                        let mut got = vec![0xa5a5u16 as i16; w * H];
+                        let mut expected = got.clone();
+                        for y in 0..H {
+                            for x in 0..w {
+                                let a = i32::from(src[y * SRC_STRIDE + x]);
+                                let b = i32::from(src[y * SRC_STRIDE + x + 1]);
+                                let c = i32::from(src[(y + 1) * SRC_STRIDE + x]);
+                                let d = i32::from(src[(y + 1) * SRC_STRIDE + x + 1]);
+                                let value = if mx != 0 && my != 0 {
+                                    let top = 16 * a + i32::from(mx) * (b - a);
+                                    let bottom = 16 * c + i32::from(mx) * (d - c);
+                                    let (top, bottom) = if ib == 4 {
+                                        (top, bottom)
+                                    } else {
+                                        ((top + 2) >> 2, (bottom + 2) >> 2)
+                                    };
+                                    (16 * top + i32::from(my) * (bottom - top) + 8) >> 4
+                                } else if mx != 0 {
+                                    let sum = 16 * a + i32::from(mx) * (b - a);
+                                    if ib == 4 {
+                                        sum
+                                    } else {
+                                        (sum + 2) >> 2
+                                    }
+                                } else if my != 0 {
+                                    let sum = 16 * a + i32::from(my) * (c - a);
+                                    if ib == 4 {
+                                        sum
+                                    } else {
+                                        (sum + 2) >> 2
+                                    }
+                                } else {
+                                    a << ib
+                                };
+                                expected[y * w + x] = value as i16 - 8192;
+                            }
+                        }
+                        // SAFETY: test rows provide the bilinear source and temporary contracts.
+                        unsafe {
+                            prep_bilin_16bpc_ssse3_inner(
+                                got.as_mut_ptr(),
                                 src.as_ptr(),
                                 (SRC_STRIDE * size_of::<u16>()) as isize,
                                 w,
@@ -13936,7 +14190,9 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothRegular8Tap as usize }>),
                 Smooth8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::Smooth8Tap as usize }>),
                 SmoothSharp8Tap => mct::Fn::new(sse2::prep_8tap_16bpc_sse2::<{ Filter2d::SmoothSharp8Tap as usize }>),
-                Bilinear => mct::Fn::new(sse2::prep_bilin_16bpc_sse2),
+                // `prep_bilin_16bpc` is an SSSE3 implementation; retain the generic
+                // fallback until the SSSE3 block below selects its exact port.
+                Bilinear => mct::Fn::new(prep_c_erased::<BD, { Filter2d::Bilinear as _ }>),
             });
             self.mc_scaled = enum_map!(Filter2d => mc_scaled::Fn; match key {
                 Regular8Tap => mc_scaled::Fn::new(sse2::put_8tap_scaled_16bpc_sse2::<{ Filter2d::Regular8Tap as usize }>),
@@ -13990,6 +14246,10 @@ impl Rav1dMCDSPContext {
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(sse2::put_bilin_16bpc_ssse3),
             );
+            self.mct = self.mct.with_index(
+                Filter2d::Bilinear as usize,
+                mct::Fn::new(sse2::prep_bilin_16bpc_ssse3),
+            );
         }
         if flags.contains(CpuFlags::SSE2) {
             self.resize = resize::Fn::new(sse2::resize_sse2_erased::<BD>);
@@ -14004,6 +14264,10 @@ impl Rav1dMCDSPContext {
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(sse2::put_bilin_16bpc_sse2),
+            );
+            self.mct = self.mct.with_index(
+                Filter2d::Bilinear as usize,
+                mct::Fn::new(sse2::prep_bilin_16bpc_sse2),
             );
             self.avg = avg::Fn::new(sse2::avg_16bpc_sse2);
             self.w_avg = w_avg::Fn::new(sse2::w_avg_16bpc_sse2);
