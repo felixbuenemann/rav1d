@@ -563,8 +563,8 @@ mod sse2 {
         _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64,
         _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16, _mm_maddubs_epi16,
         _mm_maskmoveu_si128, _mm_max_epi16, _mm_min_epi16, _mm_mulhi_epu16, _mm_or_si128,
-        _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16,
-        _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
+        _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi8,
+        _mm_set_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
         _mm_slli_epi16, _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64,
         _mm_storeu_si128,
@@ -1120,6 +1120,37 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn filter_intra_4_sse2(filter: &[i8], pixels: [i32; 7]) -> __m128i {
+        const FILTER_INDICES: [usize; 7] = [0, 1, 16, 17, 32, 33, 48];
+        let mut sum = _mm_setzero_si128();
+        for (index, pixel) in pixels.into_iter().enumerate() {
+            let offset = FILTER_INDICES[index];
+            let taps = _mm_set_epi16(
+                0,
+                filter[offset + 3 * FLT_INCR] as i16,
+                0,
+                filter[offset + 2 * FLT_INCR] as i16,
+                0,
+                filter[offset + FLT_INCR] as i16,
+                0,
+                filter[offset] as i16,
+            );
+            let pixel = _mm_set_epi16(
+                0,
+                pixel as i16,
+                0,
+                pixel as i16,
+                0,
+                pixel as i16,
+                0,
+                pixel as i16,
+            );
+            sum = _mm_add_epi32(sum, _mm_madd_epi16(taps, pixel));
+        }
+        _mm_srai_epi32::<4>(_mm_add_epi32(sum, _mm_set1_epi32(8)))
+    }
+
     /// # Safety
     ///
     /// Must be called by [`angular_ipred::Fn::call`].
@@ -1442,6 +1473,73 @@ mod sse2 {
                 unsafe { row.add(x).write((value + 256 >> 9).as_::<BD::Pixel>()) };
                 x += 1;
             }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_filter_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft_in: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        filt_idx: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let mut dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let topleft_in = unsafe { reconstruct_topleft::<BD>(topleft_in, topleft_off) };
+        let width = width as usize / 4 * 4;
+        let height = height as usize;
+        let filter = &dav1d_filter_intra_taps[(filt_idx as usize) & 511];
+        let bd = BD::from_c(bitdepth_max);
+        let stride = dst.pixel_stride::<BD>();
+        let mut top = &topleft_in[topleft_off + 1..][..width];
+        let mut top_guard;
+
+        for y in (0..height).step_by(2) {
+            let mut topleft = topleft_in[topleft_off - y];
+            for x in (0..width).step_by(4) {
+                let p0 = topleft;
+                let [p1, p2, p3, p4] = top[x..][..4].try_into().unwrap();
+                let (p5, p6) = if x == 0 {
+                    let left = &topleft_in[topleft_off - y - 2..][..2];
+                    (left[1], left[0])
+                } else {
+                    let left = dst + (x - 1);
+                    // SAFETY: The prior pixels of both rows in this two-row tile are written.
+                    (*left.index::<BD>(), *(left + stride).index::<BD>())
+                };
+                let pixels = [p0, p1, p2, p3, p4, p5, p6].map(|pixel| pixel.as_::<i32>());
+                let mut ptr = dst + x;
+                let mut taps = filter.0.as_slice();
+
+                for _ in 0..2 {
+                    let values = unsafe { filter_intra_4_sse2(taps, pixels) };
+                    let mut values_out = [0i32; 4];
+                    // SAFETY: `values_out` contains four writable 32-bit lanes.
+                    unsafe { _mm_storeu_si128(values_out.as_mut_ptr().cast::<__m128i>(), values) };
+                    let row = &mut *ptr.slice_mut::<BD>(4);
+                    for (dst, value) in row.iter_mut().zip(values_out) {
+                        *dst = bd.iclip_pixel(value);
+                    }
+                    ptr += stride;
+                    taps = &taps[4 * FLT_INCR..];
+                }
+                topleft = p4;
+            }
+            dst += stride;
+            top_guard = dst.slice::<BD>(width);
+            top = &*top_guard;
+            dst += stride;
         }
     }
 
@@ -1970,6 +2068,24 @@ mod sse2 {
                         << 1
                 })
             );
+        }
+
+        #[test]
+        fn filter_intra_4_sse2_matches_scalar_formula() {
+            let pixels = [17i32, 31, 53, 71, 97, 127, 149];
+            for filter in &dav1d_filter_intra_taps {
+                // SAFETY: The helper returns exactly four 32-bit output lanes.
+                let actual = unsafe {
+                    let result = filter_intra_4_sse2(filter.0.as_slice(), pixels);
+                    let mut actual = [0i32; 4];
+                    _mm_storeu_si128(actual.as_mut_ptr().cast::<__m128i>(), result);
+                    actual
+                };
+                let expected = std::array::from_fn(|output| {
+                    (filter_fn(&filter.0.as_slice()[output * FLT_INCR..], pixels) + 8) >> 4
+                });
+                assert_eq!(actual, expected);
+            }
         }
     }
 }
@@ -3665,6 +3781,8 @@ impl Rav1dIntraPredDSPContext {
                 I422 => cfl_ac::Fn::new(sse2::cfl_ac_sse2_erased::<BD, true, false>),
                 I444 => cfl_ac::Fn::new(sse2::cfl_ac_sse2_erased::<BD, false, false>),
             });
+            self.intra_pred[FILTER_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_filter_sse2_erased::<BD>);
         }
         if flags.contains(CpuFlags::SSSE3) {
             self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
