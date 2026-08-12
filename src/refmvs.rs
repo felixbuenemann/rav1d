@@ -1741,6 +1741,67 @@ fn splat_mv_rust<'a>(rr: impl Iterator<Item = &'a mut [RefMvsBlock]>, rmv: &Alig
     }
 }
 
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_load_si128, _mm_shuffle_epi32, _mm_storel_epi64, _mm_storeu_si128,
+        _mm_storeu_si32,
+    };
+    use std::ptr;
+
+    use super::{Align16, RefMvsBlock};
+
+    /// # Safety
+    ///
+    /// Implements the `splat_mv` raw-pointer memory contract.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn splat_mv_sse2(
+        rr: *mut *mut RefMvsBlock,
+        rmv: &Align16<RefMvsBlock>,
+        bx4: i32,
+        bw4: i32,
+        bh4: i32,
+    ) {
+        assert!(bx4 >= 0 && bh4 >= 0);
+        assert!(matches!(bw4, 1 | 2 | 4 | 8 | 16 | 32));
+        let bx4 = bx4 as usize;
+        let bw4 = bw4 as usize;
+        let bh4 = bh4 as usize;
+        let src = unsafe { _mm_load_si128(ptr::from_ref(&rmv.0).cast()) };
+        let pattern0 = _mm_shuffle_epi32::<0x24>(src);
+        let pattern1 = _mm_shuffle_epi32::<0x49>(src);
+        let pattern2 = _mm_shuffle_epi32::<0x92>(src);
+        for y in 0..bh4 {
+            // SAFETY: the `splat_mv` caller provides `bh4` row pointers.
+            let row = unsafe { rr.add(y).read() };
+            if row.is_null() {
+                continue;
+            }
+            // SAFETY: each non-null row starts `bx4` elements before a `bw4`-element writable range.
+            let row = unsafe { row.add(bx4) };
+            let dst = row.cast::<u8>();
+            match bw4 {
+                1 => unsafe {
+                    _mm_storel_epi64(dst.cast(), pattern0);
+                    _mm_storeu_si32(dst.add(8).cast(), pattern2);
+                },
+                2 => unsafe {
+                    _mm_storeu_si128(dst.cast(), pattern0);
+                    _mm_storel_epi64(dst.add(16).cast(), pattern1);
+                },
+                _ => for x in (0..bw4).step_by(4) {
+                    let dst = unsafe { dst.add(x * size_of::<RefMvsBlock>()) };
+                    unsafe {
+                        _mm_storeu_si128(dst.cast(), pattern0);
+                        _mm_storeu_si128(dst.add(16).cast(), pattern1);
+                        _mm_storeu_si128(dst.add(32).cast(), pattern2);
+                    };
+                },
+            }
+        }
+    }
+}
+
 impl Rav1dRefmvsDSPContext {
     pub const fn default() -> Self {
         Self {
@@ -1791,6 +1852,15 @@ impl Rav1dRefmvsDSPContext {
         self
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    const fn init_rust_simd_x86_64(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::SSE2) {
+            self.splat_mv = splat_mv::Fn::new(sse2::splat_mv_sse2);
+        }
+        self
+    }
+
     #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
     #[inline(always)]
     const fn init_arm(mut self, flags: CpuFlags) -> Self {
@@ -1815,12 +1885,23 @@ impl Rav1dRefmvsDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return self.init_x86(flags);
+                let context = self.init_x86(flags);
+                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                {
+                    return context.init_rust_simd_x86_64(flags);
+                }
+                #[allow(unreachable_code)]
+                return context;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 return self.init_arm(flags);
             }
+        }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        {
+            return self.init_rust_simd_x86_64(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
