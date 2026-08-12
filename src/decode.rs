@@ -1196,17 +1196,19 @@ fn decode_b(
 
                 if frame_type.is_inter_or_switch() {
                     let ri = t.rt.r[(t.b.y as usize & 31) + 5 + bh4 as usize - 1] + t.b.x as usize;
+                    let ref1 = inter.r#ref[0] + 1;
+                    let mv1 = inter.nd.one_d.mv[0];
                     let r = &mut *f.rf.r.index_mut(ri..ri + bw4 as usize);
                     for block in r {
-                        block.r#ref.r#ref[0] = inter.r#ref[0] + 1;
-                        block.mv.mv[0] = inter.nd.one_d.mv[0];
+                        block.r#ref.r#ref[0] = ref1;
+                        block.mv.mv[0] = mv1;
                         block.bs = bs;
                     }
                     let rr = &t.rt.r[(t.b.y as usize & 31) + 5..][..bh4 as usize - 1];
                     for r in rr {
                         let block = &mut f.rf.r.index_mut(r + t.b.x as usize + bw4 as usize - 1);
-                        block.r#ref.r#ref[0] = inter.r#ref[0] + 1;
-                        block.mv.mv[0] = inter.nd.one_d.mv[0];
+                        block.r#ref.r#ref[0] = ref1;
+                        block.mv.mv[0] = mv1;
                         block.bs = bs;
                     }
                 }
