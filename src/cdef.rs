@@ -17,7 +17,10 @@ use crate::ffi_safe::FFISafe;
 use crate::include::common::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 use crate::include::common::bitdepth::bpc_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(
+    any(feature = "asm", feature = "rust_simd"),
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 use crate::include::common::bitdepth::BPC;
 use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::include::common::intops::{apply_sign, iclip};
@@ -465,6 +468,15 @@ fn cdef_find_dir_rust<BD: BitDepth>(
         }
     }
 
+    cdef_find_dir_from_partial_sums(partial_sum_hv, partial_sum_diag, partial_sum_alt, variance)
+}
+
+fn cdef_find_dir_from_partial_sums(
+    partial_sum_hv: [[c_int; 8]; 2],
+    partial_sum_diag: [[c_int; 15]; 2],
+    partial_sum_alt: [[c_int; 11]; 4],
+    variance: &mut c_uint,
+) -> c_int {
     let mut cost = [0; 8];
     for n in 0..8 {
         cost[2] += (partial_sum_hv[0][n] * partial_sum_hv[0][n]) as c_uint;
@@ -511,6 +523,305 @@ fn cdef_find_dir_rust<BD: BitDepth>(
 
     *variance = (best_cost - cost[best_dir ^ 4]) >> 10;
     best_dir as c_int
+}
+
+#[deny(unsafe_op_in_unsafe_fn)]
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32,
+        _mm_cmpgt_epi32, _mm_hadd_epi16, _mm_hadd_epi32, _mm_load_si128, _mm_loadl_epi64,
+        _mm_madd_epi16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128,
+        _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi16, _mm_setr_epi16,
+        _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shuffle_epi8,
+        _mm_shufflelo_epi16, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_si128, _mm_srli_si128,
+        _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi32,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+        _mm_unpacklo_epi8,
+    };
+
+    use super::*;
+
+    // `MULLD` in cdef_sse.asm's SSSE3 implementation: the duplicated 16-bit
+    // factors turn `pmulhuw; pmullw; pslld 16; paddd` into four packed i32
+    // multiplications without requiring SSE4.1's `pmulld`.
+    #[target_feature(enable = "ssse3")]
+    unsafe fn mulld_ssse3(value: __m128i, factors: __m128i) -> __m128i {
+        let high = _mm_mulhi_epu16(value, factors);
+        let low = _mm_mullo_epi16(value, factors);
+        _mm_add_epi32(low, _mm_slli_epi32::<16>(high))
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cdef_dir::Fn::call`]. This is a direct register
+    /// translation of `CDEF_DIR` for the SSSE3 target in cdef_sse.asm.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn cdef_find_dir_ssse3_erased<BD: BitDepth>(
+        _img_ptr: *const DynPixel,
+        _stride: ptrdiff_t,
+        variance: &mut c_uint,
+        bitdepth_max: c_int,
+        img: FFISafeRav1dPictureDataComponentOffset,
+    ) -> c_int {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef_dir::Fn::call`.
+        let img = unsafe { FFISafe::from_with_offset(img) };
+        let row = |y: isize| (img + (y * img.pixel_stride::<BD>())).as_ptr::<BD>();
+        let zero = _mm_setzero_si128();
+
+        // The source preparation is exactly the 8-bit `movq`/`movhps` path,
+        // or the high-bit-depth `pmulhuw`/`packuswb` path which joins it at
+        // `.main` in cdef16_sse.asm.
+        let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7, mut m9) =
+            if matches!(BD::BPC, BPC::BPC8) {
+                let r01 = _mm_unpacklo_epi64(
+                    unsafe { _mm_loadl_epi64(row(0).cast::<__m128i>()) },
+                    unsafe { _mm_loadl_epi64(row(1).cast::<__m128i>()) },
+                );
+                let r23 = _mm_unpacklo_epi64(
+                    unsafe { _mm_loadl_epi64(row(2).cast::<__m128i>()) },
+                    unsafe { _mm_loadl_epi64(row(3).cast::<__m128i>()) },
+                );
+                let r45 = _mm_unpacklo_epi64(
+                    unsafe { _mm_loadl_epi64(row(4).cast::<__m128i>()) },
+                    unsafe { _mm_loadl_epi64(row(5).cast::<__m128i>()) },
+                );
+                let r67 = _mm_unpacklo_epi64(
+                    unsafe { _mm_loadl_epi64(row(6).cast::<__m128i>()) },
+                    unsafe { _mm_loadl_epi64(row(7).cast::<__m128i>()) },
+                );
+                let s01 = _mm_packs_epi32(_mm_sad_epu8(r01, zero), _mm_sad_epu8(r23, zero));
+                let s45 = _mm_packs_epi32(_mm_sad_epu8(r45, zero), _mm_sad_epu8(r67, zero));
+                (
+                    _mm_unpacklo_epi8(r01, zero),
+                    _mm_unpackhi_epi8(r01, zero),
+                    _mm_unpacklo_epi8(r23, zero),
+                    _mm_unpackhi_epi8(r23, zero),
+                    _mm_unpacklo_epi8(r45, zero),
+                    _mm_unpackhi_epi8(r45, zero),
+                    _mm_unpacklo_epi8(r67, zero),
+                    _mm_unpackhi_epi8(r67, zero),
+                    _mm_packs_epi32(s01, s45),
+                )
+            } else {
+                let scale = _mm_set1_epi16(if bitdepth_max >> 11 == 0 { 0x4000 } else { 0x1000 });
+                let r0 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(0).cast()) }, scale);
+                let r1 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(1).cast()) }, scale);
+                let r2 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(2).cast()) }, scale);
+                let r3 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(3).cast()) }, scale);
+                let r4 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(4).cast()) }, scale);
+                let r5 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(5).cast()) }, scale);
+                let r6 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(6).cast()) }, scale);
+                let r7 = _mm_mulhi_epu16(unsafe { _mm_load_si128(row(7).cast()) }, scale);
+                let s01 = _mm_packs_epi32(
+                    _mm_sad_epu8(_mm_packus_epi16(r0, r1), zero),
+                    _mm_sad_epu8(_mm_packus_epi16(r2, r3), zero),
+                );
+                let s45 = _mm_packs_epi32(
+                    _mm_sad_epu8(_mm_packus_epi16(r4, r5), zero),
+                    _mm_sad_epu8(_mm_packus_epi16(r6, r7), zero),
+                );
+                (r0, r1, r2, r3, r4, r5, r6, r7, _mm_packs_epi32(s01, s45))
+            };
+
+        let center = _mm_set1_epi16(128);
+        m0 = _mm_sub_epi16(m0, center);
+        m1 = _mm_sub_epi16(m1, center);
+        m2 = _mm_sub_epi16(m2, center);
+        m3 = _mm_sub_epi16(m3, center);
+        m4 = _mm_sub_epi16(m4, center);
+        m5 = _mm_sub_epi16(m5, center);
+        m6 = _mm_sub_epi16(m6, center);
+        m7 = _mm_sub_epi16(m7, center);
+        m9 = _mm_sub_epi16(m9, _mm_slli_epi16::<3>(center));
+        let mut m11: __m128i;
+        let mut m12: __m128i;
+        let mut m13: __m128i;
+        let mut m14: __m128i;
+        let mut m15: __m128i;
+
+        let mut m8 = _mm_add_epi16(m0, m1);
+        let mut m10 = _mm_add_epi16(m2, m3);
+        m8 = _mm_add_epi16(m8, m4);
+        m10 = _mm_add_epi16(m10, m5);
+        m8 = _mm_add_epi16(m8, m6);
+        m10 = _mm_add_epi16(m10, m7);
+        m8 = _mm_add_epi16(m8, m10);
+        m8 = _mm_madd_epi16(m8, m8);
+        m9 = _mm_madd_epi16(m9, m9);
+        m9 = _mm_hadd_epi32(m9, m8);
+        std::mem::swap(&mut m8, &mut m9);
+        m8 = unsafe { mulld_ssse3(m8, _mm_setr_epi16(105, 105, 105, 105, 105, 105, 105, 105)) };
+
+        m9 = _mm_add_epi16(_mm_slli_si128::<2>(m1), m0);
+        m10 = _mm_add_epi16(_mm_srli_si128::<14>(m1), _mm_srli_si128::<12>(m2));
+        m11 = _mm_add_epi16(_mm_slli_si128::<4>(m2), _mm_slli_si128::<6>(m3));
+        m10 = _mm_add_epi16(m10, _mm_srli_si128::<10>(m3));
+        m9 = _mm_add_epi16(m9, m11);
+        m11 = _mm_slli_si128::<8>(m4);
+        m12 = _mm_srli_si128::<8>(m4);
+        m13 = _mm_slli_si128::<10>(m5);
+        m14 = _mm_srli_si128::<6>(m5);
+        m9 = _mm_add_epi16(m9, m11);
+        m10 = _mm_add_epi16(m10, m12);
+        m9 = _mm_add_epi16(m9, m13);
+        m10 = _mm_add_epi16(m10, m14);
+        m11 = _mm_slli_si128::<12>(m6);
+        m12 = _mm_srli_si128::<4>(m6);
+        m13 = _mm_slli_si128::<14>(m7);
+        m14 = _mm_srli_si128::<2>(m7);
+        m9 = _mm_add_epi16(m9, m11);
+        m10 = _mm_add_epi16(m10, m12);
+        m9 = _mm_add_epi16(m9, m13);
+        m10 = _mm_add_epi16(m10, m14);
+        m10 = _mm_shuffle_epi8(m10, _mm_setr_epi8(12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15));
+        m11 = _mm_madd_epi16(_mm_unpackhi_epi16(m9, m10), _mm_unpackhi_epi16(m9, m10));
+        m9 = _mm_madd_epi16(_mm_unpacklo_epi16(m9, m10), _mm_unpacklo_epi16(m9, m10));
+        m11 = unsafe { mulld_ssse3(m11, _mm_setr_epi16(168, 168, 140, 140, 120, 120, 105, 105)) };
+        m9 = unsafe { mulld_ssse3(m9, _mm_setr_epi16(840, 840, 420, 420, 280, 280, 210, 210)) };
+        m9 = _mm_add_epi32(m9, m11);
+
+        m10 = _mm_add_epi16(_mm_slli_si128::<14>(m0), _mm_slli_si128::<12>(m1));
+        m11 = _mm_add_epi16(_mm_srli_si128::<2>(m0), _mm_srli_si128::<4>(m1));
+        m10 = _mm_add_epi16(m10, _mm_slli_si128::<10>(m2));
+        m11 = _mm_add_epi16(m11, _mm_srli_si128::<6>(m2));
+        m12 = _mm_slli_si128::<8>(m3);
+        m13 = _mm_srli_si128::<8>(m3);
+        m14 = _mm_slli_si128::<6>(m4);
+        m15 = _mm_srli_si128::<10>(m4);
+        m10 = _mm_add_epi16(m10, m12);
+        m11 = _mm_add_epi16(m11, m13);
+        m10 = _mm_add_epi16(m10, m14);
+        m11 = _mm_add_epi16(m11, m15);
+        m12 = _mm_slli_si128::<4>(m5);
+        m13 = _mm_srli_si128::<12>(m5);
+        m14 = _mm_slli_si128::<2>(m6);
+        m15 = _mm_srli_si128::<14>(m6);
+        m10 = _mm_add_epi16(m10, m12);
+        m11 = _mm_add_epi16(m11, m13);
+        m10 = _mm_add_epi16(m10, m14);
+        m11 = _mm_add_epi16(m11, m15);
+        m10 = _mm_add_epi16(m10, m7);
+        m11 = _mm_shuffle_epi8(m11, _mm_setr_epi8(12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15));
+        m12 = _mm_madd_epi16(_mm_unpackhi_epi16(m10, m11), _mm_unpackhi_epi16(m10, m11));
+        m10 = _mm_madd_epi16(_mm_unpacklo_epi16(m10, m11), _mm_unpacklo_epi16(m10, m11));
+        m12 = unsafe { mulld_ssse3(m12, _mm_setr_epi16(168, 168, 140, 140, 120, 120, 105, 105)) };
+        m10 = unsafe { mulld_ssse3(m10, _mm_setr_epi16(840, 840, 420, 420, 280, 280, 210, 210)) };
+        m10 = _mm_add_epi32(m10, m12);
+        m9 = _mm_hadd_epi32(m9, m10);
+
+        m10 = _mm_add_epi16(m0, m1);
+        m11 = _mm_add_epi16(m2, m3);
+        m12 = _mm_add_epi16(m4, m5);
+        m13 = _mm_add_epi16(m6, m7);
+        m0 = _mm_hadd_epi16(m0, m4);
+        m1 = _mm_hadd_epi16(m1, m5);
+        m2 = _mm_hadd_epi16(m2, m6);
+        m3 = _mm_hadd_epi16(m3, m7);
+
+        m4 = _mm_slli_si128::<2>(m11);
+        m5 = _mm_srli_si128::<14>(m11);
+        m6 = _mm_slli_si128::<4>(m12);
+        m7 = _mm_srli_si128::<12>(m12);
+        m14 = _mm_slli_si128::<6>(m13);
+        m15 = _mm_srli_si128::<10>(m13);
+        m4 = _mm_add_epi16(m4, m10);
+        m5 = _mm_add_epi16(m5, m7);
+        m4 = _mm_add_epi16(m4, m6);
+        m5 = _mm_add_epi16(m5, m15);
+        m4 = _mm_add_epi16(m4, m14);
+        m6 = _mm_shufflelo_epi16::<0xc6>(m7);
+        m5 = _mm_madd_epi16(_mm_unpackhi_epi16(m4, m5), _mm_unpackhi_epi16(m4, m5));
+        m4 = _mm_madd_epi16(_mm_unpacklo_epi16(m4, m6), _mm_unpacklo_epi16(m4, m6));
+        m5 = unsafe { mulld_ssse3(m5, _mm_setr_epi16(105, 105, 105, 105, 105, 105, 105, 105)) };
+        m4 = unsafe { mulld_ssse3(m4, _mm_setr_epi16(420, 420, 210, 210, 140, 140, 105, 105)) };
+        m4 = _mm_add_epi32(m4, m5);
+
+        m5 = _mm_add_epi16(_mm_slli_si128::<6>(m10), _mm_slli_si128::<4>(m11));
+        m6 = _mm_add_epi16(_mm_srli_si128::<10>(m10), _mm_srli_si128::<12>(m11));
+        m5 = _mm_add_epi16(m5, _mm_slli_si128::<2>(m12));
+        m6 = _mm_add_epi16(m6, _mm_srli_si128::<14>(m12));
+        m5 = _mm_add_epi16(m5, m13);
+        m7 = _mm_shufflelo_epi16::<0xc6>(m6);
+        m6 = _mm_madd_epi16(_mm_unpackhi_epi16(m5, m6), _mm_unpackhi_epi16(m5, m6));
+        m5 = _mm_madd_epi16(_mm_unpacklo_epi16(m5, m7), _mm_unpacklo_epi16(m5, m7));
+        m6 = unsafe { mulld_ssse3(m6, _mm_setr_epi16(105, 105, 105, 105, 105, 105, 105, 105)) };
+        m5 = unsafe { mulld_ssse3(m5, _mm_setr_epi16(420, 420, 210, 210, 140, 140, 105, 105)) };
+        m5 = _mm_add_epi32(m5, m6);
+
+        m6 = _mm_add_epi16(_mm_slli_si128::<2>(m1), m0);
+        m7 = _mm_add_epi16(_mm_srli_si128::<14>(m1), _mm_srli_si128::<12>(m2));
+        m10 = _mm_add_epi16(_mm_slli_si128::<4>(m2), _mm_slli_si128::<6>(m3));
+        m7 = _mm_add_epi16(m7, _mm_srli_si128::<10>(m3));
+        m6 = _mm_add_epi16(m6, m10);
+        m10 = _mm_shufflelo_epi16::<0xc6>(m7);
+        m7 = _mm_madd_epi16(_mm_unpackhi_epi16(m6, m7), _mm_unpackhi_epi16(m6, m7));
+        m6 = _mm_madd_epi16(_mm_unpacklo_epi16(m6, m10), _mm_unpacklo_epi16(m6, m10));
+        m7 = unsafe { mulld_ssse3(m7, _mm_setr_epi16(105, 105, 105, 105, 105, 105, 105, 105)) };
+        m6 = unsafe { mulld_ssse3(m6, _mm_setr_epi16(420, 420, 210, 210, 140, 140, 105, 105)) };
+        m6 = _mm_add_epi32(m6, m7);
+
+        m0 = _mm_shuffle_epi32::<0x4e>(m0);
+        m1 = _mm_shuffle_epi32::<0x4e>(m1);
+        m2 = _mm_shuffle_epi32::<0x4e>(m2);
+        m3 = _mm_shuffle_epi32::<0x4e>(m3);
+        m10 = _mm_add_epi16(_mm_slli_si128::<6>(m0), _mm_slli_si128::<4>(m1));
+        m11 = _mm_add_epi16(_mm_srli_si128::<10>(m0), _mm_srli_si128::<12>(m1));
+        m12 = _mm_slli_si128::<2>(m2);
+        m14 = _mm_srli_si128::<14>(m2);
+        m10 = _mm_add_epi16(m10, m12);
+        m11 = _mm_add_epi16(m11, m14);
+        m10 = _mm_add_epi16(m10, m3);
+        m12 = _mm_shufflelo_epi16::<0xc6>(m11);
+        m11 = _mm_madd_epi16(_mm_unpackhi_epi16(m10, m11), _mm_unpackhi_epi16(m10, m11));
+        m10 = _mm_madd_epi16(_mm_unpacklo_epi16(m10, m12), _mm_unpacklo_epi16(m10, m12));
+        m11 = unsafe { mulld_ssse3(m11, _mm_setr_epi16(105, 105, 105, 105, 105, 105, 105, 105)) };
+        m10 = unsafe { mulld_ssse3(m10, _mm_setr_epi16(420, 420, 210, 210, 140, 140, 105, 105)) };
+        m10 = _mm_add_epi32(m10, m11);
+
+        m9 = _mm_hadd_epi32(m9, m8);
+        m6 = _mm_hadd_epi32(m6, m10);
+        m5 = _mm_hadd_epi32(m5, m4);
+        m6 = _mm_hadd_epi32(m6, m5);
+        // `q3120` names the source-lane order in x86inc, which encodes as
+        // `[0, 2, 1, 3]` in Rust's `_mm_shuffle_epi32` immediate.
+        m4 = _mm_shuffle_epi32::<0xd8>(m9);
+
+        let mask = _mm_cmpgt_epi32(m9, m6);
+        m9 = _mm_or_si128(_mm_and_si128(mask, m9), _mm_andnot_si128(mask, m6));
+        m1 = _mm_shuffle_epi32::<0x4e>(m9);
+        let mask = _mm_cmpgt_epi32(m9, m1);
+        m9 = _mm_or_si128(_mm_and_si128(mask, m9), _mm_andnot_si128(mask, m1));
+        m1 = _mm_shuffle_epi32::<0xb1>(m9);
+        let mask = _mm_cmpgt_epi32(m9, m1);
+        m0 = _mm_or_si128(_mm_and_si128(mask, m9), _mm_andnot_si128(mask, m1));
+
+        m1 = _mm_unpackhi_epi32(m4, m6);
+        m4 = _mm_unpacklo_epi32(m4, m6);
+        m2 = _mm_sub_epi32(m0, m1);
+        m3 = _mm_sub_epi32(m0, m4);
+        let best0 = _mm_cmpeq_epi32(m1, m0);
+        let best1 = _mm_cmpeq_epi32(m4, m0);
+        let best = _mm_packs_epi32(best1, best0);
+        let byte_index = _mm_movemask_epi8(best).trailing_zeros() as usize;
+        let mut differences = [0i32; 8];
+        unsafe {
+            _mm_storeu_si128(differences.as_mut_ptr().cast(), m2);
+            _mm_storeu_si128(differences.as_mut_ptr().add(4).cast(), m3);
+        }
+        // This mirrors `mova [tmp]; mov [tmp + rax * 2]` in the asm: each
+        // duplicated mask bit addresses the selected signed i32 difference.
+        let selected = unsafe {
+            differences
+                .as_ptr()
+                .cast::<u8>()
+                .add(byte_index * 2)
+                .cast::<i32>()
+                .read_unaligned()
+        };
+        *variance = (selected >> 10) as c_uint;
+        (byte_index >> 1) as c_int
+    }
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
@@ -758,19 +1069,35 @@ impl Rav1dCdefDSPContext {
         self
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::SSSE3) {
+            self.dir = cdef_dir::Fn::new(sse2::cdef_find_dir_ssse3_erased::<BD>);
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return self.init_x86::<BD>(flags);
+                let context = self.init_x86::<BD>(flags);
+                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                return context.init_rust_simd_x86_64::<BD>(flags);
+                #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
+                return context;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 return self.init_arm::<BD>(flags);
             }
         }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        return self.init_rust_simd_x86_64::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
         {
