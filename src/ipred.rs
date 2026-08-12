@@ -562,12 +562,12 @@ mod sse2 {
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
         _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64,
         _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16, _mm_maddubs_epi16,
-        _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16,
-        _mm_set1_epi16,
+        _mm_maskmoveu_si128, _mm_max_epi16, _mm_min_epi16, _mm_mulhi_epu16, _mm_or_si128,
+        _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16,
         _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
         _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128,
-        _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
+        _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
         _mm_unpacklo_epi8, _mm_xor_si128,
     };
 
@@ -932,6 +932,71 @@ mod sse2 {
         _mm_packs_epi32(_mm_srai_epi32::<9>(values), _mm_setzero_si128())
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn cfl_pred_4_sse2(ac: __m128i, alpha: i16, dc: i16, bitdepth_max: i16) -> __m128i {
+        let ac = _mm_unpacklo_epi16(ac, _mm_setzero_si128());
+        let alpha = _mm_unpacklo_epi16(_mm_set1_epi16(alpha), _mm_setzero_si128());
+        let diff = _mm_madd_epi16(ac, alpha);
+        let sign = _mm_srai_epi32::<31>(diff);
+        let magnitude = _mm_sub_epi32(_mm_xor_si128(diff, sign), sign);
+        let magnitude = _mm_srai_epi32::<6>(_mm_add_epi32(magnitude, _mm_set1_epi32(32)));
+        let diff = _mm_sub_epi32(_mm_xor_si128(magnitude, sign), sign);
+        let values = _mm_packs_epi32(
+            _mm_add_epi32(diff, _mm_set1_epi32(dc as i32)),
+            _mm_setzero_si128(),
+        );
+        _mm_min_epi16(
+            _mm_max_epi16(values, _mm_setzero_si128()),
+            _mm_set1_epi16(bitdepth_max),
+        )
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn cfl_pred_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        width: c_int,
+        height: c_int,
+        dc: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bd: BD,
+    ) {
+        let width = width as usize;
+        let height = height as usize;
+        let alpha = alpha as i16;
+        let dc = dc as i16;
+        let bitdepth_max = bd.bitdepth_max().as_::<i16>();
+        for y in 0..height {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            let mut x = 0;
+            while x + 4 <= width {
+                // SAFETY: The CFL scratch buffer and destination each contain four pixels.
+                let ac =
+                    unsafe { _mm_loadl_epi64(ac.as_ptr().add(y * width + x).cast::<__m128i>()) };
+                let values = unsafe { cfl_pred_4_sse2(ac, alpha, dc, bitdepth_max) };
+                if matches!(BD::BPC, BPC::BPC8) {
+                    let values = _mm_packus_epi16(values, _mm_setzero_si128());
+                    // SAFETY: This four-pixel group is within the destination row.
+                    unsafe {
+                        std::ptr::write_unaligned(row.add(x).cast(), _mm_cvtsi128_si32(values))
+                    };
+                } else {
+                    // SAFETY: This four-pixel group is within the destination row.
+                    unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), values) };
+                }
+                x += 4;
+            }
+            while x < width {
+                let diff = alpha as c_int * ac[y * width + x] as c_int;
+                let value = dc as c_int + apply_sign(diff.abs() + 32 >> 6, diff);
+                // SAFETY: `x < width` is a row-local destination store.
+                unsafe { row.add(x).write(bd.iclip_pixel(value)) };
+                x += 1;
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// Must be called by [`angular_ipred::Fn::call`].
@@ -1255,6 +1320,57 @@ mod sse2 {
                 x += 1;
             }
         }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_pred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_cfl_sse2_erased<BD: BitDepth, const DC_GEN: u8>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        tl_ptr: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dc_gen = DcGen::from_repr(DC_GEN).unwrap();
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cfl_pred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `cfl_pred::Fn::call` derives this pointer from `topleft_off`.
+        let tl = unsafe { reconstruct_topleft::<BD>(tl_ptr, topleft_off) };
+        let bd = BD::from_c(bitdepth_max);
+        let dc = dc_gen.call::<BD>(tl, topleft_off, width, height) as c_int;
+        // SAFETY: The dispatch checks SSE2 before calling this implementation.
+        unsafe { cfl_pred_sse2(dst, width, height, dc, ac, alpha, bd) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_pred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_cfl_128_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        _tl_ptr: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bitdepth_max: c_int,
+        _topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cfl_pred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let bd = BD::from_c(bitdepth_max);
+        let dc = bd.bitdepth_max().as_::<c_int>() + 1 >> 1;
+        // SAFETY: The dispatch checks SSE2 before calling this implementation.
+        unsafe { cfl_pred_sse2(dst, width, height, dc, ac, alpha, bd) };
     }
 
     /// # Safety
@@ -1637,6 +1753,32 @@ mod sse2 {
                         >> 9) as i16
                 });
                 assert_eq!(got, expected, "bottom={bottom}, left={left}, right={right}");
+            }
+        }
+
+        #[test]
+        fn cfl_pred_4_sse2_matches_scalar_formula() {
+            let ac = [-4095i16, -127, 511, 4095];
+            for &(alpha, dc, bitdepth_max) in
+                &[(-16i16, 128i16, 255i16), (-7, 511, 1023), (16, 2048, 4095)]
+            {
+                // SAFETY: Both arrays contain exactly four 16-bit lanes.
+                let got = unsafe {
+                    let ac = _mm_loadl_epi64(ac.as_ptr().cast::<__m128i>());
+                    let values = cfl_pred_4_sse2(ac, alpha, dc, bitdepth_max);
+                    let mut got = [0i16; 4];
+                    _mm_storel_epi64(got.as_mut_ptr().cast::<__m128i>(), values);
+                    got
+                };
+                let expected = ac.map(|ac| {
+                    let diff = i32::from(alpha) * i32::from(ac);
+                    (i32::from(dc) + apply_sign((diff.abs() + 32) >> 6, diff))
+                        .clamp(0, i32::from(bitdepth_max)) as i16
+                });
+                assert_eq!(
+                    got, expected,
+                    "alpha={alpha}, dc={dc}, bitdepth_max={bitdepth_max}"
+                );
             }
         }
     }
@@ -3320,6 +3462,14 @@ impl Rav1dIntraPredDSPContext {
                 angular_ipred::Fn::new(sse2::ipred_smooth_h_sse2_erased::<BD>);
             self.intra_pred[SMOOTH_PRED as usize] =
                 angular_ipred::Fn::new(sse2::ipred_smooth_sse2_erased::<BD>);
+            self.cfl_pred[DC_PRED as usize] =
+                cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::TopLeft as u8 }>);
+            self.cfl_pred[DC_128_PRED as usize] =
+                cfl_pred::Fn::new(sse2::ipred_cfl_128_sse2_erased::<BD>);
+            self.cfl_pred[TOP_DC_PRED as usize] =
+                cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::Top as u8 }>);
+            self.cfl_pred[LEFT_DC_PRED as usize] =
+                cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::Left as u8 }>);
         }
         if flags.contains(CpuFlags::SSSE3) {
             self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
