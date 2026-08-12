@@ -924,9 +924,11 @@ mod sse2 {
 #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
 mod neon {
     use std::arch::aarch64::{
-        vaddq_s16, vaddq_s32, vdupq_n_s16, vdupq_n_s32, vld1_u16, vld1_u8, vmaxq_s16, vmaxq_s32,
-        vminq_s16, vminq_s32, vmovl_u16, vmovl_u8, vqmovun_s16, vqmovun_s32, vreinterpretq_s16_u16,
-        vreinterpretq_s32_u32, vst1_u16, vst1_u8,
+        int32x4_t, vaddq_s16, vaddq_s32, vcombine_s32, vdupq_laneq_s32, vdupq_n_s16, vdupq_n_s32,
+        vget_high_s32, vget_low_s32, vgetq_lane_s32, vld1_u16, vld1_u8, vld1q_s32, vmaxq_s16,
+        vmaxq_s32, vminq_s16, vminq_s32, vmovl_u16, vmovl_u8, vqmovun_s16, vqmovun_s32,
+        vreinterpretq_s16_u16, vreinterpretq_s32_u32, vsetq_lane_s32, vshrq_n_s32, vst1_u16,
+        vst1_u8, vst1q_s32, vsubq_s32, vtrnq_s32,
     };
 
     use super::*;
@@ -1117,6 +1119,80 @@ mod neon {
         unsafe { add_dc_16bpc_neon::<W, H>(dst, dc, bitdepth_max) };
     }
 
+    #[target_feature(enable = "neon")]
+    unsafe fn wht4_neon(values: int32x4_t) -> int32x4_t {
+        let in0 = vdupq_laneq_s32::<0>(values);
+        let in1 = vdupq_laneq_s32::<1>(values);
+        let in2 = vdupq_laneq_s32::<2>(values);
+        let in3 = vdupq_laneq_s32::<3>(values);
+        let t0 = vaddq_s32(in0, in1);
+        let t2 = vsubq_s32(in2, in3);
+        let t4 = vshrq_n_s32::<1>(vsubq_s32(t0, t2));
+        let t3 = vsubq_s32(t4, in3);
+        let t1 = vsubq_s32(t4, in1);
+        let mut out = vsetq_lane_s32::<0>(vgetq_lane_s32::<0>(vsubq_s32(t0, t3)), values);
+        out = vsetq_lane_s32::<1>(vgetq_lane_s32::<0>(t3), out);
+        out = vsetq_lane_s32::<2>(vgetq_lane_s32::<0>(t1), out);
+        vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(vaddq_s32(t2, t1)), out)
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn transpose_4x4_neon(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
+        let ab = vtrnq_s32(rows[0], rows[1]);
+        let cd = vtrnq_s32(rows[2], rows[3]);
+        [
+            vcombine_s32(vget_low_s32(ab.0), vget_low_s32(cd.0)),
+            vcombine_s32(vget_low_s32(ab.1), vget_low_s32(cd.1)),
+            vcombine_s32(vget_high_s32(ab.0), vget_high_s32(cd.0)),
+            vcombine_s32(vget_high_s32(ab.1), vget_high_s32(cd.1)),
+        ]
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_wht_wht_4x4_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let coeff = &mut coeff[..16];
+        let bd = BD::from_c(bitdepth_max);
+
+        let rows: [[i32; 4]; 4] =
+            core::array::from_fn(|y| core::array::from_fn(|x| coeff[y + x * 4].as_::<i32>() >> 2));
+        // SAFETY: Every input row contains exactly four i32 lanes.
+        let rows = unsafe { rows.map(|row| vld1q_s32(row.as_ptr())) };
+        let rows = rows.map(|row| unsafe { wht4_neon(row) });
+        let rows = unsafe { transpose_4x4_neon(rows) };
+        let rows = rows.map(|row| unsafe { wht4_neon(row) });
+        let rows = unsafe { transpose_4x4_neon(rows) };
+        let mut values = [[0i32; 4]; 4];
+        for (row, values) in rows.into_iter().zip(&mut values) {
+            // SAFETY: `values` has exactly four writable i32 lanes.
+            unsafe { vst1q_s32(values.as_mut_ptr(), row) };
+        }
+        coeff.fill(0.into());
+
+        for (y, values) in values.into_iter().enumerate() {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(4);
+            for (dst, value) in row.iter_mut().zip(values) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + value);
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1205,6 +1281,62 @@ mod neon {
                     check::<16, 32>(bitdepth_max, dc);
                 }
             }
+        }
+
+        #[test]
+        fn wht4_neon_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned8([u8; 64]);
+            let mut scalar_pixels = Aligned8(core::array::from_fn(|i| 96 + i as u8));
+            let mut neon_pixels = Aligned8(scalar_pixels.0);
+            let scalar_dst =
+                Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, 4);
+            let neon_dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, 4);
+            let coeff: [i16; 16] =
+                core::array::from_fn(|i| ((i as i32 * 83 + 17) % 31 - 15) as i16);
+            let mut scalar_coeff = coeff;
+            let mut neon_coeff = coeff;
+            let bd8 = BitDepth8::new(());
+
+            inv_txfm_add_wht_wht_4x4_rust::<BitDepth8>(
+                scalar_dst.with_offset::<BitDepth8>(),
+                &mut scalar_coeff,
+                bd8,
+            );
+            itxfm::Fn::new(inv_txfm_add_wht_wht_4x4_neon_erased::<BitDepth8>).call::<BitDepth8>(
+                neon_dst.with_offset::<BitDepth8>(),
+                &mut neon_coeff,
+                1,
+                bd8,
+            );
+            assert_eq!(scalar_pixels.0, neon_pixels.0);
+            assert_eq!(scalar_coeff, neon_coeff);
+
+            #[repr(align(64))]
+            struct Aligned16([u16; 64]);
+            let mut scalar_pixels = Aligned16(core::array::from_fn(|i| 768 + i as u16));
+            let mut neon_pixels = Aligned16(scalar_pixels.0);
+            let scalar_dst =
+                Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, 4);
+            let neon_dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, 4);
+            let coeff: [i32; 16] = core::array::from_fn(|i| (i as i32 * 631 + 29) % 127 - 63);
+            let mut scalar_coeff = coeff;
+            let mut neon_coeff = coeff;
+            let bd16 = BitDepth16::new(1023);
+
+            inv_txfm_add_wht_wht_4x4_rust::<BitDepth16>(
+                scalar_dst.with_offset::<BitDepth16>(),
+                &mut scalar_coeff,
+                bd16,
+            );
+            itxfm::Fn::new(inv_txfm_add_wht_wht_4x4_neon_erased::<BitDepth16>).call::<BitDepth16>(
+                neon_dst.with_offset::<BitDepth16>(),
+                &mut neon_coeff,
+                1,
+                bd16,
+            );
+            assert_eq!(scalar_pixels.0, neon_pixels.0);
+            assert_eq!(scalar_coeff, neon_coeff);
         }
     }
 }
@@ -1638,6 +1770,9 @@ impl Rav1dInvTxfmDSPContext {
                 }};
             }
 
+            let tx = TxfmSize::S4x4 as usize;
+            self.itxfm_add[tx][WHT_WHT as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_wht_wht_4x4_neon_erased::<BD>);
             assign_dct_dct!(4, 4);
             assign_dct_dct!(4, 16);
             assign_dct_dct!(8, 4);
