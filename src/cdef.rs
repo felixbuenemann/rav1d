@@ -530,7 +530,7 @@ fn cdef_find_dir_from_partial_sums(
 mod sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32,
-        _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cmpeq_epi32, _mm_cvtsi32_si128, _mm_hadd_epi16,
+        _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_hadd_epi16,
         _mm_hadd_epi32, _mm_load_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16,
         _mm_max_epi16, _mm_min_epi16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_mullo_epi16,
         _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi16,
@@ -610,7 +610,7 @@ mod sse2 {
     ///
     /// Must be called by [`cdef::Fn::call`].
     #[target_feature(enable = "sse2")]
-    pub(super) unsafe extern "C" fn cdef_filter_16bpc_sse2_erased<
+    pub(super) unsafe extern "C" fn cdef_filter_sse2_erased<
         BD: BitDepth,
         const W: usize,
         const H: usize,
@@ -630,7 +630,6 @@ mod sse2 {
         top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
         bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
     ) {
-        debug_assert!(matches!(BD::BPC, BPC::BPC16));
         // SAFETY: Was passed through `cdef::Fn::call`.
         let dst = unsafe { FFISafe::from_with_offset(dst) };
         // SAFETY: Reverse of cast in `cdef::Fn::call`.
@@ -660,7 +659,13 @@ mod sse2 {
             for x in (0..W).step_by(4) {
                 // SAFETY: CDEF blocks have a width divisible by four and this processes one
                 // four-pixel group at a time.
-                let px = unsafe { _mm_loadl_epi64(row.add(x).cast::<__m128i>()) };
+                let px = if matches!(BD::BPC, BPC::BPC8) {
+                    let bytes =
+                        unsafe { _mm_cvtsi32_si128(ptr::read_unaligned(row.add(x).cast())) };
+                    _mm_unpacklo_epi8(bytes, _mm_setzero_si128())
+                } else {
+                    unsafe { _mm_loadl_epi64(row.add(x).cast::<__m128i>()) }
+                };
                 let mut sum = _mm_setzero_si128();
                 let mut min = px;
                 let mut max = px;
@@ -736,7 +741,12 @@ mod sse2 {
                     output = _mm_min_epi16(_mm_max_epi16(output, min), max);
                 }
                 // SAFETY: This four-pixel group is within the current CDEF row.
-                unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), output) };
+                if matches!(BD::BPC, BPC::BPC8) {
+                    let output = _mm_packus_epi16(output, _mm_setzero_si128());
+                    unsafe { ptr::write_unaligned(row.add(x).cast(), _mm_cvtsi128_si32(output)) };
+                } else {
+                    unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), output) };
+                }
             }
         }
     }
@@ -1327,10 +1337,10 @@ impl Rav1dCdefDSPContext {
         if flags.contains(CpuFlags::SSSE3) {
             self.dir = cdef_dir::Fn::new(sse2::cdef_find_dir_ssse3_erased::<BD>);
         }
-        if flags.contains(CpuFlags::SSE2) && matches!(BD::BPC, BPC::BPC16) {
-            self.fb[0] = cdef::Fn::new(sse2::cdef_filter_16bpc_sse2_erased::<BD, 8, 8>);
-            self.fb[1] = cdef::Fn::new(sse2::cdef_filter_16bpc_sse2_erased::<BD, 4, 8>);
-            self.fb[2] = cdef::Fn::new(sse2::cdef_filter_16bpc_sse2_erased::<BD, 4, 4>);
+        if flags.contains(CpuFlags::SSE2) {
+            self.fb[0] = cdef::Fn::new(sse2::cdef_filter_sse2_erased::<BD, 8, 8>);
+            self.fb[1] = cdef::Fn::new(sse2::cdef_filter_sse2_erased::<BD, 4, 8>);
+            self.fb[2] = cdef::Fn::new(sse2::cdef_filter_sse2_erased::<BD, 4, 4>);
         }
         self
     }
