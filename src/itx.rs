@@ -924,8 +924,9 @@ mod sse2 {
 #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
 mod neon {
     use std::arch::aarch64::{
-        vaddq_s16, vdupq_n_s16, vld1_u8, vmaxq_s16, vminq_s16, vmovl_u8, vqmovun_s16,
-        vreinterpretq_s16_u16, vst1_u8,
+        vaddq_s16, vaddq_s32, vdupq_n_s16, vdupq_n_s32, vld1_u16, vld1_u8, vmaxq_s16, vmaxq_s32,
+        vminq_s16, vminq_s32, vmovl_u16, vmovl_u8, vqmovun_s16, vqmovun_s32, vreinterpretq_s16_u16,
+        vreinterpretq_s32_u32, vst1_u16, vst1_u8,
     };
 
     use super::*;
@@ -957,6 +958,41 @@ mod neon {
                 unsafe {
                     row.add(x)
                         .write((i32::from(*row.add(x)) + dc_value).clamp(0, 255) as u8)
+                };
+                x += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn add_dc_16bpc_neon<const W: usize, const H: usize>(
+        dst: Rav1dPictureDataComponentOffset,
+        dc_value: i32,
+        bitdepth_max: i32,
+    ) {
+        let dc = vdupq_n_s32(dc_value);
+        let zero = vdupq_n_s32(0);
+        let max = vdupq_n_s32(bitdepth_max);
+        for y in 0..H {
+            let row = dst
+                + (y as isize * dst.pixel_stride::<crate::include::common::bitdepth::BitDepth16>());
+            let row = row.as_mut_ptr::<crate::include::common::bitdepth::BitDepth16>();
+            let mut x = 0;
+            while x + 4 <= W {
+                // SAFETY: The 16-bit transform row has four readable pixels.
+                let pixels = unsafe { vld1_u16(row.add(x)) };
+                let pixels = vreinterpretq_s32_u32(vmovl_u16(pixels));
+                let pixels = vminq_s32(vmaxq_s32(vaddq_s32(pixels, dc), zero), max);
+                let pixels = vqmovun_s32(pixels);
+                // SAFETY: The 16-bit transform row has four writable pixels.
+                unsafe { vst1_u16(row.add(x), pixels) };
+                x += 4;
+            }
+            while x < W {
+                // SAFETY: `x < W` is a row-local destination store.
+                unsafe {
+                    row.add(x)
+                        .write((i32::from(*row.add(x)) + dc_value).clamp(0, bitdepth_max) as u16)
                 };
                 x += 1;
             }
@@ -1027,10 +1063,64 @@ mod neon {
         }
     }
 
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_16bpc_neon_erased<
+        const W: usize,
+        const H: usize,
+        BD: BitDepth,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `fn itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let bd = BD::from_c(bitdepth_max);
+        if eob >= 1 || BD::BITDEPTH != 16 {
+            inv_txfm_add_rust::<W, H, DCT_DCT, BD>(dst, coeff, eob, bd);
+            return;
+        }
+
+        let shift = match (W, H) {
+            (4, 4) | (4, 8) | (8, 4) => 0,
+            (4, 16) | (8, 8) | (8, 16) | (16, 4) | (16, 8) | (16, 32) | (32, 16) => 1,
+            (8, 32)
+            | (16, 16)
+            | (32, 8)
+            | (32, 32)
+            | (16, 64)
+            | (32, 64)
+            | (64, 16)
+            | (64, 32)
+            | (64, 64) => 2,
+            _ => unreachable!(),
+        };
+        let mut dc = coeff[0].as_::<i32>();
+        coeff[0] = 0.into();
+        if W * 2 == H || H * 2 == W {
+            dc = dc * 181 + 128 >> 8;
+        }
+        dc = dc * 181 + 128 >> 8;
+        dc = dc + ((1 << shift) >> 1) >> shift;
+        dc = dc * 181 + 128 + 2048 >> 12;
+        // SAFETY: This branch is restricted to the 16-bit pixel representation.
+        unsafe { add_dc_16bpc_neon::<W, H>(dst, dc, bitdepth_max) };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::include::common::bitdepth::BitDepth8;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
         use crate::include::dav1d::picture::Rav1dPictureDataComponent;
 
         #[test]
@@ -1068,6 +1158,52 @@ mod neon {
                 check::<4, 4>(dc);
                 check::<8, 8>(dc);
                 check::<16, 32>(dc);
+            }
+        }
+
+        #[test]
+        fn dct_dc_16bpc_neon_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned([u16; 1024]);
+
+            fn check<const W: usize, const H: usize>(bitdepth_max: u16, dc: i32) {
+                let mut scalar_pixels = Aligned(core::array::from_fn(|i| {
+                    (i as u16 * 37 + 13) & bitdepth_max
+                }));
+                let mut neon_pixels = Aligned(scalar_pixels.0);
+                let scalar_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+                let neon_dst =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, W);
+                let mut scalar_coeff = [0i32; 1024];
+                scalar_coeff[0] = dc;
+                let mut neon_coeff = scalar_coeff;
+                let bd = BitDepth16::new(bitdepth_max);
+
+                inv_txfm_add_rust::<W, H, DCT_DCT, BitDepth16>(
+                    scalar_dst.with_offset::<BitDepth16>(),
+                    &mut scalar_coeff,
+                    0,
+                    bd,
+                );
+                itxfm::Fn::new(inv_txfm_add_dct_dct_16bpc_neon_erased::<W, H, BitDepth16>)
+                    .call::<BitDepth16>(
+                        neon_dst.with_offset::<BitDepth16>(),
+                        &mut neon_coeff,
+                        0,
+                        bd,
+                    );
+
+                assert_eq!(scalar_pixels.0, neon_pixels.0, "{W}x{H}, dc={dc}");
+                assert_eq!(scalar_coeff, neon_coeff, "{W}x{H}, dc={dc}");
+            }
+
+            for bitdepth_max in [1023, 4095] {
+                for dc in [-1_000_000, -1_024, 1_024, 1_000_000] {
+                    check::<4, 4>(bitdepth_max, dc);
+                    check::<8, 8>(bitdepth_max, dc);
+                    check::<16, 32>(bitdepth_max, dc);
+                }
             }
         }
     }
@@ -1490,12 +1626,15 @@ impl Rav1dInvTxfmDSPContext {
     #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
     #[inline(always)]
     const fn init_rust_simd_aarch64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
-        if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
+        if flags.contains(CpuFlags::NEON) {
             macro_rules! assign_dct_dct {
                 ($w:literal, $h:literal) => {{
                     let tx = TxfmSize::from_wh($w, $h) as usize;
-                    self.itxfm_add[tx][DCT_DCT as usize] =
-                        itxfm::Fn::new(neon::inv_txfm_add_dct_dct_8bpc_neon_erased::<$w, $h, BD>);
+                    self.itxfm_add[tx][DCT_DCT as usize] = if BD::BITDEPTH == 8 {
+                        itxfm::Fn::new(neon::inv_txfm_add_dct_dct_8bpc_neon_erased::<$w, $h, BD>)
+                    } else {
+                        itxfm::Fn::new(neon::inv_txfm_add_dct_dct_16bpc_neon_erased::<$w, $h, BD>)
+                    };
                 }};
             }
 
