@@ -12,7 +12,10 @@ use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
 #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
 use crate::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 use crate::include::common::bitdepth::BPC;
 use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::include::common::intops::{apply_sign, iclip};
@@ -518,9 +521,13 @@ fn cdef_find_dir_from_partial_sums(
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse2 {
-    use std::arch::x86_64::{
+    use super::*;
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32,
         _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_hadd_epi16,
         _mm_hadd_epi32, _mm_load_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16,
@@ -534,8 +541,6 @@ mod sse2 {
         _mm_unpacklo_epi64, _mm_unpacklo_epi8, _mm_xor_si128,
     };
 
-    use super::*;
-
     // `MULLD` in cdef_sse.asm's SSSE3 implementation: the duplicated 16-bit
     // factors turn `pmulhuw; pmullw; pslld 16; paddd` into four packed i32
     // multiplications without requiring SSE4.1's `pmulld`.
@@ -545,7 +550,6 @@ mod sse2 {
         let low = _mm_mullo_epi16(value, factors);
         _mm_add_epi32(low, _mm_slli_epi32::<16>(high))
     }
-
     #[target_feature(enable = "sse2")]
     unsafe fn constrain_4_sse2(
         px: __m128i,
@@ -1267,7 +1271,10 @@ impl Rav1dCdefDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSSE3) {
@@ -1287,9 +1294,15 @@ impl Rav1dCdefDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                #[cfg(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
                 return self.init_rust_simd_x86_64::<BD>(flags);
-                #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
+                #[cfg(not(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                )))]
                 return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
@@ -1298,7 +1311,11 @@ impl Rav1dCdefDSPContext {
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         return self.init_rust_simd_x86_64::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.

@@ -137,27 +137,24 @@ fn pal_idx_finish_rust(idx: PalIdx, bw: usize, bh: usize, w: usize, h: usize) {
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
 mod x86 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::{
+    use std::ffi::c_int;
+    use std::ptr;
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    use crate::x86_intrinsics::{
         __m128i, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128,
         _mm_maddubs_epi16, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi8,
         _mm_setr_epi8, _mm_shuffle_epi8,
         _mm_setzero_si128, _mm_storel_epi64, _mm_storeu_si128,
     };
     #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::{
-        __m128i, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128,
-        _mm_maddubs_epi16, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi8,
-        _mm_setr_epi8, _mm_shuffle_epi8,
-        _mm_setzero_si128, _mm_storel_epi64, _mm_storeu_si128,
+    use crate::x86_intrinsics::{
         __m256i, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_inserti128_si256,
         _mm256_loadu_si256, _mm256_maddubs_epi16,
         _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
         _mm256_setzero_si256, _mm256_storeu_si256, _mm512_cvtusepi16_epi8,
         _mm512_loadu_si512, _mm512_maddubs_epi16, _mm512_set1_epi16,
     };
-    use std::ffi::c_int;
-    use std::ptr;
 
     /// Direct Rust-intrinsic translation of the SSSE3 palette packer.
     ///

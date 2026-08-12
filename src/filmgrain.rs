@@ -511,11 +511,13 @@ fn sample_lut<BD: BitDepth>(
         .as_::<i32>()
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse41 {
-    use std::arch::x86_64::*;
-
     use super::*;
+    use crate::x86_intrinsics::*;
 
     /// Apply four independently gathered luma grain samples. LUT and scaling
     /// lookups are necessarily gathers; the grain arithmetic itself is SIMD.
@@ -2263,7 +2265,10 @@ impl Rav1dFilmGrainDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE41) {
@@ -2287,7 +2292,10 @@ impl Rav1dFilmGrainDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "rust_simd",
+                any(target_arch = "x86", target_arch = "x86_64")
+            ))]
             {
                 return self.init_rust_simd_x86_64::<BD>(flags);
             }
@@ -2297,7 +2305,11 @@ impl Rav1dFilmGrainDSPContext {
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         {
             return self.init_rust_simd_x86_64::<BD>(flags);
         }

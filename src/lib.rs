@@ -64,6 +64,19 @@
     clippy::undocumented_unsafe_blocks
 )]
 
+// The x86 and x86_64 intrinsic APIs expose the same SIMD operations under
+// architecture-specific modules. Keep SIMD backends width-neutral so removing
+// the old NASM sources cannot silently turn 32-bit x86 into scalar code.
+#[cfg(target_arch = "x86")]
+pub(crate) mod x86_intrinsics {
+    pub(crate) use core::arch::x86::*;
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod x86_intrinsics {
+    pub(crate) use core::arch::x86_64::*;
+}
+
 #[cfg(not(any(feature = "bitdepth_8", feature = "bitdepth_16")))]
 compile_error!("No bitdepths enabled. Enable one or more of the following features: `bitdepth_8`, `bitdepth_16`");
 

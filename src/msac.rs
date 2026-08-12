@@ -275,18 +275,20 @@ fn rav1d_msac_decode_symbol_adapt_rust(s: &mut MsacContext, cdf: &mut [u16], n_s
     val as u8
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 #[deny(unsafe_op_in_unsafe_fn)]
 mod sse2 {
-    use std::arch::x86_64::{
+    use super::{ctx_norm, EcWin, MsacContext, EC_MIN_PROB, EC_PROB_SHIFT, EC_WIN_SIZE};
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16,
         _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_mul_epu32,
         _mm_mulhi_epu16, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128, _mm_sll_epi16,
         _mm_sll_epi32, _mm_sra_epi16, _mm_sra_epi32, _mm_srl_epi16, _mm_srli_epi32,
         _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_subs_epu16,
     };
-
-    use super::{ctx_norm, EcWin, MsacContext, EC_MIN_PROB, EC_PROB_SHIFT, EC_WIN_SIZE};
 
     /// SSE2 port of the adaptive-symbol CDF threshold and update kernel.
     ///
@@ -639,7 +641,10 @@ impl MsacContext {
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 4);
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
@@ -657,7 +662,10 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 8);
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
@@ -675,7 +683,10 @@ pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 16);
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         let ret = unsafe { sse2::decode_symbol_adapt_sse2(s, cdf, n_symbols) };
@@ -688,7 +699,10 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
 }
 
 pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         return unsafe { sse2::decode_bool_adapt_sse2(s, cdf) };
@@ -697,7 +711,10 @@ pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> 
 }
 
 pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         return unsafe { sse2::decode_bool_equi_sse2(s) };
@@ -706,7 +723,10 @@ pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
 }
 
 pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         return unsafe { sse2::decode_bool_sse2(s, f) };
@@ -717,7 +737,10 @@ pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
 /// Return value is in the range `0..16`.
 #[inline(always)]
 pub fn rav1d_msac_decode_hi_tok(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     if is_x86_feature_detected!("sse2") {
         // SAFETY: Runtime feature detection establishes the SSE2 requirement.
         let ret = unsafe { sse2::decode_hi_tok_sse2(s, cdf) };

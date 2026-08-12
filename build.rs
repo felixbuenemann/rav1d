@@ -71,6 +71,12 @@ mod asm {
         let Ok(arch) = arch.parse::<Arch>() else {
             return;
         };
+        // All x86 DSP dispatch now resolves to Rust implementations. Keep the
+        // `asm` feature for the ARM .S backends, but do not require an external
+        // assembler on x86.
+        if matches!(arch, Arch::X86(..)) {
+            return;
+        }
         let os = os.as_str();
         let vendor = vendor.as_str();
         let pointer_width = pointer_width.as_str();
@@ -131,12 +137,7 @@ mod asm {
             define(Define::bool("FORCE_VEX_ENCODING", features.contains("avx")));
         }
 
-        let use_nasm = match arch {
-            Arch::X86(..) => true,
-            Arch::Arm(..) => false,
-        };
-
-        let define_prefix = if use_nasm { "%" } else { " #" };
+        let define_prefix = " #";
 
         let config_lines = defines
             .iter()
@@ -144,7 +145,7 @@ mod asm {
             .collect::<Vec<_>>();
 
         let config_contents = config_lines.join("\n");
-        let config_file_name = if use_nasm { "config.asm" } else { "config.h" };
+        let config_file_name = "config.h";
         let config_path = out_dir.join(config_file_name);
         fs::write(&config_path, &config_contents).unwrap();
 
@@ -271,7 +272,7 @@ mod asm {
             Arch::X86(..) => ["x86", "."],
             Arch::Arm(..) => ["arm", pointer_width],
         };
-        let asm_extension = if use_nasm { "asm" } else { "S" };
+        let asm_extension = "S";
 
         let asm_file_paths = asm_file_names.iter().flat_map(|a| *a).map(|file_name| {
             let mut path = [&["src"], &asm_file_dir[..], &[file_name]]
@@ -285,46 +286,19 @@ mod asm {
 
         let rav1dasm = "rav1dasm";
 
-        if use_nasm {
-            let mut nasm = nasm_rs::Build::new();
-            nasm.min_version(2, 14, 0);
-            nasm.files(asm_file_paths);
-            #[cfg(debug_assertions)]
-            nasm.flag("-g");
-            #[cfg(debug_assertions)]
-            nasm.flag(match os {
-                "windows" => "-fwin64",
-                _ => "-Fdwarf",
-            });
-            nasm.flag(&format!("-I{}/", out_dir.to_str().unwrap()));
-            nasm.flag("-Isrc/");
-            let obj = nasm.compile_objects().unwrap_or_else(|e| {
-                println!("cargo:warning={e}");
-                panic!("NASM build failed. Make sure you have nasm installed or disable the \"asm\" feature.\n\
-                    You can get NASM from https://nasm.us or your system's package manager.\n\nerror: {e}");
-            });
-
-            // cc is better at finding the correct archiver
-            let mut cc = cc::Build::new();
-            for o in obj {
-                cc.object(o);
-            }
-            cc.compile(rav1dasm);
-        } else {
-            let mut cc = cc::Build::new();
-            if arch == Arch::Arm(ArchArm::Arm64) {
-                if cfg!(feature = "asm_arm64_sve2") {
-                    cc.flag("-march=armv8.6-a+sve2")
-                } else {
-                    cc.flag("-march=armv8.6-a")
-                };
-            }
-            cc.files(asm_file_paths)
-                .include(".")
-                .include(&out_dir)
-                .debug(cfg!(debug_assertions))
-                .compile(rav1dasm);
+        let mut cc = cc::Build::new();
+        if arch == Arch::Arm(ArchArm::Arm64) {
+            if cfg!(feature = "asm_arm64_sve2") {
+                cc.flag("-march=armv8.6-a+sve2")
+            } else {
+                cc.flag("-march=armv8.6-a")
+            };
         }
+        cc.files(asm_file_paths)
+            .include(".")
+            .include(&out_dir)
+            .debug(cfg!(debug_assertions))
+            .compile(rav1dasm);
 
         println!("cargo:rustc-link-lib=static={rav1dasm}");
     }

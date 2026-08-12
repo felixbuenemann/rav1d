@@ -438,18 +438,20 @@ fn wiener_rust<BD: BitDepth>(
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 #[deny(unsafe_op_in_unsafe_fn)]
 mod sse41 {
-    use std::arch::x86_64::{
+    use super::*;
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi32,
         _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_loadu_si32, _mm_max_epi32,
         _mm_mullo_epi32, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi32,
         _mm_setzero_si128, _mm_sra_epi32, _mm_srai_epi32, _mm_srli_epi32, _mm_storel_epi64,
         _mm_storeu_si128, _mm_storeu_si32, _mm_sub_epi32, _mm_unpacklo_epi16, _mm_unpacklo_epi8,
     };
-
-    use super::*;
 
     #[target_feature(enable = "sse2")]
     unsafe fn clip(values: __m128i, min: i32, max: i32) -> __m128i {
@@ -4415,7 +4417,10 @@ impl Rav1dLoopRestorationDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE41) {
@@ -4434,7 +4439,10 @@ impl Rav1dLoopRestorationDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "rust_simd",
+                any(target_arch = "x86", target_arch = "x86_64")
+            ))]
             {
                 return self.init_rust_simd_x86_64::<BD>(flags);
             }
@@ -4444,7 +4452,11 @@ impl Rav1dLoopRestorationDSPContext {
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         {
             let _ = bpc;
             return self.init_rust_simd_x86_64::<BD>(flags);

@@ -1741,9 +1741,18 @@ fn splat_mv_rust<'a>(rr: impl Iterator<Item = &'a mut [RefMvsBlock]>, rmv: &Alig
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse2 {
-    use std::arch::x86_64::{
+    use std::ptr;
+
+    use super::{
+        cmp, Align16, AlignedVec64, AsmRefMvsFrame, DisjointMut, DisjointMutArcSlice, FFISafe, Mv,
+        RefMvsBlock, RefMvsTemporalBlock,
+    };
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi32, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi16, _mm_cmpgt_epi8,
         _mm_cvtepi16_epi32, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_insert_epi8, _mm_loadl_epi64,
         _mm_load_si128, _mm_max_epi32, _mm_min_epi32, _mm_mullo_epi32, _mm_or_si128,
@@ -1752,12 +1761,6 @@ mod sse2 {
         _mm_shuffle_epi32, _mm_srli_epi32, _mm_srli_si128, _mm_storel_epi64, _mm_storeu_si128,
         _mm_storeu_si32, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_epi8, _mm_unpacklo_epi64,
         _mm_xor_si128,
-    };
-    use std::ptr;
-
-    use super::{
-        cmp, Align16, AlignedVec64, AsmRefMvsFrame, DisjointMut, DisjointMutArcSlice, FFISafe, Mv,
-        RefMvsBlock, RefMvsTemporalBlock,
     };
 
     /// # Safety
@@ -2297,7 +2300,10 @@ impl Rav1dRefmvsDSPContext {
         }
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
@@ -2338,7 +2344,10 @@ impl Rav1dRefmvsDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                #[cfg(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
                 {
                     return self.init_rust_simd_x86_64(flags);
                 }
@@ -2351,7 +2360,11 @@ impl Rav1dRefmvsDSPContext {
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         {
             return self.init_rust_simd_x86_64(flags);
         }

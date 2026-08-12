@@ -391,16 +391,18 @@ unsafe extern "C" fn loop_filter_sb128_c_erased<BD: BitDepth, const HV: usize, c
 // lacks gather/scatter, so the edge loads and stores are scalar, but every
 // filter predicate and every filtering equation below executes in four i32
 // lanes. This is a direct lane-for-lane port of the SSSE3 filter kernel.
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 #[deny(unsafe_op_in_unsafe_fn)]
 mod sse2 {
-    use std::arch::x86_64::{
+    use super::*;
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cmpgt_epi32,
         _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_srai_epi32,
         _mm_storeu_si128, _mm_sub_epi32, _mm_xor_si128,
     };
-
-    use super::*;
 
     #[target_feature(enable = "sse2")]
     unsafe fn select(mask: __m128i, yes: __m128i, no: __m128i) -> __m128i {
@@ -1114,7 +1116,10 @@ mod sse2 {
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn loop_filter_sb128_sse2_erased<
     BD: BitDepth,
@@ -1185,7 +1190,10 @@ impl Rav1dLoopFilterDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_x86_sse2<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::SSE2) {
@@ -1209,7 +1217,10 @@ impl Rav1dLoopFilterDSPContext {
 
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
-        #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         {
             return self.init_x86_sse2::<BD>(flags);
         }

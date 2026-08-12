@@ -556,9 +556,13 @@ unsafe extern "C" fn ipred_h_c_erased<BD: BitDepth>(
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse2 {
-    use std::arch::x86_64::{
+    use super::*;
+    use crate::x86_intrinsics::{
         __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
         _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi128_si32, _mm_cvtsi32_si128, _mm_loadl_epi64,
         _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16, _mm_maddubs_epi16,
@@ -572,8 +576,6 @@ mod sse2 {
         _mm_unpackhi_epi8, _mm_unpacklo_epi16,
         _mm_unpacklo_epi8, _mm_xor_si128,
     };
-
-    use super::*;
 
     #[target_feature(enable = "ssse3")]
     #[allow(unsafe_op_in_unsafe_fn)]
@@ -2464,12 +2466,11 @@ mod sse2 {
 
     #[cfg(test)]
     mod tests {
-        use std::arch::x86_64::{
-            __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128,
-        };
-
         use super::*;
         use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::x86_intrinsics::{
+            __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128,
+        };
 
         #[test]
         fn pal_pred_ssse3_matches_scalar() {
@@ -4261,6 +4262,7 @@ impl Rav1dIntraPredDSPContext {
     }
 
     #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[allow(dead_code)]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::SSSE3) {
@@ -4446,7 +4448,10 @@ impl Rav1dIntraPredDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSE2) {
@@ -4508,9 +4513,15 @@ impl Rav1dIntraPredDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                #[cfg(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
                 return self.init_rust_simd_x86_64::<BD>(flags);
-                #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
+                #[cfg(not(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                )))]
                 return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
@@ -4519,7 +4530,11 @@ impl Rav1dIntraPredDSPContext {
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         return self.init_rust_simd_x86_64::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.

@@ -636,7 +636,10 @@ fn avg_rust<BD: BitDepth>(
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
 mod sse2 {
     use std::ffi::c_int;
 
@@ -4676,6 +4679,16 @@ mod sse2 {
         _mm_packus_epi16(lo, hi)
     }
     use crate::strided::Strided as _;
+    use crate::x86_intrinsics::{
+        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_adds_epu16, _mm_cvtsi128_si32,
+        _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16,
+        _mm_max_epi16, _mm_min_epi16, _mm_mullo_epi16, _mm_packs_epi32, _mm_packus_epi16,
+        _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi8, _mm_setr_epi16, _mm_setzero_si128,
+        _mm_slli_epi16, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_srli_si128,
+        _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_epi8,
+        _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi8,
+        _mm_xor_si128,
+    };
 
     #[target_feature(enable = "sse2")]
     unsafe fn load_4_u8_sse2(src: *const u8) -> __m128i {
@@ -17025,6 +17038,7 @@ impl Rav1dMCDSPContext {
     }
 
     #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[allow(dead_code)]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::SSSE3) {
@@ -17403,7 +17417,10 @@ impl Rav1dMCDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::SSE2) {
@@ -17743,7 +17760,10 @@ impl Rav1dMCDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                #[cfg(all(
+                    feature = "rust_simd",
+                    any(target_arch = "x86", target_arch = "x86_64")
+                ))]
                 {
                     return self.init_rust_simd_x86_64::<BD>(flags);
                 }
@@ -17767,7 +17787,11 @@ impl Rav1dMCDSPContext {
             return self.init_rust_simd_aarch64::<BD>(flags);
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ))]
         {
             return self.init_rust_simd_x86_64::<BD>(flags);
         }
