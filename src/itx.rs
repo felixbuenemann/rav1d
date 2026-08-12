@@ -757,6 +757,7 @@ mod sse2 {
                 assert_eq!(scalar_coeff, simd_coeff, "{W}x{H}");
             }
 
+            check::<4, 4>();
             check::<4, 8>();
             check::<4, 16>();
             check::<8, 4>();
@@ -808,6 +809,7 @@ mod sse2 {
             }
 
             for bitdepth_max in [1023, 4095] {
+                check_16bpc::<4, 4>(bitdepth_max);
                 check_16bpc::<4, 8>(bitdepth_max);
                 check_16bpc::<4, 16>(bitdepth_max);
                 check_16bpc::<8, 4>(bitdepth_max);
@@ -1261,7 +1263,7 @@ impl Rav1dInvTxfmDSPContext {
             let tx = TxfmSize::S4x4 as usize;
             self.itxfm_add[tx][WHT_WHT as usize] =
                 itxfm::Fn::new(sse2::inv_txfm_add_wht_wht_4x4_sse2_erased::<BD>);
-            // 4x4 IDTX remains on its existing backend pending a decoder-level discrepancy.
+            assign_idtx!(4, 4);
             assign_idtx!(4, 8);
             assign_idtx!(4, 16);
             assign_idtx!(8, 4);
