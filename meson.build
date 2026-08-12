@@ -42,9 +42,6 @@ cc = meson.get_compiler('c')
 # Configuratin data for config.h
 cdata = configuration_data()
 
-# Configuration data for config.asm
-cdata_asm = configuration_data()
-
 # Include directories
 dav1d_inc_dirs = include_directories(['.', 'src/include/dav1d', 'src/include'])
 
@@ -326,17 +323,6 @@ endif
 
 cdata.set10('ENDIANNESS_BIG', host_machine.endian() == 'big')
 
-if host_machine.cpu_family().startswith('x86')
-    if get_option('stack_alignment') > 0
-        stack_alignment = get_option('stack_alignment')
-    elif host_machine.cpu_family() == 'x86_64' or host_machine.system() in ['linux', 'darwin', 'ios', 'tvos']
-        stack_alignment = 16
-    else
-        stack_alignment = 4
-    endif
-    cdata_asm.set('STACK_ALIGNMENT', stack_alignment)
-endif
-
 cdata.set10('ARCH_AARCH64', host_machine.cpu_family() == 'aarch64' or host_machine.cpu() == 'arm64')
 cdata.set10('ARCH_ARM',     host_machine.cpu_family().startswith('arm') and host_machine.cpu() != 'arm64')
 if (is_asm_enabled and
@@ -433,16 +419,6 @@ cdata.set10('ARCH_X86', host_machine.cpu_family().startswith('x86'))
 cdata.set10('ARCH_X86_64', host_machine.cpu_family() == 'x86_64')
 cdata.set10('ARCH_X86_32', host_machine.cpu_family() == 'x86')
 
-if host_machine.cpu_family().startswith('x86')
-    cdata_asm.set('private_prefix', 'dav1d')
-    cdata_asm.set10('ARCH_X86_64', host_machine.cpu_family() == 'x86_64')
-    cdata_asm.set10('ARCH_X86_32', host_machine.cpu_family() == 'x86')
-    cdata_asm.set10('PIC', true)
-
-    # Convert SSE asm into (128-bit) AVX when compiler flags are set to use AVX instructions
-    cdata_asm.set10('FORCE_VEX_ENCODING', cc.get_define('__AVX__').strip() != '')
-endif
-
 cdata.set10('ARCH_PPC64LE', host_machine.cpu() == 'ppc64le')
 
 cdata.set10('ARCH_RISCV', host_machine.cpu_family().startswith('riscv'))
@@ -459,60 +435,6 @@ cdata.set10('ARCH_LOONGARCH64', host_machine.cpu_family() == 'loongarch64')
 if (host_machine.system() in ['darwin', 'ios', 'tvos'] or
    (host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86'))
     cdata.set10('PREFIX', true)
-    cdata_asm.set10('PREFIX', true)
-endif
-
-#
-# ASM specific stuff
-#
-if is_asm_enabled and host_machine.cpu_family().startswith('x86')
-
-    # NASM compiler support
-
-    nasm = find_program('nasm')
-
-    # check NASM version
-    if nasm.found()
-        nasm_r = run_command(nasm, '-v', check: true)
-
-        out = nasm_r.stdout().strip().split()
-        if out[1].to_lower() == 'version'
-            if out[2].version_compare('<2.14')
-                error('nasm 2.14 or later is required, found nasm @0@'.format(out[2]))
-            endif
-        else
-            error('unexpected nasm version string: @0@'.format(nasm_r.stdout()))
-        endif
-    endif
-
-    # Generate config.asm
-    config_asm_target = configure_file(output: 'config.asm', output_format: 'nasm', configuration: cdata_asm)
-
-    if host_machine.system() == 'windows'
-        nasm_format = 'win'
-    elif host_machine.system() in ['darwin', 'ios', 'tvos']
-        nasm_format = 'macho'
-    else
-        nasm_format = 'elf'
-    endif
-    if host_machine.cpu_family() == 'x86_64'
-        nasm_format += '64'
-    else
-        nasm_format += '32'
-    endif
-
-    nasm_gen = generator(nasm,
-        output: '@BASENAME@.obj',
-        depfile: '@BASENAME@.obj.ndep',
-        arguments: [
-            '-f', nasm_format,
-            '-I', '@0@/src/'.format(dav1d_src_root),
-            '-I', '@0@/'.format(meson.current_build_dir()),
-            '-MQ', '@OUTPUT@', '-MF', '@DEPFILE@',
-            '@EXTRA_ARGS@',
-            '@INPUT@',
-            '-o', '@OUTPUT@'
-        ])
 endif
 
 use_gaspp = false
