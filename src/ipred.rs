@@ -1543,6 +1543,291 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    unsafe fn interpolate_4_sse2(first: [i16; 4], second: [i16; 4], frac: i16) -> __m128i {
+        // SAFETY: Each local array contains four 16-bit input lanes.
+        let first = unsafe { _mm_loadl_epi64(first.as_ptr().cast::<__m128i>()) };
+        // SAFETY: Each local array contains four 16-bit input lanes.
+        let second = unsafe { _mm_loadl_epi64(second.as_ptr().cast::<__m128i>()) };
+        let pixels = _mm_unpacklo_epi16(first, second);
+        let weights = _mm_set_epi16(
+            frac,
+            64 - frac,
+            frac,
+            64 - frac,
+            frac,
+            64 - frac,
+            frac,
+            64 - frac,
+        );
+        let values = _mm_madd_epi16(pixels, weights);
+        let values = _mm_srai_epi32::<6>(_mm_add_epi32(values, _mm_set1_epi32(32)));
+        _mm_packs_epi32(values, _mm_setzero_si128())
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn ipred_z1_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft_in: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_in_off: usize,
+        width: c_int,
+        height: c_int,
+        mut angle: c_int,
+        bd: BD,
+    ) {
+        let is_sm = (angle >> 9) & 1 != 0;
+        let enable_intra_edge_filter = (angle >> 10) != 0;
+        angle &= 511;
+        assert!(angle < 90);
+        let mut dx = dav1d_dr_intra_derivative[(angle >> 1) as usize] as c_int;
+        let mut top_out = [0.into(); 64 + 64];
+        let upsample_above = if enable_intra_edge_filter {
+            get_upsample(width + height, 90 - angle, is_sm)
+        } else {
+            false
+        };
+        let (top, max_base_x) = if upsample_above {
+            upsample_edge::<BD>(
+                &mut top_out,
+                width + height,
+                topleft_in,
+                topleft_in_off + 1,
+                -1,
+                width + cmp::min(width, height),
+                bd,
+            );
+            dx <<= 1;
+
+            (top_out.as_slice(), 2 * (width + height) - 2)
+        } else {
+            let filter_strength = if enable_intra_edge_filter {
+                get_filter_strength(width + height, 90 - angle, is_sm)
+            } else {
+                0
+            };
+            if filter_strength != 0 {
+                filter_edge::<BD>(
+                    &mut top_out,
+                    width + height,
+                    0,
+                    width + height,
+                    topleft_in,
+                    topleft_in_off + 1,
+                    -1,
+                    width + cmp::min(width, height),
+                    filter_strength,
+                );
+                (top_out.as_slice(), width + height - 1)
+            } else {
+                (
+                    &topleft_in[topleft_in_off + 1..],
+                    width + cmp::min(width, height) - 1,
+                )
+            }
+        };
+        let width = width as usize;
+        let max_base_x = max_base_x as usize;
+        let base_inc = 1 + upsample_above as usize;
+        for y in 0..height {
+            let xpos = (y + 1) * dx;
+            let frac = (xpos & 0x3e) as i16;
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = row.as_mut_ptr::<BD>();
+            let mut x = 0;
+            while x + 4 <= width {
+                let base = (xpos >> 6) as usize + base_inc * x;
+                if base + base_inc * 3 >= max_base_x {
+                    break;
+                }
+                let first = core::array::from_fn(|lane| top[base + base_inc * lane].as_::<i16>());
+                let second =
+                    core::array::from_fn(|lane| top[base + base_inc * lane + 1].as_::<i16>());
+                // SAFETY: The helper operates on four independently validated edge pairs.
+                let values = unsafe { interpolate_4_sse2(first, second, frac) };
+                let mut values_out = [0i16; 4];
+                // SAFETY: `values_out` holds exactly four writable 16-bit lanes.
+                unsafe { _mm_storel_epi64(values_out.as_mut_ptr().cast::<__m128i>(), values) };
+                for (lane, value) in values_out.into_iter().enumerate() {
+                    // SAFETY: The four output lanes are within the current prediction row.
+                    unsafe {
+                        row.add(x + lane)
+                            .write(value.as_::<c_int>().as_::<BD::Pixel>())
+                    };
+                }
+                x += 4;
+            }
+            while x < width {
+                let base = (xpos >> 6) as usize + base_inc * x;
+                if base < max_base_x {
+                    let value = top[base].as_::<c_int>() * (64 - frac as c_int)
+                        + top[base + 1].as_::<c_int>() * frac as c_int;
+                    // SAFETY: `x < width` is a row-local destination store.
+                    unsafe { row.add(x).write((value + 32 >> 6).as_::<BD::Pixel>()) };
+                    x += 1;
+                } else {
+                    // SAFETY: The remaining prediction row is within the output block.
+                    unsafe {
+                        BD::pixel_set(
+                            std::slice::from_raw_parts_mut(row.add(x), width - x),
+                            top[max_base_x],
+                            width - x,
+                        )
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn ipred_z3_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft_in: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_in_off: usize,
+        width: c_int,
+        height: c_int,
+        mut angle: c_int,
+        bd: BD,
+    ) {
+        let is_sm = (angle >> 9) & 1 != 0;
+        let enable_intra_edge_filter = angle >> 10;
+        angle &= 511;
+        assert!(angle > 180);
+        let mut dy = dav1d_dr_intra_derivative[(270 - angle >> 1) as usize] as usize;
+        let mut left_out = [0.into(); 64 + 64];
+        let upsample_left =
+            enable_intra_edge_filter != 0 && get_upsample(width + height, angle - 180, is_sm);
+        let (left, left_off, max_base_y) = if upsample_left {
+            upsample_edge::<BD>(
+                &mut left_out,
+                width + height,
+                topleft_in,
+                topleft_in_off - (width + height) as usize,
+                cmp::max(width - height, 0),
+                width + height + 1,
+                bd,
+            );
+            dy <<= 1;
+            (
+                left_out.as_slice(),
+                2 * (width + height) as usize - 2,
+                2 * (width + height) - 2,
+            )
+        } else {
+            let filter_strength = if enable_intra_edge_filter != 0 {
+                get_filter_strength(width + height, angle - 180, is_sm)
+            } else {
+                0
+            };
+            if filter_strength != 0 {
+                filter_edge::<BD>(
+                    &mut left_out,
+                    width + height,
+                    0,
+                    width + height,
+                    topleft_in,
+                    topleft_in_off - (width + height) as usize,
+                    cmp::max(width - height, 0),
+                    width + height + 1,
+                    filter_strength,
+                );
+                (
+                    left_out.as_slice(),
+                    (width + height - 1) as usize,
+                    width + height - 1,
+                )
+            } else {
+                (
+                    topleft_in.as_slice(),
+                    topleft_in_off - 1,
+                    height + cmp::min(width, height) - 1,
+                )
+            }
+        };
+        let base_inc = 1 + upsample_left as usize;
+        let width = width as usize;
+        let height = height as usize;
+        let max_base_y = max_base_y as usize;
+        for x in 0..width {
+            let ypos = dy * (x + 1);
+            let frac = (ypos & 0x3e) as i16;
+            let mut y = 0;
+            while y + 4 <= height {
+                let base = (ypos >> 6) + base_inc * y;
+                if base + base_inc * 3 >= max_base_y {
+                    break;
+                }
+                let first = core::array::from_fn(|lane| {
+                    left[left_off - (base + base_inc * lane)].as_::<i16>()
+                });
+                let second = core::array::from_fn(|lane| {
+                    left[left_off - (base + base_inc * lane + 1)].as_::<i16>()
+                });
+                // SAFETY: The helper operates on four independently validated edge pairs.
+                let values = unsafe { interpolate_4_sse2(first, second, frac) };
+                let mut values_out = [0i16; 4];
+                // SAFETY: `values_out` holds exactly four writable 16-bit lanes.
+                unsafe { _mm_storel_epi64(values_out.as_mut_ptr().cast::<__m128i>(), values) };
+                for (lane, value) in values_out.into_iter().enumerate() {
+                    // SAFETY: The four output lanes are within the current prediction column.
+                    *(dst + (y as isize + lane as isize) * dst.pixel_stride::<BD>() + x)
+                        .index_mut::<BD>() = value.as_::<c_int>().as_::<BD::Pixel>();
+                }
+                y += 4;
+            }
+            while y < height {
+                let base = (ypos >> 6) + base_inc * y;
+                if base < max_base_y {
+                    let value = left[left_off - base].as_::<c_int>() * (64 - frac as c_int)
+                        + left[left_off - (base + 1)].as_::<c_int>() * frac as c_int;
+                    // SAFETY: The output coordinate is within the prediction block.
+                    *(dst + y as isize * dst.pixel_stride::<BD>() + x).index_mut::<BD>() =
+                        (value + 32 >> 6).as_::<BD::Pixel>();
+                    y += 1;
+                } else {
+                    for y in y..height {
+                        // SAFETY: The output coordinate is within the prediction block.
+                        *(dst + y as isize * dst.pixel_stride::<BD>() + x).index_mut::<BD>() =
+                            left[left_off - max_base_y];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn ipred_z_sse2_erased<BD: BitDepth, const Z: usize>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft_in: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        angle: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `angular_ipred::Fn::call` derives this pointer from `topleft_off`.
+        let topleft_in = unsafe { reconstruct_topleft::<BD>(topleft_in, topleft_off) };
+        let bd = BD::from_c(bitdepth_max);
+        if Z == 1 {
+            // SAFETY: The dispatch checks SSE2 before calling this implementation.
+            unsafe { ipred_z1_sse2(dst, topleft_in, topleft_off, width, height, angle, bd) };
+        } else {
+            debug_assert_eq!(Z, 3);
+            // SAFETY: The dispatch checks SSE2 before calling this implementation.
+            unsafe { ipred_z3_sse2(dst, topleft_in, topleft_off, width, height, angle, bd) };
+        }
+    }
+
     /// # Safety
     ///
     /// Must be called by [`cfl_ac::Fn::call`].
@@ -2068,6 +2353,28 @@ mod sse2 {
                         << 1
                 })
             );
+        }
+
+        #[test]
+        fn interpolate_4_sse2_matches_scalar_formula() {
+            let first = [0i16, 17, 511, 1023];
+            let second = [255i16, 301, 777, 4095];
+            for frac in [0i16, 2, 26, 38, 62] {
+                // SAFETY: The helper accepts four 16-bit pairs and returns four 16-bit lanes.
+                let got = unsafe {
+                    let values = interpolate_4_sse2(first, second, frac);
+                    let mut got = [0i16; 4];
+                    _mm_storel_epi64(got.as_mut_ptr().cast::<__m128i>(), values);
+                    got
+                };
+                let expected = std::array::from_fn(|lane| {
+                    ((i32::from(first[lane]) * (64 - i32::from(frac))
+                        + i32::from(second[lane]) * i32::from(frac)
+                        + 32)
+                        >> 6) as i16
+                });
+                assert_eq!(got, expected, "frac={frac}");
+            }
         }
 
         #[test]
@@ -3768,6 +4075,10 @@ impl Rav1dIntraPredDSPContext {
                 angular_ipred::Fn::new(sse2::ipred_smooth_h_sse2_erased::<BD>);
             self.intra_pred[SMOOTH_PRED as usize] =
                 angular_ipred::Fn::new(sse2::ipred_smooth_sse2_erased::<BD>);
+            self.intra_pred[Z1_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_z_sse2_erased::<BD, 1>);
+            self.intra_pred[Z3_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_z_sse2_erased::<BD, 3>);
             self.cfl_pred[DC_PRED as usize] =
                 cfl_pred::Fn::new(sse2::ipred_cfl_sse2_erased::<BD, { DcGen::TopLeft as u8 }>);
             self.cfl_pred[DC_128_PRED as usize] =
