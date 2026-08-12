@@ -188,6 +188,7 @@ fn lr_sbrow<BD: BitDepth>(
     let mut restore = lr[0].r#type != Rav1dRestorationType::None;
     let mut x = 0;
     let mut bit = false;
+    let backup_h = row_h - y;
     while x + max_unit_size <= w {
         let next_x = x + unit_size;
         let next_u_idx = unit_idx + (next_x >> shift_hor - 1 & 1);
@@ -200,7 +201,7 @@ fn lr_sbrow<BD: BitDepth>(
             backup_4xu::<BD>(
                 &mut pre_lr_border[bit as usize],
                 p + (unit_size as usize - 4),
-                row_h - y,
+                backup_h,
             );
         }
         if restore {
@@ -253,12 +254,13 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
     let restore_planes = f.lf.restore_planes;
     let not_last = ((sby + 1) < f.sbh) as c_int;
     let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let sb128 = seq_hdr.sb128 as c_int;
     if restore_planes.contains(LrRestorePlanes::Y) {
         let h = f.sr_cur.p.p.h;
         let w = f.sr_cur.p.p.w;
-        let next_row_y = (sby + 1) << 6 + seq_hdr.sb128;
+        let next_row_y = (sby + 1) << 6 + sb128;
         let row_h = cmp::min(next_row_y - 8 * not_last, h);
-        let y_stripe = (sby << 6 + seq_hdr.sb128) - offset_y;
+        let y_stripe = (sby << 6 + sb128) - offset_y;
         lr_sbrow::<BD>(
             c,
             f,
@@ -275,10 +277,10 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
         let ss_hor = (f.sr_cur.p.p.layout != Rav1dPixelLayout::I444) as c_int;
         let h = f.sr_cur.p.p.h + ss_ver >> ss_ver;
         let w = f.sr_cur.p.p.w + ss_hor >> ss_hor;
-        let next_row_y = (sby + 1) << 6 - ss_ver + seq_hdr.sb128 as c_int;
+        let next_row_y = (sby + 1) << 6 - ss_ver + sb128;
         let row_h = cmp::min(next_row_y - (8 >> ss_ver) * not_last, h);
         let offset_uv = offset_y >> ss_ver;
-        let y_stripe = (sby << 6 - ss_ver + seq_hdr.sb128 as c_int) - offset_uv;
+        let y_stripe = (sby << 6 - ss_ver + sb128) - offset_uv;
         if restore_planes.contains(LrRestorePlanes::U) {
             lr_sbrow::<BD>(
                 c,
