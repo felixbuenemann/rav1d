@@ -328,6 +328,122 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
     }
 }
 
+#[deny(unsafe_op_in_unsafe_fn)]
+#[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_loadu_si128, _mm_srai_epi32, _mm_storeu_si128, _mm_sub_epi32,
+        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn wht4_sse2(values: __m128i) -> __m128i {
+        let in0 = std::arch::x86_64::_mm_shuffle_epi32::<0x00>(values);
+        let in1 = std::arch::x86_64::_mm_shuffle_epi32::<0x55>(values);
+        let in2 = std::arch::x86_64::_mm_shuffle_epi32::<0xaa>(values);
+        let in3 = std::arch::x86_64::_mm_shuffle_epi32::<0xff>(values);
+        let t0 = _mm_add_epi32(in0, in1);
+        let t2 = _mm_sub_epi32(in2, in3);
+        let t4 = _mm_srai_epi32::<1>(_mm_sub_epi32(t0, t2));
+        let t3 = _mm_sub_epi32(t4, in3);
+        let t1 = _mm_sub_epi32(t4, in1);
+        let out0 = _mm_sub_epi32(t0, t3);
+        let out1 = t3;
+        let out2 = t1;
+        let out3 = _mm_add_epi32(t2, t1);
+        let out01 = _mm_unpacklo_epi32(out0, out1);
+        let out23 = _mm_unpacklo_epi32(out2, out3);
+        _mm_unpacklo_epi64(out01, out23)
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn transpose_4x4_sse2(rows: [__m128i; 4]) -> [__m128i; 4] {
+        let t0 = _mm_unpacklo_epi32(rows[0], rows[1]);
+        let t1 = _mm_unpackhi_epi32(rows[0], rows[1]);
+        let t2 = _mm_unpacklo_epi32(rows[2], rows[3]);
+        let t3 = _mm_unpackhi_epi32(rows[2], rows[3]);
+        [
+            _mm_unpacklo_epi64(t0, t2),
+            _mm_unpackhi_epi64(t0, t2),
+            _mm_unpacklo_epi64(t1, t3),
+            _mm_unpackhi_epi64(t1, t3),
+        ]
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_wht_wht_4x4_sse2_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let coeff = &mut coeff[..16];
+        let bd = BD::from_c(bitdepth_max);
+
+        let rows: [[i32; 4]; 4] =
+            std::array::from_fn(|y| std::array::from_fn(|x| coeff[y + x * 4].as_::<i32>() >> 2));
+        // SAFETY: Each row has exactly four i32 values.
+        let rows = unsafe { rows.map(|row| _mm_loadu_si128(row.as_ptr().cast::<__m128i>())) };
+        let rows = rows.map(|row| unsafe { wht4_sse2(row) });
+        let rows = unsafe { transpose_4x4_sse2(rows) };
+        let rows = rows.map(|row| unsafe { wht4_sse2(row) });
+        let rows = unsafe { transpose_4x4_sse2(rows) };
+        let mut values = [[0i32; 4]; 4];
+        for (row, values) in rows.into_iter().zip(&mut values) {
+            // SAFETY: `values` has exactly four writable i32 lanes.
+            unsafe { _mm_storeu_si128(values.as_mut_ptr().cast::<__m128i>(), row) };
+        }
+        coeff.fill(0.into());
+
+        for (y, values) in values.into_iter().enumerate() {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(4);
+            for (dst, value) in row.iter_mut().zip(values) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + value);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wht4_sse2_matches_scalar_formula() {
+            for values in [[0, 1, -2, 3], [17, -13, 29, -31], [4096, 123, -456, 789]] {
+                // SAFETY: The input and result arrays each contain four i32 lanes.
+                let actual = unsafe {
+                    let values_v = _mm_loadu_si128(values.as_ptr().cast::<__m128i>());
+                    let result = wht4_sse2(values_v);
+                    let mut actual = [0i32; 4];
+                    _mm_storeu_si128(actual.as_mut_ptr().cast::<__m128i>(), result);
+                    actual
+                };
+                let [in0, in1, in2, in3] = values;
+                let t0 = in0 + in1;
+                let t2 = in2 - in3;
+                let t4 = (t0 - t2) >> 1;
+                let t3 = t4 - in3;
+                let t1 = t4 - in1;
+                assert_eq!(actual, [t0 - t3, t3, t1, t2 + t1]);
+            }
+        }
+    }
+}
+
 #[cfg(all(
     feature = "asm",
     not(any(target_arch = "riscv64", target_arch = "riscv32"))
@@ -741,18 +857,39 @@ impl Rav1dInvTxfmDSPContext {
         assign::<BD>(self)
     }
 
+    #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::SSE2) {
+            let tx = TxfmSize::S4x4 as usize;
+            self.itxfm_add[tx][WHT_WHT as usize] =
+                itxfm::Fn::new(sse2::inv_txfm_add_wht_wht_4x4_sse2_erased::<BD>);
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         #[cfg(feature = "asm")]
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                return self.init_x86::<BD>(flags, bpc);
+                let context = self.init_x86::<BD>(flags, bpc);
+                #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
+                return context.init_rust_simd_x86_64::<BD>(flags);
+                #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
+                return context;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 return self.init_arm::<BD>(flags, bpc);
             }
+        }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
+        {
+            let _ = bpc;
+            return self.init_rust_simd_x86_64::<BD>(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
