@@ -568,7 +568,8 @@ mod sse2 {
         _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srai_epi16, _mm_srl_epi16,
         _mm_slli_epi16, _mm_srai_epi32, _mm_srl_epi32, _mm_srli_epi16, _mm_storel_epi64,
         _mm_storeu_si128,
-        _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
+        _mm_sub_epi16, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi64,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi16,
         _mm_unpacklo_epi8, _mm_xor_si128,
     };
 
@@ -2314,6 +2315,153 @@ mod sse2 {
         }
     }
 
+    #[target_feature(enable = "ssse3")]
+    unsafe fn pal_pred_ssse3<BD: BitDepth>(
+        dst: *mut BD::Pixel,
+        stride: isize,
+        pal: &[BD::Pixel; 8],
+        idx: &[u8],
+        width: usize,
+        height: usize,
+    ) {
+        debug_assert!((4..=64).contains(&width) && width.is_power_of_two());
+        debug_assert!((4..=64).contains(&height) && height.is_power_of_two());
+        debug_assert_eq!(idx.len(), width * height / 2);
+
+        let expand = |packed: __m128i| {
+            let high = _mm_srli_epi16::<4>(packed);
+            (
+                _mm_unpacklo_epi8(packed, high),
+                _mm_unpackhi_epi8(packed, high),
+            )
+        };
+
+        if matches!(BD::BPC, BPC::BPC8) {
+            // SAFETY: An 8-bit palette has exactly eight byte entries.
+            let pal = unsafe { _mm_loadl_epi64(pal.as_ptr().cast::<__m128i>()) };
+            for y in 0..height {
+                // SAFETY: Every row has `width` pixels and `idx` has one packed byte per pair.
+                let row = unsafe { dst.offset(y as isize * stride) };
+                let idx = unsafe { idx.as_ptr().add(y * width / 2) };
+                let mut x = 0;
+
+                while width - x >= 16 {
+                    // SAFETY: Sixteen pixels use eight source index bytes.
+                    let packed = unsafe { _mm_loadl_epi64(idx.add(x / 2).cast::<__m128i>()) };
+                    let (indices, _) = expand(packed);
+                    let pixels = _mm_shuffle_epi8(pal, indices);
+                    // SAFETY: The sixteen output pixels fit in this row.
+                    unsafe { _mm_storeu_si128(row.add(x).cast::<__m128i>(), pixels) };
+                    x += 16;
+                }
+                if width - x >= 8 {
+                    // SAFETY: Eight pixels use four source index bytes.
+                    let packed = unsafe {
+                        _mm_cvtsi32_si128(std::ptr::read_unaligned(idx.add(x / 2).cast::<i32>()))
+                    };
+                    let (lo, _) = expand(packed);
+                    let pixels = _mm_shuffle_epi8(pal, lo);
+                    // SAFETY: The eight output pixels fit in this row.
+                    unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), pixels) };
+                    x += 8;
+                }
+                if width - x == 4 {
+                    // SAFETY: Four pixels use two source index bytes.
+                    let packed = unsafe {
+                        _mm_cvtsi32_si128(i32::from(std::ptr::read_unaligned(
+                            idx.add(x / 2).cast::<u16>(),
+                        )))
+                    };
+                    let (lo, _) = expand(packed);
+                    let pixels = _mm_shuffle_epi8(pal, lo);
+                    // SAFETY: The four output pixels fit in this row.
+                    unsafe {
+                        row.add(x)
+                            .cast::<u32>()
+                            .write_unaligned(_mm_cvtsi128_si32(pixels) as u32)
+                    };
+                }
+            }
+        } else {
+            // A byte shuffle is used as an eight-entry `u16` lookup table: split the palette
+            // into its low and high bytes, shuffle both, then interleave the results.
+            // SAFETY: A 16-bit palette has exactly sixteen bytes.
+            let pal = unsafe { _mm_loadu_si128(pal.as_ptr().cast::<__m128i>()) };
+            let pal = _mm_shuffle_epi8(
+                pal,
+                _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15),
+            );
+            let pal_hi = _mm_unpackhi_epi64(pal, pal);
+            for y in 0..height {
+                // SAFETY: Every row has `width` pixels and `idx` has one packed byte per pair.
+                let row = unsafe { dst.offset(y as isize * stride) };
+                let idx = unsafe { idx.as_ptr().add(y * width / 2) };
+                let mut x = 0;
+
+                while width - x >= 8 {
+                    // SAFETY: Eight pixels use four source index bytes.
+                    let packed = unsafe {
+                        _mm_cvtsi32_si128(std::ptr::read_unaligned(idx.add(x / 2).cast::<i32>()))
+                    };
+                    let (indices, _) = expand(packed);
+                    let lo = _mm_shuffle_epi8(pal, indices);
+                    let hi = _mm_shuffle_epi8(pal_hi, indices);
+                    let pixels = _mm_unpacklo_epi8(lo, hi);
+                    // SAFETY: The eight output pixels fit in this row.
+                    unsafe { _mm_storeu_si128(row.add(x).cast::<__m128i>(), pixels) };
+                    x += 8;
+                }
+                if width - x == 4 {
+                    // SAFETY: Four pixels use two source index bytes.
+                    let packed = unsafe {
+                        _mm_cvtsi32_si128(i32::from(std::ptr::read_unaligned(
+                            idx.add(x / 2).cast::<u16>(),
+                        )))
+                    };
+                    let (indices, _) = expand(packed);
+                    let lo = _mm_shuffle_epi8(pal, indices);
+                    let hi = _mm_shuffle_epi8(pal_hi, indices);
+                    let pixels = _mm_unpacklo_epi8(lo, hi);
+                    // SAFETY: The four output pixels fit in this row.
+                    unsafe { _mm_storel_epi64(row.add(x).cast::<__m128i>(), pixels) };
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`pal_pred::Fn::call`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn pal_pred_ssse3_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        pal: *const [DynPixel; 8],
+        idx: *const u8,
+        width: c_int,
+        height: c_int,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `FFISafe::new(dst)` in `pal_pred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: Undoing the dynamic pixel cast in `pal_pred::Fn::call`.
+        let pal = unsafe { &*pal.cast::<[BD::Pixel; 8]>() };
+        let [width, height] = [width, height].map(|it| it as usize);
+        // SAFETY: `pal_pred::Fn::call` slices `idx` to this exact length.
+        let idx = unsafe { slice::from_raw_parts(idx, width * height / 2) };
+        // SAFETY: The pointer, stride, palette, and index slice were reconstructed above.
+        unsafe {
+            pal_pred_ssse3::<BD>(
+                dst.as_mut_ptr::<BD>(),
+                dst.pixel_stride::<BD>(),
+                pal,
+                idx,
+                width,
+                height,
+            )
+        };
+    }
+
     #[cfg(test)]
     mod tests {
         use std::arch::x86_64::{
@@ -2321,6 +2469,65 @@ mod sse2 {
         };
 
         use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+
+        #[test]
+        fn pal_pred_ssse3_matches_scalar() {
+            for width in [4, 8, 16, 32, 64] {
+                for height in [4, 8, 16] {
+                    let idx: Vec<u8> = (0..width * height / 2)
+                        .map(|i| ((i * 5 + 3) & 7) as u8 | (((i * 7 + 1) & 7) as u8) << 4)
+                        .collect();
+
+                    let stride = width + 3;
+                    let pal8 = [7u8, 29, 53, 83, 113, 149, 191, 239];
+                    let mut got8 = vec![0xa5u8; stride * height];
+                    let mut expected8 = got8.clone();
+                    for y in 0..height {
+                        for x in (0..width).step_by(2) {
+                            let index = idx[y * width / 2 + x / 2];
+                            expected8[y * stride + x] = pal8[(index & 7) as usize];
+                            expected8[y * stride + x + 1] = pal8[(index >> 4) as usize];
+                        }
+                    }
+                    // SAFETY: `got8` has `height` rows of at least `width` pixels.
+                    unsafe {
+                        pal_pred_ssse3::<BitDepth8>(
+                            got8.as_mut_ptr(),
+                            stride as isize,
+                            &pal8,
+                            &idx,
+                            width,
+                            height,
+                        )
+                    };
+                    assert_eq!(got8, expected8, "8-bit {width}x{height}");
+
+                    let pal16 = [7u16, 301, 677, 1023, 1597, 2047, 3071, 4095];
+                    let mut got16 = vec![0xa5a5u16; stride * height];
+                    let mut expected16 = got16.clone();
+                    for y in 0..height {
+                        for x in (0..width).step_by(2) {
+                            let index = idx[y * width / 2 + x / 2];
+                            expected16[y * stride + x] = pal16[(index & 7) as usize];
+                            expected16[y * stride + x + 1] = pal16[(index >> 4) as usize];
+                        }
+                    }
+                    // SAFETY: `got16` has `height` rows of at least `width` pixels.
+                    unsafe {
+                        pal_pred_ssse3::<BitDepth16>(
+                            got16.as_mut_ptr(),
+                            stride as isize,
+                            &pal16,
+                            &idx,
+                            width,
+                            height,
+                        )
+                    };
+                    assert_eq!(got16, expected16, "16-bit {width}x{height}");
+                }
+            }
+        }
 
         #[test]
         fn paeth_16bpc_sse2_matches_scalar_formula() {
@@ -4290,6 +4497,7 @@ impl Rav1dIntraPredDSPContext {
                 angular_ipred::Fn::new(sse2::ipred_h_ssse3_erased::<BD>);
             self.intra_pred[VERT_PRED as usize] =
                 angular_ipred::Fn::new(sse2::ipred_v_ssse3_erased::<BD>);
+            self.pal_pred = pal_pred::Fn::new(sse2::pal_pred_ssse3_erased::<BD>);
         }
         self
     }
@@ -4300,11 +4508,10 @@ impl Rav1dIntraPredDSPContext {
         {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                let context = self.init_x86::<BD>(flags);
                 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
-                return context.init_rust_simd_x86_64::<BD>(flags);
+                return self.init_rust_simd_x86_64::<BD>(flags);
                 #[cfg(not(all(feature = "rust_simd", target_arch = "x86_64")))]
-                return context;
+                return self;
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
