@@ -559,11 +559,362 @@ unsafe extern "C" fn ipred_h_c_erased<BD: BitDepth>(
 #[cfg(all(feature = "rust_simd", target_arch = "x86_64"))]
 mod sse2 {
     use std::arch::x86_64::{
-        __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_maskmoveu_si128, _mm_setr_epi8,
-        _mm_shuffle_epi8, _mm_storel_epi64, _mm_storeu_si128,
+        __m128i, _mm_add_epi16, _mm_add_epi32, _mm_avg_epu16, _mm_cvtsi32_si128,
+        _mm_loadl_epi64, _mm_loadu_si128, _mm_loadu_si32, _mm_madd_epi16,
+        _mm_maddubs_epi16, _mm_maskmoveu_si128, _mm_mulhi_epu16, _mm_set1_epi16,
+        _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi32,
+        _mm_shuffle_epi8, _mm_shufflelo_epi16, _mm_srl_epi16, _mm_srl_epi32,
+        _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128, _mm_unpackhi_epi16,
+        _mm_unpackhi_epi64, _mm_unpacklo_epi16,
     };
 
     use super::*;
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn dc_sum_8bpc_ssse3(src: *const u8, len: usize) -> __m128i {
+        // SAFETY: The caller provides `len` readable 8-bit edge pixels.
+        let minus_one = _mm_set1_epi8(-1);
+        let pairs = match len {
+            4 => _mm_maddubs_epi16(_mm_loadu_si32(src.cast()), minus_one),
+            8 => _mm_maddubs_epi16(_mm_loadl_epi64(src.cast()), minus_one),
+            16 => _mm_maddubs_epi16(_mm_loadu_si128(src.cast()), minus_one),
+            32 => _mm_add_epi16(
+                _mm_maddubs_epi16(_mm_loadu_si128(src.cast()), minus_one),
+                _mm_maddubs_epi16(_mm_loadu_si128(src.add(16).cast()), minus_one),
+            ),
+            64 => {
+                let mut pairs = _mm_add_epi16(
+                    _mm_maddubs_epi16(_mm_loadu_si128(src.cast()), minus_one),
+                    _mm_maddubs_epi16(_mm_loadu_si128(src.add(16).cast()), minus_one),
+                );
+                pairs = _mm_add_epi16(
+                    pairs,
+                    _mm_maddubs_epi16(_mm_loadu_si128(src.add(32).cast()), minus_one),
+                );
+                _mm_add_epi16(
+                    pairs,
+                    _mm_maddubs_epi16(_mm_loadu_si128(src.add(48).cast()), minus_one),
+                )
+            }
+            _ => unreachable!("AV1 intra block edge has a power-of-two length"),
+        };
+        let pairs = if len >= 16 {
+            _mm_add_epi16(pairs, _mm_shuffle_epi32::<0xee>(pairs))
+        } else {
+            pairs
+        };
+        let pairs = if len >= 8 {
+            _mm_add_epi16(pairs, _mm_shufflelo_epi16::<0x4e>(pairs))
+        } else {
+            pairs
+        };
+        _mm_madd_epi16(pairs, _mm_set1_epi16(-1))
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn dc_sum_16bpc_ssse3(src: *const u16, len: usize) -> __m128i {
+        // SAFETY: The caller provides `len` readable 16-bit edge pixels.
+        let words = match len {
+            4 => _mm_loadl_epi64(src.cast()),
+            8 => _mm_loadu_si128(src.cast()),
+            16 => _mm_add_epi16(
+                _mm_loadu_si128(src.cast()),
+                _mm_loadu_si128(src.add(8).cast()),
+            ),
+            32 => {
+                let mut words = _mm_add_epi16(
+                    _mm_loadu_si128(src.cast()),
+                    _mm_loadu_si128(src.add(8).cast()),
+                );
+                words = _mm_add_epi16(words, _mm_loadu_si128(src.add(16).cast()));
+                _mm_add_epi16(words, _mm_loadu_si128(src.add(24).cast()))
+            }
+            64 => {
+                let mut even = _mm_add_epi16(
+                    _mm_loadu_si128(src.cast()),
+                    _mm_loadu_si128(src.add(16).cast()),
+                );
+                even = _mm_add_epi16(even, _mm_loadu_si128(src.add(32).cast()));
+                even = _mm_add_epi16(even, _mm_loadu_si128(src.add(48).cast()));
+                let mut odd = _mm_add_epi16(
+                    _mm_loadu_si128(src.add(8).cast()),
+                    _mm_loadu_si128(src.add(24).cast()),
+                );
+                odd = _mm_add_epi16(odd, _mm_loadu_si128(src.add(40).cast()));
+                odd = _mm_add_epi16(odd, _mm_loadu_si128(src.add(56).cast()));
+                _mm_add_epi16(even, odd)
+            }
+            _ => unreachable!("AV1 intra block edge has a power-of-two length"),
+        };
+        let zero = _mm_setzero_si128();
+        let sums = _mm_add_epi32(
+            _mm_unpacklo_epi16(words, zero),
+            _mm_unpackhi_epi16(words, zero),
+        );
+        let sums = _mm_add_epi32(sums, _mm_unpackhi_epi64(sums, sums));
+        _mm_add_epi32(sums, _mm_shufflelo_epi16::<0x4e>(sums))
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn splat_dc_8bpc_ssse3<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        width: usize,
+        height: usize,
+        values: __m128i,
+    ) {
+        // SAFETY: The caller provides a writable `width` by `height` output block.
+        let row = |y| {
+            (dst + (y as isize * dst.pixel_stride::<BD>()))
+                .as_mut_ptr::<BD>()
+                .cast::<u8>()
+        };
+        match width {
+            4 => for y in (0..height).step_by(4) {
+                store_4_ssse3::<BD>(row(y).cast(), values);
+                store_4_ssse3::<BD>(row(y + 1).cast(), values);
+                store_4_ssse3::<BD>(row(y + 2).cast(), values);
+                store_4_ssse3::<BD>(row(y + 3).cast(), values);
+            },
+            8 => for y in (0..height).step_by(4) {
+                _mm_storel_epi64(row(y).cast(), values);
+                _mm_storel_epi64(row(y + 1).cast(), values);
+                _mm_storel_epi64(row(y + 2).cast(), values);
+                _mm_storel_epi64(row(y + 3).cast(), values);
+            },
+            16 => for y in (0..height).step_by(4) {
+                _mm_storeu_si128(row(y).cast(), values);
+                _mm_storeu_si128(row(y + 1).cast(), values);
+                _mm_storeu_si128(row(y + 2).cast(), values);
+                _mm_storeu_si128(row(y + 3).cast(), values);
+            },
+            32 => for y in (0..height).step_by(4) {
+                for y in y..y + 4 {
+                    _mm_storeu_si128(row(y).cast(), values);
+                    _mm_storeu_si128(row(y).add(16).cast(), values);
+                }
+            },
+            64 => for y in (0..height).step_by(2) {
+                for y in y..y + 2 {
+                    _mm_storeu_si128(row(y).cast(), values);
+                    _mm_storeu_si128(row(y).add(16).cast(), values);
+                    _mm_storeu_si128(row(y).add(32).cast(), values);
+                    _mm_storeu_si128(row(y).add(48).cast(), values);
+                }
+            },
+            _ => unreachable!("AV1 intra block width is a power of two"),
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn splat_dc_16bpc_ssse3<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        width: usize,
+        height: usize,
+        values: __m128i,
+    ) {
+        // SAFETY: The caller provides a writable `width` by `height` output block.
+        let row = |y| {
+            (dst + (y as isize * dst.pixel_stride::<BD>()))
+                .as_mut_ptr::<BD>()
+                .cast::<u16>()
+        };
+        match width {
+            4 => for y in (0..height).step_by(4) {
+                _mm_storel_epi64(row(y).cast(), values);
+                _mm_storel_epi64(row(y + 1).cast(), values);
+                _mm_storel_epi64(row(y + 2).cast(), values);
+                _mm_storel_epi64(row(y + 3).cast(), values);
+            },
+            8 => for y in (0..height).step_by(4) {
+                _mm_storeu_si128(row(y).cast(), values);
+                _mm_storeu_si128(row(y + 1).cast(), values);
+                _mm_storeu_si128(row(y + 2).cast(), values);
+                _mm_storeu_si128(row(y + 3).cast(), values);
+            },
+            16 => for y in (0..height).step_by(4) {
+                for y in y..y + 4 {
+                    _mm_storeu_si128(row(y).cast(), values);
+                    _mm_storeu_si128(row(y).add(8).cast(), values);
+                }
+            },
+            32 => for y in (0..height).step_by(2) {
+                for y in y..y + 2 {
+                    _mm_storeu_si128(row(y).cast(), values);
+                    _mm_storeu_si128(row(y).add(8).cast(), values);
+                    _mm_storeu_si128(row(y).add(16).cast(), values);
+                    _mm_storeu_si128(row(y).add(24).cast(), values);
+                }
+            },
+            64 => for y in 0..height {
+                _mm_storeu_si128(row(y).cast(), values);
+                _mm_storeu_si128(row(y).add(8).cast(), values);
+                _mm_storeu_si128(row(y).add(16).cast(), values);
+                _mm_storeu_si128(row(y).add(24).cast(), values);
+                _mm_storeu_si128(row(y).add(32).cast(), values);
+                _mm_storeu_si128(row(y).add(40).cast(), values);
+                _mm_storeu_si128(row(y).add(48).cast(), values);
+                _mm_storeu_si128(row(y).add(56).cast(), values);
+            },
+            _ => unreachable!("AV1 intra block width is a power of two"),
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn dc_8bpc_ssse3<const DC_GEN: u8>(
+        topleft: *const u8,
+        width: usize,
+        height: usize,
+    ) -> __m128i {
+        // SAFETY: The caller supplies readable top and left edge pixels.
+        let zero = _mm_setzero_si128();
+        let top = topleft.add(1);
+        let left = topleft.sub(height);
+        let mut dc = match DC_GEN {
+            x if x == DcGen::Top as u8 => _mm_add_epi16(
+                dc_sum_8bpc_ssse3(top, width),
+                _mm_avg_epu16(_mm_cvtsi32_si128(width as c_int), zero),
+            ),
+            x if x == DcGen::Left as u8 => _mm_add_epi16(
+                dc_sum_8bpc_ssse3(left, height),
+                _mm_avg_epu16(_mm_cvtsi32_si128(height as c_int), zero),
+            ),
+            x if x == DcGen::TopLeft as u8 => _mm_add_epi16(
+                _mm_add_epi16(
+                    dc_sum_8bpc_ssse3(top, width),
+                    dc_sum_8bpc_ssse3(left, height),
+                ),
+                _mm_cvtsi32_si128(((width + height) >> 1) as c_int),
+            ),
+            _ => unreachable!("valid DcGen discriminant"),
+        };
+        let total = match DC_GEN {
+            x if x == DcGen::Top as u8 => width,
+            x if x == DcGen::Left as u8 => height,
+            _ => width + height,
+        };
+        dc = _mm_srl_epi16(dc, _mm_cvtsi32_si128(total.trailing_zeros() as c_int));
+        if DC_GEN == DcGen::TopLeft as u8 && width != height {
+            let multiplier = if width > height * 2 || height > width * 2 { 0x3334 } else { 0x5556 };
+            dc = _mm_mulhi_epu16(dc, _mm_set1_epi16(multiplier));
+        }
+        _mm_shuffle_epi8(dc, zero)
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn dc_16bpc_ssse3<const DC_GEN: u8>(
+        topleft: *const u16,
+        width: usize,
+        height: usize,
+    ) -> __m128i {
+        // SAFETY: The caller supplies readable top and left edge pixels.
+        let zero = _mm_setzero_si128();
+        let top = topleft.add(1);
+        let left = topleft.sub(height);
+        let mut dc = match DC_GEN {
+            x if x == DcGen::Top as u8 => _mm_add_epi32(
+                dc_sum_16bpc_ssse3(top, width),
+                _mm_avg_epu16(_mm_cvtsi32_si128(width as c_int), zero),
+            ),
+            x if x == DcGen::Left as u8 => _mm_add_epi32(
+                dc_sum_16bpc_ssse3(left, height),
+                _mm_avg_epu16(_mm_cvtsi32_si128(height as c_int), zero),
+            ),
+            x if x == DcGen::TopLeft as u8 => _mm_add_epi32(
+                _mm_add_epi32(
+                    dc_sum_16bpc_ssse3(top, width),
+                    dc_sum_16bpc_ssse3(left, height),
+                ),
+                _mm_cvtsi32_si128(((width + height) >> 1) as c_int),
+            ),
+            _ => unreachable!("valid DcGen discriminant"),
+        };
+        let total = match DC_GEN {
+            x if x == DcGen::Top as u8 => width,
+            x if x == DcGen::Left as u8 => height,
+            _ => width + height,
+        };
+        dc = _mm_srl_epi32(dc, _mm_cvtsi32_si128(total.trailing_zeros() as c_int));
+        if DC_GEN == DcGen::TopLeft as u8 && width != height {
+            let multiplier = if width > height * 2 || height > width * 2 { 0x6667 } else { 0xAAABu16 as i16 };
+            dc = _mm_mulhi_epu16(dc, _mm_set1_epi16(multiplier));
+            dc = _mm_srli_epi16::<1>(dc);
+        }
+        let dc = _mm_shufflelo_epi16::<0>(dc);
+        _mm_unpacklo_epi64(dc, dc)
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn ipred_dc_ssse3_erased<BD: BitDepth, const DC_GEN: u8>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        _topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let width = width as usize;
+        let height = height as usize;
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values = unsafe { dc_8bpc_ssse3::<DC_GEN>(topleft.cast(), width, height) };
+            // SAFETY: This function requires SSSE3 and the dispatch checks the same CPU flag.
+            unsafe { splat_dc_8bpc_ssse3::<BD>(dst, width, height, values) };
+        } else {
+            let values = unsafe { dc_16bpc_ssse3::<DC_GEN>(topleft.cast(), width, height) };
+            // SAFETY: This function requires SSSE3 and the dispatch checks the same CPU flag.
+            unsafe { splat_dc_16bpc_ssse3::<BD>(dst, width, height, values) };
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe extern "C" fn ipred_dc_128_ssse3_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        _topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        bitdepth_max: c_int,
+        _topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `angular_ipred::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let width = width as usize;
+        let height = height as usize;
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values = _mm_set1_epi8(-128);
+            // SAFETY: This function requires SSSE3 and the dispatch checks the same CPU flag.
+            unsafe { splat_dc_8bpc_ssse3::<BD>(dst, width, height, values) };
+        } else {
+            // This selects `pw_512` or the adjacent `pw_2048`, exactly as
+            // the assembly's `bitdepth_max >> 11` table index does.
+            let dc = if bitdepth_max >> 11 == 0 { 512 } else { 2048 };
+            let values = _mm_set1_epi16(dc);
+            // SAFETY: This function requires SSSE3 and the dispatch checks the same CPU flag.
+            unsafe { splat_dc_16bpc_ssse3::<BD>(dst, width, height, values) };
+        }
+    }
 
     // Rust does not expose a direct `movd xmm, m32` store intrinsic.  This is
     // the four-byte vector store used by the SSSE3 8-bit width-four paths.
@@ -2398,6 +2749,16 @@ impl Rav1dIntraPredDSPContext {
     #[inline(always)]
     const fn init_rust_simd_x86_64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::SSSE3) {
+            self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
+                sse2::ipred_dc_ssse3_erased::<BD, { DcGen::TopLeft as u8 }>,
+            );
+            self.intra_pred[DC_128_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_dc_128_ssse3_erased::<BD>);
+            self.intra_pred[TOP_DC_PRED as usize] =
+                angular_ipred::Fn::new(sse2::ipred_dc_ssse3_erased::<BD, { DcGen::Top as u8 }>);
+            self.intra_pred[LEFT_DC_PRED as usize] = angular_ipred::Fn::new(
+                sse2::ipred_dc_ssse3_erased::<BD, { DcGen::Left as u8 }>,
+            );
             self.intra_pred[HOR_PRED as usize] =
                 angular_ipred::Fn::new(sse2::ipred_h_ssse3_erased::<BD>);
             self.intra_pred[VERT_PRED as usize] =
