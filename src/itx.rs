@@ -1293,6 +1293,139 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
+    unsafe fn adst16_neon(
+        [
+            in0, in1, in2, in3, in4, in5, in6, in7, in8, in9, in10, in11, in12, in13, in14,
+            in15,
+        ]: [int32x4_t; 16],
+        min: int32x4_t,
+        max: int32x4_t,
+    ) -> [int32x4_t; 16] {
+        let round12 = vdupq_n_s32(2048);
+        let round11 = vdupq_n_s32(1024);
+        let round8 = vdupq_n_s32(128);
+        let zero = vdupq_n_s32(0);
+        let clip = |value| vminq_s32(vmaxq_s32(value, min), max);
+        let mul_add12 = |a, a_mul, b, b_mul| {
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(vmulq_n_s32(a, a_mul), vmulq_n_s32(b, b_mul)),
+                round12,
+            ))
+        };
+
+        let mut t0 = vaddq_s32(mul_add12(in15, -5, in0, 201), in15);
+        let mut t1 = vsubq_s32(mul_add12(in15, 201, in0, 5), in0);
+        let mut t2 = vaddq_s32(mul_add12(in13, -123, in2, 995), in13);
+        let mut t3 = vsubq_s32(mul_add12(in13, 995, in2, 123), in2);
+        let mut t4 = vaddq_s32(mul_add12(in11, -393, in4, 1751), in11);
+        let mut t5 = vsubq_s32(mul_add12(in11, 1751, in4, 393), in4);
+        let mut t6 = vshrq_n_s32::<11>(vaddq_s32(
+            vaddq_s32(vmulq_n_s32(in9, 1645), vmulq_n_s32(in6, 1220)),
+            round11,
+        ));
+        let mut t7 = vshrq_n_s32::<11>(vaddq_s32(
+            vsubq_s32(vmulq_n_s32(in9, 1220), vmulq_n_s32(in6, 1645)),
+            round11,
+        ));
+        let mut t8 = vaddq_s32(mul_add12(in7, 2751, in8, -1061), in8);
+        let mut t9 = vaddq_s32(mul_add12(in7, -1061, in8, -2751), in7);
+        let mut t10 = vaddq_s32(mul_add12(in5, 2106, in10, -583), in10);
+        let mut t11 = vaddq_s32(mul_add12(in5, -583, in10, -2106), in5);
+        let mut t12 = vaddq_s32(mul_add12(in3, 1380, in12, -239), in12);
+        let mut t13 = vaddq_s32(mul_add12(in3, -239, in12, -1380), in3);
+        let mut t14 = vaddq_s32(mul_add12(in1, 601, in14, -44), in14);
+        let mut t15 = vaddq_s32(mul_add12(in1, -44, in14, -601), in1);
+
+        let t0a = clip(vaddq_s32(t0, t8));
+        let t1a = clip(vaddq_s32(t1, t9));
+        let mut t2a = clip(vaddq_s32(t2, t10));
+        let mut t3a = clip(vaddq_s32(t3, t11));
+        let mut t4a = clip(vaddq_s32(t4, t12));
+        let mut t5a = clip(vaddq_s32(t5, t13));
+        let mut t6a = clip(vaddq_s32(t6, t14));
+        let mut t7a = clip(vaddq_s32(t7, t15));
+        let mut t8a = clip(vsubq_s32(t0, t8));
+        let mut t9a = clip(vsubq_s32(t1, t9));
+        let mut t10a = clip(vsubq_s32(t2, t10));
+        let mut t11a = clip(vsubq_s32(t3, t11));
+        let mut t12a = clip(vsubq_s32(t4, t12));
+        let mut t13a = clip(vsubq_s32(t5, t13));
+        let mut t14a = clip(vsubq_s32(t6, t14));
+        let mut t15a = clip(vsubq_s32(t7, t15));
+
+        t8 = vaddq_s32(mul_add12(t8a, -79, t9a, 799), t8a);
+        t9 = vsubq_s32(mul_add12(t8a, 799, t9a, 79), t9a);
+        t10 = vaddq_s32(mul_add12(t10a, 2276, t11a, -690), t11a);
+        t11 = vaddq_s32(mul_add12(t10a, -690, t11a, -2276), t10a);
+        t12 = vaddq_s32(mul_add12(t13a, -79, t12a, -799), t13a);
+        t13 = vaddq_s32(mul_add12(t13a, 799, t12a, -79), t12a);
+        t14 = vsubq_s32(mul_add12(t15a, 2276, t14a, 690), t14a);
+        t15 = vaddq_s32(mul_add12(t15a, -690, t14a, 2276), t15a);
+
+        t0 = clip(vaddq_s32(t0a, t4a));
+        t1 = clip(vaddq_s32(t1a, t5a));
+        t2 = clip(vaddq_s32(t2a, t6a));
+        t3 = clip(vaddq_s32(t3a, t7a));
+        t4 = clip(vsubq_s32(t0a, t4a));
+        t5 = clip(vsubq_s32(t1a, t5a));
+        t6 = clip(vsubq_s32(t2a, t6a));
+        t7 = clip(vsubq_s32(t3a, t7a));
+        t8a = clip(vaddq_s32(t8, t12));
+        t9a = clip(vaddq_s32(t9, t13));
+        t10a = clip(vaddq_s32(t10, t14));
+        t11a = clip(vaddq_s32(t11, t15));
+        t12a = clip(vsubq_s32(t8, t12));
+        t13a = clip(vsubq_s32(t9, t13));
+        t14a = clip(vsubq_s32(t10, t14));
+        t15a = clip(vsubq_s32(t11, t15));
+
+        t4a = vaddq_s32(mul_add12(t4, -312, t5, 1567), t4);
+        t5a = vsubq_s32(mul_add12(t4, 1567, t5, 312), t5);
+        t6a = vaddq_s32(mul_add12(t7, -312, t6, -1567), t7);
+        t7a = vaddq_s32(mul_add12(t7, 1567, t6, -312), t6);
+        t12 = vaddq_s32(mul_add12(t12a, -312, t13a, 1567), t12a);
+        t13 = vsubq_s32(mul_add12(t12a, 1567, t13a, 312), t13a);
+        t14 = vaddq_s32(mul_add12(t15a, -312, t14a, -1567), t15a);
+        t15 = vaddq_s32(mul_add12(t15a, 1567, t14a, -312), t14a);
+
+        let out0 = clip(vaddq_s32(t0, t2));
+        let out15 = vsubq_s32(zero, clip(vaddq_s32(t1, t3)));
+        t2a = clip(vsubq_s32(t0, t2));
+        t3a = clip(vsubq_s32(t1, t3));
+        let out3 = vsubq_s32(zero, clip(vaddq_s32(t4a, t6a)));
+        let out12 = clip(vaddq_s32(t5a, t7a));
+        t6 = clip(vsubq_s32(t4a, t6a));
+        t7 = clip(vsubq_s32(t5a, t7a));
+        let out1 = vsubq_s32(zero, clip(vaddq_s32(t8a, t10a)));
+        let out14 = clip(vaddq_s32(t9a, t11a));
+        t10 = clip(vsubq_s32(t8a, t10a));
+        t11 = clip(vsubq_s32(t9a, t11a));
+        let out2 = clip(vaddq_s32(t12, t14));
+        let out13 = vsubq_s32(zero, clip(vaddq_s32(t13, t15)));
+        t14a = clip(vsubq_s32(t12, t14));
+        t15a = clip(vsubq_s32(t13, t15));
+        let scale = |value| vshrq_n_s32::<8>(vaddq_s32(vmulq_n_s32(value, 181), round8));
+        [
+            out0,
+            out1,
+            out2,
+            out3,
+            scale(vaddq_s32(t6, t7)),
+            vsubq_s32(zero, scale(vaddq_s32(t14a, t15a))),
+            scale(vaddq_s32(t10, t11)),
+            vsubq_s32(zero, scale(vaddq_s32(t2a, t3a))),
+            scale(vsubq_s32(t2a, t3a)),
+            vsubq_s32(zero, scale(vsubq_s32(t10, t11))),
+            scale(vsubq_s32(t14a, t15a)),
+            vsubq_s32(zero, scale(vsubq_s32(t6, t7))),
+            out12,
+            out13,
+            out14,
+            out15,
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
     unsafe fn adst4_with_flip_neon(values: int32x4_t, flip: bool) -> int32x4_t {
         let values = unsafe { adst4_neon(values) };
         if !flip {
@@ -3246,6 +3379,45 @@ mod neon {
                     }
                     assert_eq!(actual, expected, "flip={flip}");
                 }
+            }
+        }
+
+        #[test]
+        fn adst16_neon_matches_scalar_transform() {
+            let cases: [[i32; 16]; 4] = core::array::from_fn(|lane| {
+                core::array::from_fn(|i| match lane {
+                    0 => i as i32 * 17 - 127,
+                    1 => i as i32 * 113 - 901,
+                    2 => i as i32 * 701 - 5_255,
+                    _ => i as i32 * 4_001 - 30_007,
+                })
+            });
+            let values = unsafe {
+                core::array::from_fn(|i| {
+                    let lanes = [cases[0][i], cases[1][i], cases[2][i], cases[3][i]];
+                    vld1q_s32(lanes.as_ptr())
+                })
+            };
+            let min = unsafe { vdupq_n_s32(i16::MIN as i32) };
+            let max = unsafe { vdupq_n_s32(i16::MAX as i32) };
+            let values = unsafe { adst16_neon(values, min, max) };
+            let mut actual = [[0i32; 16]; 4];
+            for (i, value) in values.into_iter().enumerate() {
+                let mut lanes = [0i32; 4];
+                // SAFETY: `lanes` has exactly four writable i32 lanes.
+                unsafe { vst1q_s32(lanes.as_mut_ptr(), value) };
+                for (actual, lane) in actual.iter_mut().zip(lanes) {
+                    actual[i] = lane;
+                }
+            }
+            for (actual, mut expected) in actual.into_iter().zip(cases) {
+                rav1d_inv_adst16_1d_c(
+                    &mut expected,
+                    1.try_into().unwrap(),
+                    i16::MIN as i32,
+                    i16::MAX as i32,
+                );
+                assert_eq!(actual, expected);
             }
         }
 
