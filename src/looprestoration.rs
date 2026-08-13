@@ -5659,9 +5659,7 @@ impl Rav1dLoopRestorationDSPContext {
             {
                 #[cfg(feature = "rust_simd")]
                 {
-                    return self
-                        .init_arm::<BD>(flags, bpc)
-                        .init_rust_simd_arm::<BD>(flags, bpc);
+                    return self.init_rust_simd_arm::<BD>(flags, bpc);
                 }
                 #[cfg(not(feature = "rust_simd"))]
                 {
