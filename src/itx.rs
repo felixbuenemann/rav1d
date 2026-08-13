@@ -1160,6 +1160,55 @@ mod neon {
         vaddq_s32(vaddq_s32(values, values), vshrq_n_s32::<11>(scaled))
     }
 
+    #[target_feature(enable = "neon")]
+    unsafe fn adst4_neon(values: int32x4_t) -> int32x4_t {
+        let in0 = vdupq_laneq_s32::<0>(values);
+        let in1 = vdupq_laneq_s32::<1>(values);
+        let in2 = vdupq_laneq_s32::<2>(values);
+        let in3 = vdupq_laneq_s32::<3>(values);
+        let round = vdupq_n_s32(2048);
+
+        let out0 = vaddq_s32(
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(
+                    vaddq_s32(vmulq_n_s32(in0, 1321), vmulq_n_s32(in1, -752)),
+                    vaddq_s32(vmulq_n_s32(in2, -293), vmulq_n_s32(in3, -1614)),
+                ),
+                round,
+            )),
+            vaddq_s32(vaddq_s32(in1, in2), in3),
+        );
+        let out1 = vaddq_s32(
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(
+                    vaddq_s32(vmulq_n_s32(in0, -1614), vmulq_n_s32(in1, -752)),
+                    vaddq_s32(vmulq_n_s32(in2, -1321), vmulq_n_s32(in3, 293)),
+                ),
+                round,
+            )),
+            vaddq_s32(vsubq_s32(in0, in3), in1),
+        );
+        let out2 = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vaddq_s32(vsubq_s32(in0, in2), in3), 209),
+            vdupq_n_s32(128),
+        ));
+        let out3 = vaddq_s32(
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(
+                    vaddq_s32(vmulq_n_s32(in0, -293), vmulq_n_s32(in1, 752)),
+                    vaddq_s32(vmulq_n_s32(in2, -1614), vmulq_n_s32(in3, -1321)),
+                ),
+                round,
+            )),
+            vsubq_s32(vaddq_s32(in0, in2), in1),
+        );
+
+        let mut out = vsetq_lane_s32::<0>(vgetq_lane_s32::<0>(out0), values);
+        out = vsetq_lane_s32::<1>(vgetq_lane_s32::<0>(out1), out);
+        out = vsetq_lane_s32::<2>(vgetq_lane_s32::<0>(out2), out);
+        vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(out3), out)
+    }
+
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
@@ -1199,6 +1248,61 @@ mod neon {
 
         rows = unsafe { transpose_4x4_neon(rows) };
         rows = rows.map(|row| unsafe { identity4_neon(row) });
+        rows = unsafe { transpose_4x4_neon(rows) };
+        let mut values = [[0i32; 4]; 4];
+        for (row, values) in rows.into_iter().zip(&mut values) {
+            // SAFETY: `values` has exactly four writable i32 lanes.
+            unsafe { vst1q_s32(values.as_mut_ptr(), row) };
+        }
+
+        for (y, values) in values.into_iter().enumerate() {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(4);
+            for (dst, value) in row.iter_mut().zip(values) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + (value + 8 >> 4));
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_adst_adst_4x4_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let coeff = &mut coeff[..16];
+        let bd = BD::from_c(bitdepth_max);
+        let col_clip_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 5
+        };
+        let col_clip_max = !col_clip_min;
+
+        let rows: [[i32; 4]; 4] =
+            core::array::from_fn(|y| core::array::from_fn(|x| coeff[y + x * 4].as_::<i32>()));
+        // SAFETY: Every input row contains exactly four i32 lanes.
+        let mut rows = unsafe { rows.map(|row| vld1q_s32(row.as_ptr())) };
+        rows = rows.map(|row| unsafe { adst4_neon(row) });
+        let col_min = vdupq_n_s32(col_clip_min);
+        let col_max = vdupq_n_s32(col_clip_max);
+        rows = rows.map(|row| vminq_s32(vmaxq_s32(row, col_min), col_max));
+        coeff.fill(0.into());
+
+        rows = unsafe { transpose_4x4_neon(rows) };
+        rows = rows.map(|row| unsafe { adst4_neon(row) });
         rows = unsafe { transpose_4x4_neon(rows) };
         let mut values = [[0i32; 4]; 4];
         for (row, values) in rows.into_iter().zip(&mut values) {
@@ -2109,6 +2213,64 @@ mod neon {
                 1,
                 bd16,
             );
+            assert_eq!(scalar_pixels.0, neon_pixels.0);
+            assert_eq!(scalar_coeff, neon_coeff);
+        }
+
+        #[test]
+        fn adst4x4_neon_matches_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned8([u8; 64]);
+            let mut scalar_pixels = Aligned8(core::array::from_fn(|i| 96 + i as u8));
+            let mut neon_pixels = Aligned8(scalar_pixels.0);
+            let scalar_dst =
+                Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, 4);
+            let neon_dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, 4);
+            let coeff: [i16; 16] = core::array::from_fn(|i| (i as i16 * 13) - 96);
+            let mut scalar_coeff = coeff;
+            let mut neon_coeff = coeff;
+            let bd8 = BitDepth8::new(());
+
+            inv_txfm_add_rust::<4, 4, ADST_ADST, BitDepth8>(
+                scalar_dst.with_offset::<BitDepth8>(),
+                &mut scalar_coeff,
+                1,
+                bd8,
+            );
+            itxfm::Fn::new(inv_txfm_add_adst_adst_4x4_neon_erased::<BitDepth8>).call::<BitDepth8>(
+                neon_dst.with_offset::<BitDepth8>(),
+                &mut neon_coeff,
+                1,
+                bd8,
+            );
+            assert_eq!(scalar_pixels.0, neon_pixels.0);
+            assert_eq!(scalar_coeff, neon_coeff);
+
+            #[repr(align(64))]
+            struct Aligned16([u16; 64]);
+            let mut scalar_pixels = Aligned16(core::array::from_fn(|i| 768 + i as u16));
+            let mut neon_pixels = Aligned16(scalar_pixels.0);
+            let scalar_dst =
+                Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, 4);
+            let neon_dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, 4);
+            let coeff: [i32; 16] = core::array::from_fn(|i| (i as i32 * 131) - 960);
+            let mut scalar_coeff = coeff;
+            let mut neon_coeff = coeff;
+            let bd16 = BitDepth16::new(1023);
+
+            inv_txfm_add_rust::<4, 4, ADST_ADST, BitDepth16>(
+                scalar_dst.with_offset::<BitDepth16>(),
+                &mut scalar_coeff,
+                1,
+                bd16,
+            );
+            itxfm::Fn::new(inv_txfm_add_adst_adst_4x4_neon_erased::<BitDepth16>)
+                .call::<BitDepth16>(
+                    neon_dst.with_offset::<BitDepth16>(),
+                    &mut neon_coeff,
+                    1,
+                    bd16,
+                );
             assert_eq!(scalar_pixels.0, neon_pixels.0);
             assert_eq!(scalar_coeff, neon_coeff);
         }
@@ -3296,6 +3458,8 @@ impl Rav1dInvTxfmDSPContext {
                 itxfm::Fn::new(neon::inv_txfm_add_wht_wht_4x4_neon_erased::<BD>);
             self.itxfm_add[tx][IDTX as usize] =
                 itxfm::Fn::new(neon::inv_txfm_add_idtx_4x4_neon_erased::<BD>);
+            self.itxfm_add[tx][ADST_ADST as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_adst_adst_4x4_neon_erased::<BD>);
             let tx = TxfmSize::from_wh(4, 8) as usize;
             self.itxfm_add[tx][IDTX as usize] =
                 itxfm::Fn::new(neon::inv_txfm_add_idtx_4x8_neon_erased::<BD>);
