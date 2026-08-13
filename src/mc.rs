@@ -11859,7 +11859,8 @@ mod neon {
         vcombine_u8,
         vdup_n_s16, vdup_n_u16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
         vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_s16, vget_high_s8, vget_high_u16,
-        vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
+        vget_high_u8, vget_lane_u32, vgetq_lane_s32, vget_low_s16, vget_low_s8, vget_low_u16,
+        vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_lane_u8,
         vld1_s16, vld1_u16, vld1_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16,
         vld1q_u8, vld2_dup_u8, vext_u8, vextq_u16, vextq_u8, vmaxq_s16, vmin_u16,
@@ -11887,8 +11888,8 @@ mod neon {
     use neon_arch::{vpaddq_u16, vtrn1q_u64, vtrn2q_u64};
 
     use super::{
-        dav1d_obmc_masks, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
-        Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, MID_STRIDE,
+        dav1d_obmc_masks, get_filter, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
+        Filter2d, Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, MID_STRIDE,
         SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
 
@@ -13207,6 +13208,319 @@ mod neon {
                 dx as usize,
                 dy as usize,
                 bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn dot_8_i16_neon(samples: int16x8_t, filter: &[i8; 8]) -> i32 {
+        let filter = filter.map(i16::from);
+        let filter = unsafe { vld1q_s16(filter.as_ptr()) };
+        let sum = vaddq_s32(
+            vmull_s16(vget_low_s16(samples), vget_low_s16(filter)),
+            vmull_s16(vget_high_s16(samples), vget_high_s16(filter)),
+        );
+        vgetq_lane_s32::<0>(sum)
+            + vgetq_lane_s32::<1>(sum)
+            + vgetq_lane_s32::<2>(sum)
+            + vgetq_lane_s32::<3>(sum)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn dot_8_u8_neon(src: *const u8, filter: &[i8; 8]) -> i32 {
+        let samples = vreinterpretq_s16_u16(vmovl_u8(unsafe { vld1_u8(src) }));
+        unsafe { dot_8_i16_neon(samples, filter) }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn dot_8_u8_vertical_neon(src: *const u8, stride: isize, filter: &[i8; 8]) -> i32 {
+        let samples = [
+            i16::from(unsafe { src.offset(-3 * stride).read() }),
+            i16::from(unsafe { src.offset(-2 * stride).read() }),
+            i16::from(unsafe { src.offset(-stride).read() }),
+            i16::from(unsafe { src.read() }),
+            i16::from(unsafe { src.offset(stride).read() }),
+            i16::from(unsafe { src.offset(2 * stride).read() }),
+            i16::from(unsafe { src.offset(3 * stride).read() }),
+            i16::from(unsafe { src.offset(4 * stride).read() }),
+        ];
+        unsafe { dot_8_i16_neon(vld1q_s16(samples.as_ptr()), filter) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn put_8tap_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
+        let (hf, vf) = filter.hv();
+        let (fh, fv) = (get_filter(mx, w, hf), get_filter(my, h, vf));
+        if let (Some(fh), Some(fv)) = (fh, fv) {
+            let mut mid = [[0i16; MID_STRIDE]; 135];
+            for y in 0..h + 7 {
+                for x in 0..w {
+                    mid[y][x] = ((unsafe {
+                        dot_8_u8_neon(
+                            src.offset((y as isize - 3) * src_stride + x as isize - 3),
+                            fh,
+                        )
+                    } + 2)
+                        >> 2) as i16;
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let samples = [
+                        mid[y][x],
+                        mid[y + 1][x],
+                        mid[y + 2][x],
+                        mid[y + 3][x],
+                        mid[y + 4][x],
+                        mid[y + 5][x],
+                        mid[y + 6][x],
+                        mid[y + 7][x],
+                    ];
+                    let value =
+                        (unsafe { dot_8_i16_neon(vld1q_s16(samples.as_ptr()), fv) } + 128) >> 8;
+                    unsafe {
+                        dst.offset(y as isize * dst_stride)
+                            .add(x)
+                            .write(value.clamp(0, 255) as u8)
+                    };
+                }
+            }
+        } else if let Some(fh) = fh {
+            for y in 0..h {
+                for x in 0..w {
+                    let value = (unsafe {
+                        dot_8_u8_neon(src.offset(y as isize * src_stride + x as isize - 3), fh)
+                    } + 34)
+                        >> 6;
+                    unsafe {
+                        dst.offset(y as isize * dst_stride)
+                            .add(x)
+                            .write(value.clamp(0, 255) as u8)
+                    };
+                }
+            }
+        } else if let Some(fv) = fv {
+            for y in 0..h {
+                for x in 0..w {
+                    let value = (unsafe {
+                        dot_8_u8_vertical_neon(
+                            src.offset(y as isize * src_stride + x as isize),
+                            src_stride,
+                            fv,
+                        )
+                    } + 32)
+                        >> 6;
+                    unsafe {
+                        dst.offset(y as isize * dst_stride)
+                            .add(x)
+                            .write(value.clamp(0, 255) as u8)
+                    };
+                }
+            }
+        } else {
+            for y in 0..h {
+                let mut x = 0;
+                while x + 8 <= w {
+                    unsafe {
+                        vst1_u8(
+                            dst.offset(y as isize * dst_stride).add(x),
+                            vld1_u8(src.offset(y as isize * src_stride).add(x)),
+                        )
+                    };
+                    x += 8;
+                }
+                while x < w {
+                    unsafe {
+                        dst.offset(y as isize * dst_stride)
+                            .add(x)
+                            .write(src.offset(y as isize * src_stride).add(x).read())
+                    };
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn prep_8tap_8bpc_neon_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        my: usize,
+        filter: Filter2d,
+    ) {
+        assert!(w <= MID_STRIDE && h <= 128 && mx < 16 && my < 16);
+        let (hf, vf) = filter.hv();
+        let (fh, fv) = (get_filter(mx, w, hf), get_filter(my, h, vf));
+        if let (Some(fh), Some(fv)) = (fh, fv) {
+            let mut mid = [[0i16; MID_STRIDE]; 135];
+            for y in 0..h + 7 {
+                for x in 0..w {
+                    mid[y][x] = ((unsafe {
+                        dot_8_u8_neon(
+                            src.offset((y as isize - 3) * src_stride + x as isize - 3),
+                            fh,
+                        )
+                    } + 2)
+                        >> 2) as i16;
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let samples = [
+                        mid[y][x],
+                        mid[y + 1][x],
+                        mid[y + 2][x],
+                        mid[y + 3][x],
+                        mid[y + 4][x],
+                        mid[y + 5][x],
+                        mid[y + 6][x],
+                        mid[y + 7][x],
+                    ];
+                    let value =
+                        (unsafe { dot_8_i16_neon(vld1q_s16(samples.as_ptr()), fv) } + 32) >> 6;
+                    unsafe { tmp.add(y * w + x).write(value as i16 - 8192) };
+                }
+            }
+        } else if let Some(fh) = fh {
+            for y in 0..h {
+                for x in 0..w {
+                    let value = (unsafe {
+                        dot_8_u8_neon(src.offset(y as isize * src_stride + x as isize - 3), fh)
+                    } + 2)
+                        >> 2;
+                    unsafe { tmp.add(y * w + x).write(value as i16 - 8192) };
+                }
+            }
+        } else if let Some(fv) = fv {
+            for y in 0..h {
+                for x in 0..w {
+                    let value = (unsafe {
+                        dot_8_u8_vertical_neon(
+                            src.offset(y as isize * src_stride + x as isize),
+                            src_stride,
+                            fv,
+                        )
+                    } + 2)
+                        >> 2;
+                    unsafe { tmp.add(y * w + x).write(value as i16 - 8192) };
+                }
+            }
+        } else {
+            for y in 0..h {
+                let mut x = 0;
+                while x + 8 <= w {
+                    let pixels = vreinterpretq_s16_u16(vmovl_u8(unsafe {
+                        vld1_u8(src.offset(y as isize * src_stride).add(x))
+                    }));
+                    unsafe { vst1q_s16(tmp.add(y * w + x), vshlq_n_s16::<4>(pixels)) };
+                    x += 8;
+                }
+                while x < w {
+                    unsafe {
+                        tmp.add(y * w + x).write(
+                            (i16::from(src.offset(y as isize * src_stride).add(x).read()) << 4)
+                                - 8192,
+                        )
+                    };
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn put_8tap_8bpc_neon<const FILTER: usize>(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        assert!(
+            w > 0
+                && h > 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+                && filter != Filter2d::Bilinear
+        );
+        unsafe {
+            put_8tap_8bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                filter,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn prep_8tap_8bpc_neon<const FILTER: usize>(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let filter = Filter2d::from_repr(FILTER).expect("8-tap filter index");
+        assert!(
+            w > 0
+                && h > 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+                && filter != Filter2d::Bilinear
+        );
+        unsafe {
+            prep_8tap_8bpc_neon_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                filter,
             )
         };
     }
@@ -17422,6 +17736,25 @@ mod neon_tests {
             assert_eq!(got_tmp, expected_tmp, "bdmax={bitdepth_max}");
         }
     }
+
+    #[test]
+    fn dot_8_neon_matches_scalar_filters() {
+        let samples = [3u8, 17, 59, 101, 149, 203, 227, 251];
+        for filters in &dav1d_mc_subpel_filters.0 {
+            for filter in filters {
+                let expected = samples
+                    .iter()
+                    .zip(filter.iter())
+                    .map(|(&sample, &coeff)| i32::from(sample) * i32::from(coeff))
+                    .sum::<i32>();
+                // SAFETY: `samples` provides the eight consecutive input values.
+                assert_eq!(
+                    unsafe { neon::dot_8_u8_neon(samples.as_ptr(), &filter) },
+                    expected
+                );
+            }
+        }
+    }
 }
 
 fn w_avg_rust<BD: BitDepth>(
@@ -19145,6 +19478,102 @@ impl Rav1dMCDSPContext {
     #[inline(always)]
     const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
+            self.mc = self
+                .mc
+                .with_index(
+                    Filter2d::Regular8Tap as usize,
+                    mc::Fn::new(neon::put_8tap_8bpc_neon::<{ Filter2d::Regular8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::RegularSmooth8Tap as usize,
+                    mc::Fn::new(
+                        neon::put_8tap_8bpc_neon::<{ Filter2d::RegularSmooth8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::RegularSharp8Tap as usize,
+                    mc::Fn::new(
+                        neon::put_8tap_8bpc_neon::<{ Filter2d::RegularSharp8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::SmoothRegular8Tap as usize,
+                    mc::Fn::new(
+                        neon::put_8tap_8bpc_neon::<{ Filter2d::SmoothRegular8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::Smooth8Tap as usize,
+                    mc::Fn::new(neon::put_8tap_8bpc_neon::<{ Filter2d::Smooth8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::SmoothSharp8Tap as usize,
+                    mc::Fn::new(neon::put_8tap_8bpc_neon::<{ Filter2d::SmoothSharp8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::SharpRegular8Tap as usize,
+                    mc::Fn::new(
+                        neon::put_8tap_8bpc_neon::<{ Filter2d::SharpRegular8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::SharpSmooth8Tap as usize,
+                    mc::Fn::new(neon::put_8tap_8bpc_neon::<{ Filter2d::SharpSmooth8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::Sharp8Tap as usize,
+                    mc::Fn::new(neon::put_8tap_8bpc_neon::<{ Filter2d::Sharp8Tap as usize }>),
+                );
+            self.mct = self
+                .mct
+                .with_index(
+                    Filter2d::Regular8Tap as usize,
+                    mct::Fn::new(neon::prep_8tap_8bpc_neon::<{ Filter2d::Regular8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::RegularSmooth8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::RegularSmooth8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::RegularSharp8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::RegularSharp8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::SmoothRegular8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::SmoothRegular8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::Smooth8Tap as usize,
+                    mct::Fn::new(neon::prep_8tap_8bpc_neon::<{ Filter2d::Smooth8Tap as usize }>),
+                )
+                .with_index(
+                    Filter2d::SmoothSharp8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::SmoothSharp8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::SharpRegular8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::SharpRegular8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::SharpSmooth8Tap as usize,
+                    mct::Fn::new(
+                        neon::prep_8tap_8bpc_neon::<{ Filter2d::SharpSmooth8Tap as usize }>,
+                    ),
+                )
+                .with_index(
+                    Filter2d::Sharp8Tap as usize,
+                    mct::Fn::new(neon::prep_8tap_8bpc_neon::<{ Filter2d::Sharp8Tap as usize }>),
+                );
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(neon::put_bilin_8bpc_neon),
