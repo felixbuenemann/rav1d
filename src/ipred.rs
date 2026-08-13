@@ -2792,24 +2792,26 @@ mod neon_intrinsics {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vabsq_s32, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32, vcombine_s16,
-        vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8,
-        vget_low_s16, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
-        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
-        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
-        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
-        vsubq_s16,
+        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32,
+        vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
+        vdupq_n_u8, vget_high_s16, vget_low_s16, vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16,
+        vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8,
+        vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16,
+        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
+        vrev32q_s16, vshl_n_s16, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsub_s16, vsubq_s16, vuzp_s16,
     };
     #[cfg(target_arch = "arm")]
     use std::arch::arm::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vabsq_s32, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32, vcombine_s16,
-        vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8,
-        vget_low_s16, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
-        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
-        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
-        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
-        vsubq_s16,
+        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32,
+        vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
+        vdupq_n_u8, vget_high_s16, vget_low_s16, vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16,
+        vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8,
+        vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16,
+        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
+        vrev32q_s16, vshl_n_s16, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsub_s16, vsubq_s16, vuzp_s16,
     };
 
     use super::*;
@@ -3128,6 +3130,100 @@ mod neon_intrinsics {
                 let values = unsafe { cfl_pred_4_neon(ac, alpha, dc, bitdepth_max) };
                 unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
             }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn load8_pixels_i16<BD: BitDepth>(src: *const BD::Pixel) -> int16x8_t {
+        if matches!(BD::BPC, BPC::BPC8) {
+            vreinterpretq_s16_u16(vmovl_u8(unsafe { vld1_u8(src.cast()) }))
+        } else {
+            vreinterpretq_s16_u16(unsafe { vld1q_u16(src.cast()) })
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn pairwise_add4_neon(values: int16x8_t) -> int16x4_t {
+        let sums = vaddq_s16(values, vrev32q_s16(values));
+        vuzp_s16(vget_low_s16(sums), vget_high_s16(sums)).0
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cfl_ac_neon<BD: BitDepth, const IS_SS_HOR: bool, const IS_SS_VER: bool>(
+        ac: &mut [i16; SCRATCH_AC_TXTP_LEN],
+        y_src: Rav1dPictureDataComponentOffset,
+        w_pad: c_int,
+        h_pad: c_int,
+        width: usize,
+        height: usize,
+    ) {
+        let ac = &mut ac[..width * height];
+        let [w_pad, h_pad] = [w_pad, h_pad].map(|pad| usize::try_from(pad).unwrap() * 4);
+        assert!(w_pad < width);
+        assert!(h_pad < height);
+        let valid_width = width - w_pad;
+        let valid_height = height - h_pad;
+        let y_pxstride = y_src.pixel_stride::<BD>();
+        let ac_ptr = ac.as_mut_ptr();
+
+        for y in 0..valid_height {
+            let src = y_src + (y as isize * y_pxstride << IS_SS_VER as u8);
+            let src0 = src.as_ptr::<BD>();
+            let src1 = (src + y_pxstride).as_ptr::<BD>();
+            for x in (0..valid_width).step_by(4) {
+                let values = if IS_SS_HOR {
+                    let values =
+                        unsafe { pairwise_add4_neon(load8_pixels_i16::<BD>(src0.add(x * 2))) };
+                    if IS_SS_VER {
+                        vshl_n_s16::<1>(vadd_s16(values, unsafe {
+                            pairwise_add4_neon(load8_pixels_i16::<BD>(src1.add(x * 2)))
+                        }))
+                    } else {
+                        vshl_n_s16::<2>(values)
+                    }
+                } else {
+                    let values = unsafe { load4_pixels_i16::<BD>(src0.add(x)) };
+                    if IS_SS_VER {
+                        vshl_n_s16::<2>(vadd_s16(values, unsafe {
+                            load4_pixels_i16::<BD>(src1.add(x))
+                        }))
+                    } else {
+                        vshl_n_s16::<3>(values)
+                    }
+                };
+                unsafe { vst1_s16(ac_ptr.add(y * width + x), values) };
+            }
+
+            let padded = vdup_n_s16(unsafe { *ac_ptr.add(y * width + valid_width - 1) });
+            for x in (valid_width..width).step_by(4) {
+                unsafe { vst1_s16(ac_ptr.add(y * width + x), padded) };
+            }
+        }
+
+        for y in valid_height..height {
+            for x in (0..width).step_by(4) {
+                let values = unsafe { vld1_s16(ac_ptr.add((y - 1) * width + x)) };
+                unsafe { vst1_s16(ac_ptr.add(y * width + x), values) };
+            }
+        }
+
+        let mut sum_v = vdupq_n_s32(0);
+        for x in (0..width * height).step_by(4) {
+            sum_v = vaddq_s32(sum_v, vmovl_s16(unsafe { vld1_s16(ac_ptr.add(x)) }));
+        }
+        let mut sum = 1 << (width.trailing_zeros() + height.trailing_zeros()) >> 1;
+        sum += vgetq_lane_s32::<0>(sum_v);
+        sum += vgetq_lane_s32::<1>(sum_v);
+        sum += vgetq_lane_s32::<2>(sum_v);
+        sum += vgetq_lane_s32::<3>(sum_v);
+        let sum = (sum >> (width.trailing_zeros() + height.trailing_zeros())) as i16;
+        let sum = vdup_n_s16(sum);
+        for x in (0..width * height).step_by(4) {
+            let values = vsub_s16(unsafe { vld1_s16(ac_ptr.add(x)) }, sum);
+            unsafe { vst1_s16(ac_ptr.add(x), values) };
         }
     }
 
@@ -3542,6 +3638,31 @@ mod neon_intrinsics {
         unsafe { cfl_pred_neon::<BD>(dst, width as usize, height as usize, dc, ac, alpha, bd) };
     }
 
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_ac::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn cfl_ac_neon_erased<
+        BD: BitDepth,
+        const IS_SS_HOR: bool,
+        const IS_SS_VER: bool,
+    >(
+        ac: &mut [i16; SCRATCH_AC_TXTP_LEN],
+        _y_ptr: *const DynPixel,
+        _stride: ptrdiff_t,
+        w_pad: c_int,
+        h_pad: c_int,
+        cw: c_int,
+        ch: c_int,
+        y: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let y = unsafe { FFISafe::from_with_offset(y) };
+        unsafe {
+            cfl_ac_neon::<BD, IS_SS_HOR, IS_SS_VER>(ac, y, w_pad, h_pad, cw as usize, ch as usize)
+        };
+    }
+
     #[cfg(test)]
     mod tests {
         #[cfg(target_arch = "aarch64")]
@@ -3921,6 +4042,63 @@ mod neon_intrinsics {
         #[test]
         fn cfl_pred_neon_matches_scalar_16bpc() {
             cfl_pred_neon_matches_scalar::<BitDepth16>();
+        }
+
+        fn cfl_ac_neon_matches_scalar<
+            BD: BitDepth,
+            const IS_SS_HOR: bool,
+            const IS_SS_VER: bool,
+        >() {
+            const STRIDE: usize = 64;
+            #[repr(align(64))]
+            struct Aligned<T>(T);
+            let mut source = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+            for (i, pixel) in source.0.iter_mut().enumerate() {
+                *pixel = (((i * 71 + 29) & 255) as u16).as_::<BD::Pixel>();
+            }
+            let source_component = Rav1dPictureDataComponent::wrap_buf::<BD>(&mut source.0, STRIDE);
+            let source = source_component.with_offset::<BD>();
+            for (width, height, w_pad, h_pad) in
+                [(4, 4, 0, 0), (8, 16, 1, 2), (16, 8, 2, 1), (32, 32, 1, 1)]
+            {
+                let mut expected = [0i16; SCRATCH_AC_TXTP_LEN];
+                let mut actual = [0i16; SCRATCH_AC_TXTP_LEN];
+                cfl_ac_rust::<BD>(
+                    &mut expected,
+                    source,
+                    w_pad,
+                    h_pad,
+                    width,
+                    height,
+                    IS_SS_HOR,
+                    IS_SS_VER,
+                );
+                unsafe {
+                    cfl_ac_neon::<BD, IS_SS_HOR, IS_SS_VER>(
+                        &mut actual,
+                        source,
+                        w_pad,
+                        h_pad,
+                        width,
+                        height,
+                    )
+                };
+                assert_eq!(&actual[..width * height], &expected[..width * height]);
+            }
+        }
+
+        #[test]
+        fn cfl_ac_neon_matches_scalar_8bpc() {
+            cfl_ac_neon_matches_scalar::<BitDepth8, true, true>();
+            cfl_ac_neon_matches_scalar::<BitDepth8, true, false>();
+            cfl_ac_neon_matches_scalar::<BitDepth8, false, false>();
+        }
+
+        #[test]
+        fn cfl_ac_neon_matches_scalar_16bpc() {
+            cfl_ac_neon_matches_scalar::<BitDepth16, true, true>();
+            cfl_ac_neon_matches_scalar::<BitDepth16, true, false>();
+            cfl_ac_neon_matches_scalar::<BitDepth16, false, false>();
         }
     }
 }
@@ -5633,6 +5811,11 @@ impl Rav1dIntraPredDSPContext {
             self.cfl_pred[LEFT_DC_PRED as usize] = cfl_pred::Fn::new(
                 neon_intrinsics::ipred_cfl_neon_erased::<BD, { DcGen::Left as u8 }>,
             );
+            self.cfl_ac = enum_map!(Rav1dPixelLayoutSubSampled => cfl_ac::Fn; match key {
+                I420 => cfl_ac::Fn::new(neon_intrinsics::cfl_ac_neon_erased::<BD, true, true>),
+                I422 => cfl_ac::Fn::new(neon_intrinsics::cfl_ac_neon_erased::<BD, true, false>),
+                I444 => cfl_ac::Fn::new(neon_intrinsics::cfl_ac_neon_erased::<BD, false, false>),
+            });
         }
         self
     }
