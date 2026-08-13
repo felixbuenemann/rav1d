@@ -207,16 +207,8 @@ mod asm {
         let arm64_generic = &["looprestoration_common"][..];
         let arm_dotprod = &["mc_dotprod"][..];
         let arm_sve_bpc16 = &["mc16_sve"][..];
-        let arm_bpc8 = &[
-            "cdef",
-            "filmgrain",
-            "ipred",
-            "loopfilter",
-            "looprestoration",
-            "mc",
-        ][..];
+        let arm_bpc8 = &["filmgrain", "ipred", "loopfilter", "looprestoration", "mc"][..];
         let arm_bpc16 = &[
-            "cdef16",
             "filmgrain16",
             "ipred16",
             "itx16",
@@ -225,7 +217,6 @@ mod asm {
             "mc16",
         ][..];
         let arm64_bpc16 = &[
-            "cdef16",
             "filmgrain16",
             "ipred16",
             "loopfilter16",

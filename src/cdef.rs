@@ -10,8 +10,6 @@ use crate::align::AlignedVec64;
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-use crate::include::common::bitdepth::bd_fn;
 #[cfg(all(
     feature = "rust_simd",
     any(target_arch = "x86", target_arch = "x86_64")
@@ -1089,19 +1087,11 @@ mod sse2 {
 #[allow(unsafe_op_in_unsafe_fn)]
 mod neon_intrinsics {
     #[cfg(target_arch = "aarch64")]
-    use std::arch::aarch64::{
-        int16x4_t, int16x8_t, int32x2_t, int32x4_t, vabdq_u16, vadd_s16, vaddq_s16, vaddq_s32,
-        vcltq_s16, vcombine_s16, vdup_n_s16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
-        vextq_s16, vget_high_s16, vget_high_s32, vget_lane_s16, vget_lane_s32, vget_low_s16,
-        vget_low_s32, vget_low_u16, vld1_lane_u32, vld1_s16, vld1_u16, vld1_u8, vld1q_s16,
-        vld1q_u16, vmaxq_s16, vminq_s16, vminq_u16, vmlaq_s16, vmlaq_s32, vmovl_s16, vmovl_u8,
-        vmull_s16, vmulq_s32, vnegq_s16, vpadd_s16, vpadd_s32, vqmovun_s16, vqsubq_u16,
-        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpret_u32_u8, vreinterpret_u8_u32,
-        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrev64_s16, vsetq_lane_s16, vshlq_u16,
-        vshrq_n_s16, vst1_lane_u32, vst1_s16, vst1_u16, vst1_u8, vst1q_s16, vst1q_u16, vsubq_s16,
-    };
+    use std::arch::aarch64 as neon_arch;
     #[cfg(target_arch = "arm")]
-    use std::arch::arm::{
+    use std::arch::arm as neon_arch;
+
+    use neon_arch::{
         int16x4_t, int16x8_t, int32x2_t, int32x4_t, vabdq_u16, vadd_s16, vaddq_s16, vaddq_s32,
         vcltq_s16, vcombine_s16, vdup_n_s16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
         vextq_s16, vget_high_s16, vget_high_s32, vget_lane_s16, vget_lane_s32, vget_low_s16,
@@ -1425,6 +1415,411 @@ mod neon_intrinsics {
         cdef_find_dir_neon(img, variance, BD::from_c(bitdepth_max))
     }
 
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn fill_neon(tmp: *mut i16, w: usize, h: usize) {
+        let sentinel = vdupq_n_s16(i16::MIN);
+        for y in 0..h {
+            let row = unsafe { tmp.add(y * TMP_STRIDE) };
+            let mut x = 0;
+            while x + 8 <= w {
+                unsafe { vst1q_s16(row.add(x), sentinel) };
+                x += 8;
+            }
+            if x + 4 <= w {
+                unsafe { vst1_s16(row.add(x), vget_low_s16(sentinel)) };
+                x += 4;
+            }
+            while x < w {
+                unsafe { row.add(x).write(i16::MIN) };
+                x += 1;
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn load_4_8bpc(src: *const u8) -> int16x4_t {
+        // This is the `ldr`/`uxtl` four-byte load used by the width-4 NEON
+        // filter. Loading a u32 lane avoids both an over-read and scalar lane
+        // insertion.
+        let words = vld1_lane_u32::<0>(src.cast(), vdup_n_u32(0));
+        let bytes = vreinterpret_u8_u32(words);
+        vreinterpret_s16_u16(vget_low_u16(vmovl_u8(bytes)))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn copy_pixels_neon<BD: BitDepth>(dst: *mut i16, src: *const BD::Pixel, len: usize) {
+        let mut x = 0;
+        while x + 8 <= len {
+            let pixels = if matches!(BD::BPC, BPC::BPC8) {
+                vreinterpretq_s16_u16(vmovl_u8(unsafe { vld1_u8(src.add(x).cast()) }))
+            } else {
+                vreinterpretq_s16_u16(unsafe { vld1q_u16(src.add(x).cast()) })
+            };
+            unsafe { vst1q_s16(dst.add(x), pixels) };
+            x += 8;
+        }
+        if x + 4 <= len {
+            let pixels = if matches!(BD::BPC, BPC::BPC8) {
+                unsafe { load_4_8bpc(src.add(x).cast()) }
+            } else {
+                vreinterpret_s16_u16(unsafe { vld1_u16(src.add(x).cast()) })
+            };
+            unsafe { vst1_s16(dst.add(x), pixels) };
+            x += 4;
+        }
+        while x < len {
+            unsafe { dst.add(x).write((*src.add(x)).as_::<i16>()) };
+            x += 1;
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn padding_neon<BD: BitDepth>(
+        tmp: &mut [i16; TMP_STRIDE * TMP_STRIDE],
+        src: Rav1dPictureDataComponentOffset,
+        left: &[LeftPixelRow2px<BD::Pixel>; 8],
+        top: CdefTop,
+        bottom: CdefBottom,
+        w: usize,
+        h: usize,
+        edges: CdefEdgeFlags,
+    ) {
+        let top = top - 2_usize;
+        let bottom = bottom - 2_usize;
+        let stride = src.pixel_stride::<BD>();
+        let mut x_start = 0;
+        let mut x_end = w + 4;
+        let mut y_start = 0;
+        let mut y_end = h + 4;
+        if !edges.contains(CdefEdgeFlags::HAVE_TOP) {
+            unsafe { fill_neon(tmp.as_mut_ptr(), w + 4, 2) };
+            y_start += 2;
+        }
+        if !edges.contains(CdefEdgeFlags::HAVE_BOTTOM) {
+            unsafe { fill_neon(tmp.as_mut_ptr().add((h + 2) * TMP_STRIDE), w + 4, 2) };
+            y_end -= 2;
+        }
+        if !edges.contains(CdefEdgeFlags::HAVE_LEFT) {
+            unsafe {
+                fill_neon(
+                    tmp.as_mut_ptr().add(y_start * TMP_STRIDE),
+                    2,
+                    y_end - y_start,
+                )
+            };
+            x_start += 2;
+        }
+        if !edges.contains(CdefEdgeFlags::HAVE_RIGHT) {
+            for y in y_start..y_end {
+                unsafe { fill_neon(tmp.as_mut_ptr().add(y * TMP_STRIDE + w + 2), 2, 1) };
+            }
+            x_end -= 2;
+        }
+
+        for (i, y) in (y_start..2).enumerate() {
+            let row = top + i as isize * stride;
+            let row = row.data.slice_as::<_, BD::Pixel>((row.offset.., ..x_end));
+            unsafe {
+                copy_pixels_neon::<BD>(
+                    tmp.as_mut_ptr().add(y * TMP_STRIDE + x_start),
+                    row.as_ptr().add(x_start),
+                    x_end - x_start,
+                )
+            };
+        }
+        for y in 0..h {
+            unsafe {
+                copy_pixels_neon::<BD>(
+                    tmp.as_mut_ptr().add((y + 2) * TMP_STRIDE + x_start),
+                    left[y].as_ptr().add(x_start),
+                    2 - x_start,
+                )
+            };
+            let row = src + y as isize * stride;
+            unsafe {
+                copy_pixels_neon::<BD>(
+                    tmp.as_mut_ptr().add((y + 2) * TMP_STRIDE + 2),
+                    row.as_ptr::<BD>(),
+                    x_end - 2,
+                )
+            };
+        }
+        for (i, y) in (h + 2..y_end).enumerate() {
+            let row = bottom + i as isize * stride;
+            match row.data {
+                PicOrBuf::Pic(pic) => {
+                    let pixels = pic.slice::<BD, _>((row.offset.., ..x_end));
+                    unsafe {
+                        copy_pixels_neon::<BD>(
+                            tmp.as_mut_ptr().add(y * TMP_STRIDE + x_start),
+                            pixels.as_ptr().add(x_start),
+                            x_end - x_start,
+                        )
+                    };
+                }
+                PicOrBuf::Buf(buf) => {
+                    let pixels = buf.slice_as::<_, BD::Pixel>((row.offset.., ..x_end));
+                    unsafe {
+                        copy_pixels_neon::<BD>(
+                            tmp.as_mut_ptr().add(y * TMP_STRIDE + x_start),
+                            pixels.as_ptr().add(x_start),
+                            x_end - x_start,
+                        )
+                    };
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn constrain_8_neon(
+        px: int16x8_t,
+        neighbor: int16x8_t,
+        threshold: c_int,
+        shift: c_int,
+    ) -> int16x8_t {
+        // Match `uabd`, `ushl`, `uqsub`, `sub`, `smin`, `smax` in
+        // cdef_tmpl.S. In particular, `uabd` keeps the padding sentinel out
+        // of range before the signed constrained difference is accumulated.
+        let abs = vabdq_u16(vreinterpretq_u16_s16(px), vreinterpretq_u16_s16(neighbor));
+        let limit = vqsubq_u16(
+            vdupq_n_u16(threshold as u16),
+            vshlq_u16(abs, vdupq_n_s16(-(shift as i16))),
+        );
+        let limit = vreinterpretq_s16_u16(limit);
+        let diff = vsubq_s16(neighbor, px);
+        vminq_s16(vmaxq_s16(diff, vnegq_s16(limit)), limit)
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cdef_filter_neon<
+        BD: BitDepth,
+        const W: usize,
+        const H: usize,
+        const PRIMARY: bool,
+        const SECONDARY: bool,
+    >(
+        dst: Rav1dPictureDataComponentOffset,
+        tmp: &[i16; TMP_STRIDE * TMP_STRIDE],
+        bd: BD,
+        pri_strength: c_int,
+        sec_strength: c_int,
+        dir: c_int,
+        damping: c_int,
+    ) {
+        let dirs = &DAV1D_CDEF_DIRECTIONS[dir as usize..];
+        let tmp_offset = 2 * TMP_STRIDE + 2;
+        // The assembly's width-4 kernel packs two four-pixel rows into q0;
+        // width 8 processes one complete row in q0.
+        let row_step = if W == 8 { 1 } else { 2 };
+        let (pri_tap, pri_shift) = if PRIMARY {
+            let bitdepth_min_8 = bd.bitdepth() - 8;
+            (
+                4 - (pri_strength >> bitdepth_min_8 & 1),
+                cmp::max(0, damping - pri_strength.ilog2() as c_int),
+            )
+        } else {
+            (0, 0)
+        };
+        let sec_shift = if SECONDARY {
+            cmp::max(0, damping - sec_strength.ilog2() as c_int)
+        } else {
+            0
+        };
+
+        for y in (0..H).step_by(row_step) {
+            let row = dst + y as isize * dst.pixel_stride::<BD>();
+            let row = row.as_mut_ptr::<BD>();
+            let row_next = if W == 8 {
+                core::ptr::null_mut()
+            } else {
+                (dst + (y + 1) as isize * dst.pixel_stride::<BD>()).as_mut_ptr::<BD>()
+            };
+            let px = if W == 8 {
+                if matches!(BD::BPC, BPC::BPC8) {
+                    vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row.cast())))
+                } else {
+                    vreinterpretq_s16_u16(vld1q_u16(row.cast()))
+                }
+            } else if matches!(BD::BPC, BPC::BPC8) {
+                vcombine_s16(load_4_8bpc(row.cast()), load_4_8bpc(row_next.cast()))
+            } else {
+                vcombine_s16(
+                    vreinterpret_s16_u16(vld1_u16(row.cast())),
+                    vreinterpret_s16_u16(vld1_u16(row_next.cast())),
+                )
+            };
+            let load_neighbor = |offset: isize| unsafe {
+                let row = tmp
+                    .as_ptr()
+                    .add((y * TMP_STRIDE + tmp_offset).wrapping_add_signed(offset));
+                if W == 8 {
+                    vld1q_s16(row)
+                } else {
+                    vcombine_s16(vld1_s16(row), vld1_s16(row.add(TMP_STRIDE)))
+                }
+            };
+            let mut sum = vdupq_n_s16(0);
+            let mut min = px;
+            let mut max = px;
+            let mut add_constrained =
+                |neighbor: int16x8_t, strength: c_int, shift: c_int, tap: c_int| {
+                    let constrained = unsafe { constrain_8_neon(px, neighbor, strength, shift) };
+                    sum = vmlaq_s16(sum, constrained, vdupq_n_s16(tap as i16));
+                };
+
+            for k in 0..2 {
+                if PRIMARY {
+                    let off = dirs[2][k] as isize;
+                    let p0 = load_neighbor(off);
+                    let p1 = load_neighbor(-off);
+                    let tap = if k == 0 { pri_tap } else { pri_tap & 3 | 2 };
+                    add_constrained(p0, pri_strength, pri_shift, tap);
+                    add_constrained(p1, pri_strength, pri_shift, tap);
+                    if SECONDARY {
+                        min = vreinterpretq_s16_u16(vminq_u16(
+                            vreinterpretq_u16_s16(min),
+                            vreinterpretq_u16_s16(p0),
+                        ));
+                        min = vreinterpretq_s16_u16(vminq_u16(
+                            vreinterpretq_u16_s16(min),
+                            vreinterpretq_u16_s16(p1),
+                        ));
+                        max = vmaxq_s16(max, vmaxq_s16(p0, p1));
+                    }
+                }
+                if SECONDARY {
+                    let tap = 2 - k as c_int;
+                    for off in [dirs[4][k], -dirs[4][k], dirs[0][k], -dirs[0][k]] {
+                        let neighbor = load_neighbor(off as isize);
+                        add_constrained(neighbor, sec_strength, sec_shift, tap);
+                        if PRIMARY {
+                            min = vreinterpretq_s16_u16(vminq_u16(
+                                vreinterpretq_u16_s16(min),
+                                vreinterpretq_u16_s16(neighbor),
+                            ));
+                            max = vmaxq_s16(max, neighbor);
+                        }
+                    }
+                }
+            }
+
+            // `cmlt`/`add`/`srshr` exactly implement the signed CDEF round.
+            let sign = vcltq_s16(sum, vdupq_n_s16(0));
+            let delta = vshrq_n_s16::<4>(vaddq_s16(
+                vaddq_s16(sum, vreinterpretq_s16_u16(sign)),
+                vdupq_n_s16(8),
+            ));
+            let mut output = vaddq_s16(px, delta);
+            if PRIMARY && SECONDARY {
+                output = vminq_s16(vmaxq_s16(output, min), max);
+            }
+
+            if W == 8 {
+                if matches!(BD::BPC, BPC::BPC8) {
+                    vst1_u8(row.cast(), vqmovun_s16(output));
+                } else {
+                    vst1q_u16(row.cast(), vreinterpretq_u16_s16(output));
+                }
+            } else if matches!(BD::BPC, BPC::BPC8) {
+                let output = vreinterpret_u32_u8(vqmovun_s16(output));
+                vst1_lane_u32::<0>(row.cast(), output);
+                vst1_lane_u32::<1>(row_next.cast(), output);
+            } else {
+                vst1_u16(row.cast(), vreinterpret_u16_s16(vget_low_s16(output)));
+                vst1_u16(row_next.cast(), vreinterpret_u16_s16(vget_high_s16(output)));
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cdef::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn cdef_filter_neon_erased<
+        BD: BitDepth,
+        const W: usize,
+        const H: usize,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        left: *const [LeftPixelRow2px<DynPixel>; 8],
+        _top_ptr: *const DynPixel,
+        _bottom_ptr: *const DynPixel,
+        pri_strength: c_int,
+        sec_strength: c_int,
+        dir: c_int,
+        damping: c_int,
+        edges: CdefEdgeFlags,
+        bitdepth_max: c_int,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+        top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
+        bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let left = unsafe { &*left.cast::<[LeftPixelRow2px<BD::Pixel>; 8]>() };
+        let top = unsafe { FFISafe::from_with_offset(top) };
+        let bottom = unsafe { FFISafe::from_with_offset(bottom) };
+        let bd = BD::from_c(bitdepth_max);
+        let mut tmp = [0i16; TMP_STRIDE * TMP_STRIDE];
+        unsafe {
+            padding_neon::<BD>(
+                &mut tmp,
+                dst,
+                left,
+                top,
+                bottom.map(|bottom| *bottom),
+                W,
+                H,
+                edges,
+            )
+        };
+
+        match (pri_strength != 0, sec_strength != 0) {
+            (true, true) => unsafe {
+                cdef_filter_neon::<BD, W, H, true, true>(
+                    dst,
+                    &tmp,
+                    bd,
+                    pri_strength,
+                    sec_strength,
+                    dir,
+                    damping,
+                )
+            },
+            (true, false) => unsafe {
+                cdef_filter_neon::<BD, W, H, true, false>(
+                    dst,
+                    &tmp,
+                    bd,
+                    pri_strength,
+                    sec_strength,
+                    dir,
+                    damping,
+                )
+            },
+            (false, true) => unsafe {
+                cdef_filter_neon::<BD, W, H, false, true>(
+                    dst,
+                    &tmp,
+                    bd,
+                    pri_strength,
+                    sec_strength,
+                    dir,
+                    damping,
+                )
+            },
+            (false, false) => unreachable!(),
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1484,166 +1879,155 @@ mod neon_intrinsics {
                 assert_eq!(neon_variance, scalar_variance, "seed={seed}: variance");
             }
         }
-    }
-}
 
-#[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-mod neon {
-    use std::mem::MaybeUninit;
-
-    use super::*;
-
-    wrap_fn_ptr!(unsafe extern "C" fn padding(
-        tmp: *mut MaybeUninit<u16>,
-        src: *const DynPixel,
-        src_stride: ptrdiff_t,
-        left: *const [LeftPixelRow2px<DynPixel>; 8],
-        top: *const DynPixel,
-        bottom: *const DynPixel,
-        h: c_int,
-        edges: CdefEdgeFlags,
-    ) -> ());
-
-    impl padding::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            tmp: &mut [MaybeUninit<u16>],
-            src: *const BD::Pixel,
-            src_stride: ptrdiff_t,
-            left: *const [LeftPixelRow2px<BD::Pixel>; 8],
-            top: *const BD::Pixel,
-            bottom: *const BD::Pixel,
-            h: usize,
-            edges: CdefEdgeFlags,
-        ) {
-            let tmp = tmp.as_mut_ptr();
-            let src = src.cast();
-            let left = left.cast();
-            let top = top.cast();
-            let bottom = bottom.cast();
-            let h = h as c_int;
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(tmp, src, src_stride, left, top, bottom, h, edges) }
+        #[test]
+        fn constrain_neon_ignores_padding_sentinel() {
+            let pixels = [13i16, 511, 1023, 4095, 7, 31, 777, 2047];
+            let neighbors = [i16::MIN, 448, 0, 4095, 31, i16::MIN, 771, 0];
+            let actual = unsafe {
+                let pixels = vld1q_s16(pixels.as_ptr());
+                let neighbors = vld1q_s16(neighbors.as_ptr());
+                let constrained = constrain_8_neon(pixels, neighbors, 42, 4);
+                let mut output = [0i16; 8];
+                vst1q_s16(output.as_mut_ptr(), constrained);
+                output
+            };
+            let expected = std::array::from_fn(|lane| {
+                if neighbors[lane] == i16::MIN {
+                    0
+                } else {
+                    constrain((neighbors[lane] - pixels[lane]).into(), 42, 4) as i16
+                }
+            });
+            assert_eq!(actual, expected);
         }
 
-        const fn neon<BD: BitDepth, const W: usize>() -> Self {
-            match W {
-                4 => bd_fn!(padding::decl_fn, BD, cdef_padding4, neon),
-                8 => bd_fn!(padding::decl_fn, BD, cdef_padding8, neon),
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn filter(
-        dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
-        tmp: *const MaybeUninit<u16>,
-        pri_strength: c_int,
-        sec_strength: c_int,
-        dir: c_int,
-        damping: c_int,
-        h: c_int,
-        edges: usize,
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl filter::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            dst: *mut BD::Pixel,
-            dst_stride: ptrdiff_t,
-            tmp: &[MaybeUninit<u16>],
+        fn scalar_filter_from_tmp<const W: usize, const H: usize>(
+            output: &mut [u8; STRIDE * 8],
+            source: &[u8; STRIDE * 8],
+            tmp: &[i16; TMP_STRIDE * TMP_STRIDE],
             pri_strength: c_int,
             sec_strength: c_int,
-            dir: c_int,
-            damping: c_int,
-            h: usize,
-            edges: CdefEdgeFlags,
-            bd: BD,
         ) {
-            let dst = dst.cast();
-            let tmp = tmp.as_ptr();
-            let h = h as c_int;
-            let edges = edges.bits() as usize;
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
+            let dirs = &DAV1D_CDEF_DIRECTIONS[0..];
+            let pri_tap = if pri_strength != 0 {
+                4 - (pri_strength & 1)
+            } else {
+                0
+            };
+            let pri_shift = if pri_strength != 0 {
+                cmp::max(0, 5 - pri_strength.ilog2() as c_int)
+            } else {
+                0
+            };
+            let sec_shift = if sec_strength != 0 {
+                cmp::max(0, 5 - sec_strength.ilog2() as c_int)
+            } else {
+                0
+            };
+            for y in 0..H {
+                for x in 0..W {
+                    let px = source[y * STRIDE + x] as c_int;
+                    let mut sum = 0;
+                    let mut min = px;
+                    let mut max = px;
+                    for k in 0..2 {
+                        if pri_strength != 0 {
+                            let tap = if k == 0 { pri_tap } else { pri_tap & 3 | 2 };
+                            let off = dirs[2][k] as isize;
+                            for neighbor in [
+                                tmp[(y * TMP_STRIDE + 2 * TMP_STRIDE + 2 + x)
+                                    .wrapping_add_signed(off)],
+                                tmp[(y * TMP_STRIDE + 2 * TMP_STRIDE + 2 + x)
+                                    .wrapping_add_signed(-off)],
+                            ] {
+                                let neighbor = neighbor as c_int;
+                                sum += tap * constrain(neighbor - px, pri_strength, pri_shift);
+                                if sec_strength != 0 {
+                                    min = cmp::min(min as c_uint, neighbor as c_uint) as c_int;
+                                    max = cmp::max(max, neighbor);
+                                }
+                            }
+                        }
+                        if sec_strength != 0 {
+                            let tap = 2 - k as c_int;
+                            for off in [dirs[4][k], -dirs[4][k], dirs[0][k], -dirs[0][k]] {
+                                let neighbor = tmp[(y * TMP_STRIDE + 2 * TMP_STRIDE + 2 + x)
+                                    .wrapping_add_signed(off as isize)]
+                                    as c_int;
+                                sum += tap * constrain(neighbor - px, sec_strength, sec_shift);
+                                if pri_strength != 0 {
+                                    min = cmp::min(min as c_uint, neighbor as c_uint) as c_int;
+                                    max = cmp::max(max, neighbor);
+                                }
+                            }
+                        }
+                    }
+                    let value = px + (sum - (sum < 0) as c_int + 8 >> 4);
+                    output[y * STRIDE + x] = if pri_strength != 0 && sec_strength != 0 {
+                        iclip(value, min, max) as u8
+                    } else {
+                        value as u8
+                    };
+                }
+            }
+        }
+
+        fn check_filter<
+            const W: usize,
+            const H: usize,
+            const PRIMARY: bool,
+            const SECONDARY: bool,
+        >() {
+            let source = Aligned8(core::array::from_fn(|i| ((i * 37 + 19) & 255) as u8));
+            let mut actual = Aligned8(source.0);
+            let mut expected = Aligned8(source.0);
+            let mut tmp = [0i16; TMP_STRIDE * TMP_STRIDE];
+            for y in 0..H + 4 {
+                for x in 0..W + 4 {
+                    tmp[y * TMP_STRIDE + x] = ((y * 53 + x * 29 + 11) & 255) as i16;
+                }
+            }
+            for y in 0..H {
+                for x in 0..W {
+                    tmp[(y + 2) * TMP_STRIDE + x + 2] = source.0[y * STRIDE + x].into();
+                }
+            }
+            let pri_strength = if PRIMARY { 8 } else { 0 };
+            let sec_strength = if SECONDARY { 4 } else { 0 };
+            scalar_filter_from_tmp::<W, H>(
+                &mut expected.0,
+                &source.0,
+                &tmp,
+                pri_strength,
+                sec_strength,
+            );
+            let picture = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut actual.0, STRIDE);
             unsafe {
-                self.get()(
-                    dst,
-                    dst_stride,
-                    tmp,
+                cdef_filter_neon::<BitDepth8, W, H, PRIMARY, SECONDARY>(
+                    picture.with_offset::<BitDepth8>(),
+                    &tmp,
+                    BitDepth8::new(()),
                     pri_strength,
                     sec_strength,
-                    dir,
-                    damping,
-                    h,
-                    edges,
-                    bd,
+                    0,
+                    5,
                 )
-            }
+            };
+            assert_eq!(
+                actual.0, expected.0,
+                "{W}x{H}, primary={PRIMARY}, secondary={SECONDARY}"
+            );
         }
 
-        const fn neon<BD: BitDepth, const W: usize>() -> Self {
-            match W {
-                4 => bd_fn!(filter::decl_fn, BD, cdef_filter4, neon),
-                8 => bd_fn!(filter::decl_fn, BD, cdef_filter8, neon),
-                _ => unreachable!(),
-            }
+        #[test]
+        fn filter_neon_matches_scalar_for_vector_layouts() {
+            check_filter::<8, 8, true, true>();
+            check_filter::<8, 8, true, false>();
+            check_filter::<8, 8, false, true>();
+            check_filter::<4, 8, true, true>();
+            check_filter::<4, 4, false, true>();
         }
-    }
-
-    #[deny(unsafe_op_in_unsafe_fn)]
-    pub unsafe extern "C" fn cdef_filter_neon_erased<
-        BD: BitDepth,
-        const W: usize,
-        const H: usize,
-        const TMP_STRIDE: usize,
-        const TMP_LEN: usize,
-    >(
-        dst: *mut DynPixel,
-        stride: ptrdiff_t,
-        left: *const [LeftPixelRow2px<DynPixel>; 8],
-        top: *const DynPixel,
-        bottom: *const DynPixel,
-        pri_strength: c_int,
-        sec_strength: c_int,
-        dir: c_int,
-        damping: c_int,
-        edges: CdefEdgeFlags,
-        bitdepth_max: c_int,
-        _dst: FFISafeRav1dPictureDataComponentOffset,
-        _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-        _bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
-    ) {
-        use crate::align::Align16;
-
-        let dst = dst.cast();
-        let left = left.cast();
-        let top = top.cast();
-        let bottom = bottom.cast();
-        let bd = BD::from_c(bitdepth_max);
-
-        // Use `MaybeUninit` here to avoid over-initialization.
-        // C doesn't initialize this either and only partially initializes it in `padding`.
-        // Since we're just passing this to a few asm calls that are `unsafe` anyways,
-        // initializing this in Rust doesn't really add any extra safety.
-        let mut tmp_buf = Align16([MaybeUninit::uninit(); TMP_LEN]);
-        let tmp = &mut tmp_buf.0[2 * TMP_STRIDE + 8..];
-        padding::Fn::neon::<BD, W>().call::<BD>(tmp, dst, stride, left, top, bottom, H, edges);
-        filter::Fn::neon::<BD, W>().call(
-            dst,
-            stride,
-            tmp,
-            pri_strength,
-            sec_strength,
-            dir,
-            damping,
-            H,
-            edges,
-            bd,
-        );
     }
 }
 
@@ -1659,22 +2043,6 @@ impl Rav1dCdefDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-    #[inline(always)]
-    const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
-        use self::neon::cdef_filter_neon_erased;
-
-        if !flags.contains(CpuFlags::NEON) {
-            return self;
-        }
-
-        self.fb[0] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 8, 8, 16, { 12 * 16 + 8 }>);
-        self.fb[1] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 8, 8, { 12 * 8 + 8 }>);
-        self.fb[2] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 4, 8, { 12 * 8 + 8 }>);
-
-        self
-    }
-
     #[cfg(all(
         feature = "rust_simd",
         any(target_arch = "arm", target_arch = "aarch64")
@@ -1683,6 +2051,9 @@ impl Rav1dCdefDSPContext {
     const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::NEON) {
             self.dir = cdef_dir::Fn::new(neon_intrinsics::cdef_find_dir_neon_erased::<BD>);
+            self.fb[0] = cdef::Fn::new(neon_intrinsics::cdef_filter_neon_erased::<BD, 8, 8>);
+            self.fb[1] = cdef::Fn::new(neon_intrinsics::cdef_filter_neon_erased::<BD, 4, 8>);
+            self.fb[2] = cdef::Fn::new(neon_intrinsics::cdef_filter_neon_erased::<BD, 4, 4>);
         }
         self
     }
@@ -1723,14 +2094,13 @@ impl Rav1dCdefDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                let context = self.init_arm::<BD>(flags);
                 #[cfg(feature = "rust_simd")]
                 {
-                    return context.init_rust_simd_arm::<BD>(flags);
+                    return self.init_rust_simd_arm::<BD>(flags);
                 }
                 #[cfg(not(feature = "rust_simd"))]
                 {
-                    return context;
+                    return self;
                 }
             }
         }
