@@ -26,7 +26,6 @@ transpile() {
     meson setup build \
         --reconfigure \
         -Dtest_rust=false \
-        -Denable_asm=false \
         "-Dbitdepths=['8','16']"
     bear -- ninja -C build tools/dav1d
     "${c2rust}" transpile compile_commands.json --binary dav1d --overwrite-existing
