@@ -203,8 +203,8 @@ mod asm {
             "mc16_avx512",
         ][..];
 
-        let arm_generic = &["itx", "msac", "looprestoration_common"][..];
-        let arm64_generic = &["msac", "looprestoration_common"][..];
+        let arm_generic = &["itx", "looprestoration_common"][..];
+        let arm64_generic = &["looprestoration_common"][..];
         let arm_dotprod = &["mc_dotprod"][..];
         let arm_sve_bpc16 = &["mc16_sve"][..];
         let arm_bpc8 = &[

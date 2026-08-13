@@ -584,6 +584,317 @@ mod sse2 {
     }
 }
 
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod neon {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::{
+        uint16x8_t, vadd_s32, vadd_u32, vaddq_s16, vaddq_u16, vcleq_u16, vcombine_u16, vdup_n_s32,
+        vdup_n_u32, vdupq_n_s16, vdupq_n_u16, vget_high_u16, vget_lane_s32, vget_lane_u32,
+        vget_low_u16, vld1q_u16, vmull_u16, vmull_u32, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vrhaddq_u16, vshl_n_u32, vshl_s32, vshlq_n_u16, vshlq_s16,
+        vshr_n_u32, vshrn_n_u32, vshrn_n_u64, vshrq_n_u16, vst1q_u16, vsub_s32, vsubq_s16,
+        vsubq_u16,
+    };
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm::{
+        uint16x8_t, vadd_s32, vadd_u32, vaddq_s16, vaddq_u16, vcleq_u16, vcombine_u16, vdup_n_s32,
+        vdup_n_u32, vdupq_n_s16, vdupq_n_u16, vget_high_u16, vget_lane_s32, vget_lane_u32,
+        vget_low_u16, vld1q_u16, vmull_u16, vmull_u32, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vrhaddq_u16, vshl_n_u32, vshl_s32, vshlq_n_u16, vshlq_s16,
+        vshr_n_u32, vshrn_n_u32, vshrn_n_u64, vshrq_n_u16, vst1q_u16, vsub_s32, vsubq_s16,
+        vsubq_u16,
+    };
+
+    use super::{ctx_norm, EcWin, MsacContext, EC_MIN_PROB, EC_PROB_SHIFT, EC_WIN_SIZE};
+
+    #[inline(always)]
+    pub(super) fn is_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            std::arch::is_arm_feature_detected!("neon")
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn thresholds(cdf: uint16x8_t, rng: uint16x8_t, bias: uint16x8_t) -> uint16x8_t {
+        let cdf = vshlq_n_u16::<7>(vshrq_n_u16::<6>(cdf));
+        let low = vmull_u16(vget_low_u16(cdf), vget_low_u16(rng));
+        let high = vmull_u16(vget_high_u16(cdf), vget_high_u16(rng));
+        vaddq_u16(
+            vcombine_u16(vshrn_n_u32::<16>(low), vshrn_n_u32::<16>(high)),
+            bias,
+        )
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe fn decode_symbol_adapt_neon(
+        s: &mut MsacContext,
+        cdf: &mut [u16],
+        n_symbols: u8,
+    ) -> u8 {
+        let n = n_symbols as usize;
+        assert!(n_symbols < 16);
+        assert!(cdf[n] <= 32);
+
+        let cdf_lanes: [u16; 16] = core::array::from_fn(|i| cdf.get(i).copied().unwrap_or(0));
+        let cdf0 = vld1q_u16(cdf_lanes[..8].as_ptr());
+        let cdf1 = vld1q_u16(cdf_lanes[8..].as_ptr());
+        let rng = vdupq_n_u16((s.rng & 0xff00) as u16);
+        let bias: [u16; 16] = core::array::from_fn(|i| {
+            if i <= n {
+                (EC_MIN_PROB * (n - i) as u32) as u16
+            } else {
+                0
+            }
+        });
+        let threshold0 = thresholds(cdf0, rng, vld1q_u16(bias[..8].as_ptr()));
+        let threshold1 = thresholds(cdf1, rng, vld1q_u16(bias[8..].as_ptr()));
+        let mut values = [0u16; 16];
+        vst1q_u16(values[..8].as_mut_ptr(), threshold0);
+        vst1q_u16(values[8..].as_mut_ptr(), threshold1);
+
+        let c = (s.dif >> (EC_WIN_SIZE - 16)) as u16;
+        let compare = vdupq_n_u16(c);
+        let matches0 = vcleq_u16(threshold0, compare);
+        let matches1 = vcleq_u16(threshold1, compare);
+        let mut matches = [0u16; 16];
+        vst1q_u16(matches[..8].as_mut_ptr(), matches0);
+        vst1q_u16(matches[8..].as_mut_ptr(), matches1);
+        let val = matches.iter().position(|&lane| lane != 0).unwrap_or(n);
+        debug_assert!(val <= n);
+        let u = if val == 0 {
+            s.rng
+        } else {
+            values[val - 1] as u32
+        };
+        let v = values[val] as u32;
+        assert!(u <= s.rng);
+        ctx_norm(
+            s,
+            s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
+            u - v,
+        );
+
+        if s.allow_update_cdf() {
+            let count = cdf[n];
+            let rate = 4 + (count >> 4) + (n_symbols > 2) as u16;
+            let ones = vdupq_n_u16(u16::MAX);
+            let shift = vdupq_n_s16(-(rate as i16));
+            let update = |cdf: uint16x8_t, threshold: uint16x8_t| {
+                let mask = vcleq_u16(threshold, compare);
+                let avg = vrhaddq_u16(ones, mask);
+                let delta = vshlq_s16(
+                    vsubq_s16(vreinterpretq_s16_u16(avg), vreinterpretq_s16_u16(cdf)),
+                    shift,
+                );
+                vreinterpretq_u16_s16(vaddq_s16(
+                    vreinterpretq_s16_u16(vsubq_u16(cdf, mask)),
+                    delta,
+                ))
+            };
+            let updated0 = update(cdf0, threshold0);
+            let updated1 = update(cdf1, threshold1);
+            let mut updated = [0u16; 16];
+            vst1q_u16(updated[..8].as_mut_ptr(), updated0);
+            vst1q_u16(updated[8..].as_mut_ptr(), updated1);
+            cdf[..n].copy_from_slice(&updated[..n]);
+            cdf[n] = count + (count < 32) as u16;
+        }
+        val as u8
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn normalise_bool(s: &mut MsacContext, v: u32) -> bool {
+        let vw = (v as EcWin) << (EC_WIN_SIZE - 16);
+        let ret = s.dif >= vw;
+        let dif = s.dif.wrapping_sub((ret as EcWin) * vw);
+        let range = v.wrapping_add((ret as u32) * (s.rng.wrapping_sub(2 * v)));
+        ctx_norm(s, dif, range);
+        !ret
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe fn decode_bool_equi_neon(s: &mut MsacContext) -> bool {
+        let range = vdup_n_u32(s.rng);
+        let v = vadd_u32(
+            vshl_n_u32::<7>(vshr_n_u32::<8>(range)),
+            vdup_n_u32(EC_MIN_PROB),
+        );
+        normalise_bool(s, vget_lane_u32::<0>(v))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe fn decode_bool_neon(s: &mut MsacContext, f: u32) -> bool {
+        let product = vmull_u32(vdup_n_u32(s.rng >> 8), vdup_n_u32(f >> EC_PROB_SHIFT));
+        let v = vget_lane_u32::<0>(vshrn_n_u64::<1>(product)) + EC_MIN_PROB;
+        normalise_bool(s, v)
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe fn decode_bool_adapt_neon(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
+        let bit = decode_bool_neon(s, cdf[0] as u32);
+        if s.allow_update_cdf() {
+            let count = cdf[1];
+            let rate = 4 + (count >> 4);
+            let cdf_value = vdup_n_s32(cdf[0] as i32);
+            let shift = vdup_n_s32(-(rate as i32));
+            let delta = if bit {
+                vshl_s32(vsub_s32(vdup_n_s32(1 << 15), cdf_value), shift)
+            } else {
+                vsub_s32(vdup_n_s32(0), vshl_s32(cdf_value, shift))
+            };
+            cdf[0] = vget_lane_s32::<0>(vadd_s32(cdf_value, delta)) as u16;
+            cdf[1] = count + (count < 32) as u16;
+        }
+        bit
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe fn decode_hi_tok_neon(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
+        let mut tok_br = decode_symbol_adapt_neon(s, cdf, 3);
+        let mut tok = 3 + tok_br;
+        if tok_br == 3 {
+            tok_br = decode_symbol_adapt_neon(s, cdf, 3);
+            tok = 6 + tok_br;
+            if tok_br == 3 {
+                tok_br = decode_symbol_adapt_neon(s, cdf, 3);
+                tok = 9 + tok_br;
+                if tok_br == 3 {
+                    tok = 12 + decode_symbol_adapt_neon(s, cdf, 3);
+                }
+            }
+        }
+        tok
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::c_arc::CArc;
+
+        fn assert_same_state(simd: &MsacContext, scalar: &MsacContext, context: &str) {
+            assert_eq!(simd.dif, scalar.dif, "{context}: dif");
+            assert_eq!(simd.rng, scalar.rng, "{context}: rng");
+            assert_eq!(simd.cnt, scalar.cnt, "{context}: cnt");
+            assert_eq!(simd.buf_index(), scalar.buf_index(), "{context}: buf index");
+        }
+
+        #[test]
+        fn symbol_adapt_neon_matches_scalar_state_and_cdf_updates() {
+            if !is_available() {
+                return;
+            }
+            for n_symbols in [1u8, 2, 3, 4, 7, 10, 15] {
+                let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+                let mut scalar = MsacContext::new(data.clone(), false);
+                let mut simd = MsacContext::new(data, false);
+                let mut scalar_cdf: Vec<u16> = (0..=n_symbols as usize)
+                    .map(|i| {
+                        if i == n_symbols as usize {
+                            0
+                        } else {
+                            ((n_symbols as u32 - i as u32) * 32_767 / n_symbols as u32) as u16
+                        }
+                    })
+                    .collect();
+                let mut simd_cdf = scalar_cdf.clone();
+                for step in 0..64 {
+                    let expected = super::super::rav1d_msac_decode_symbol_adapt_rust(
+                        &mut scalar,
+                        &mut scalar_cdf,
+                        n_symbols,
+                    );
+                    let actual =
+                        unsafe { decode_symbol_adapt_neon(&mut simd, &mut simd_cdf, n_symbols) };
+                    assert_eq!(actual, expected, "n={n_symbols}, step={step}");
+                    assert_eq!(simd_cdf, scalar_cdf, "n={n_symbols}, step={step}");
+                    assert_same_state(&simd, &scalar, &format!("n={n_symbols}, step={step}"));
+                }
+            }
+        }
+
+        #[test]
+        fn bool_neon_matches_scalar_state_and_cdf_updates() {
+            if !is_available() {
+                return;
+            }
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            for (step, probability) in [4u32, 128, 1_024, 8_192, 16_384, 32_704]
+                .into_iter()
+                .cycle()
+                .take(64)
+                .enumerate()
+            {
+                let expected = super::super::rav1d_msac_decode_bool_rust(&mut scalar, probability);
+                let actual = unsafe { decode_bool_neon(&mut simd, probability) };
+                assert_eq!(actual, expected, "step={step}");
+                assert_same_state(&simd, &scalar, &format!("step={step}"));
+            }
+
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            for step in 0..64 {
+                let expected = super::super::rav1d_msac_decode_bool_equi_rust(&mut scalar);
+                let actual = unsafe { decode_bool_equi_neon(&mut simd) };
+                assert_eq!(actual, expected, "equi step={step}");
+                assert_same_state(&simd, &scalar, &format!("equi step={step}"));
+            }
+
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            let mut scalar_cdf = [16_000, 0];
+            let mut simd_cdf = scalar_cdf;
+            for step in 0..64 {
+                let expected =
+                    super::super::rav1d_msac_decode_bool_adapt_rust(&mut scalar, &mut scalar_cdf);
+                let actual = unsafe { decode_bool_adapt_neon(&mut simd, &mut simd_cdf) };
+                assert_eq!(actual, expected, "adapt step={step}");
+                assert_eq!(simd_cdf, scalar_cdf, "adapt step={step}");
+                assert_same_state(&simd, &scalar, &format!("adapt step={step}"));
+            }
+        }
+
+        #[test]
+        fn hi_tok_neon_matches_scalar_state_and_cdf_updates() {
+            if !is_available() {
+                return;
+            }
+            let data = CArc::<[u8]>::zeroed_slice(256).unwrap();
+            let mut scalar = MsacContext::new(data.clone(), false);
+            let mut simd = MsacContext::new(data, false);
+            let mut scalar_cdf = [24_000, 16_000, 8_000, 0];
+            let mut simd_cdf = scalar_cdf;
+            for step in 0..64 {
+                let expected =
+                    super::super::rav1d_msac_decode_hi_tok_rust(&mut scalar, &mut scalar_cdf);
+                let actual = unsafe { decode_hi_tok_neon(&mut simd, &mut simd_cdf) };
+                assert_eq!(actual, expected, "step={step}");
+                assert_eq!(simd_cdf, scalar_cdf, "step={step}");
+                assert_same_state(&simd, &scalar, &format!("step={step}"));
+            }
+        }
+    }
+}
+
 fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
     let bit = rav1d_msac_decode_bool_rust(s, cdf[0] as c_uint);
     if s.allow_update_cdf() {
@@ -643,6 +954,16 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
     debug_assert!(n_symbols < 4);
     #[cfg(all(
         feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        let ret = unsafe { neon::decode_symbol_adapt_neon(s, cdf, n_symbols) };
+        debug_assert!(ret < 4);
+        return ret;
+    }
+    #[cfg(all(
+        feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     if is_x86_feature_detected!("sse2") {
@@ -662,6 +983,16 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 8);
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        let ret = unsafe { neon::decode_symbol_adapt_neon(s, cdf, n_symbols) };
+        debug_assert!(ret < 8);
+        return ret;
+    }
     #[cfg(all(
         feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
@@ -685,6 +1016,16 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
     debug_assert!(n_symbols < 16);
     #[cfg(all(
         feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        let ret = unsafe { neon::decode_symbol_adapt_neon(s, cdf, n_symbols) };
+        debug_assert!(ret < 16);
+        return ret;
+    }
+    #[cfg(all(
+        feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     if is_x86_feature_detected!("sse2") {
@@ -701,6 +1042,14 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
 pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
     #[cfg(all(
         feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        return unsafe { neon::decode_bool_adapt_neon(s, cdf) };
+    }
+    #[cfg(all(
+        feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     if is_x86_feature_detected!("sse2") {
@@ -711,6 +1060,14 @@ pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> 
 }
 
 pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        return unsafe { neon::decode_bool_equi_neon(s) };
+    }
     #[cfg(all(
         feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
@@ -725,6 +1082,14 @@ pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
 pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
     #[cfg(all(
         feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        return unsafe { neon::decode_bool_neon(s, f) };
+    }
+    #[cfg(all(
+        feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     if is_x86_feature_detected!("sse2") {
@@ -737,6 +1102,16 @@ pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
 /// Return value is in the range `0..16`.
 #[inline(always)]
 pub fn rav1d_msac_decode_hi_tok(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    if neon::is_available() {
+        // SAFETY: Runtime feature detection establishes the NEON requirement.
+        let ret = unsafe { neon::decode_hi_tok_neon(s, cdf) };
+        debug_assert!(ret < 16);
+        return ret;
+    }
     #[cfg(all(
         feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")

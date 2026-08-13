@@ -48,12 +48,8 @@ typedef struct MsacContext {
 #endif
 } MsacContext;
 
-#if HAVE_ASM
-#if ARCH_AARCH64 || ARCH_ARM
-#include "src/arm/msac.h"
-#elif ARCH_X86
+#if HAVE_ASM && ARCH_X86
 #include "src/x86/msac.h"
-#endif
 #endif
 
 void dav1d_msac_init(MsacContext *s, const uint8_t *data, size_t sz,
