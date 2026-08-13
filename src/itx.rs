@@ -5796,11 +5796,405 @@ mod neon {
         vdupq_n_s16, vdupq_n_s32, vget_high_s32, vget_low_s32, vgetq_lane_s32, vld1_lane_u8,
         vld1_u16, vld1_u8, vld1q_s32, vmaxq_s16, vmaxq_s32, vminq_s16, vminq_s32, vmovl_u16,
         vmovl_u8, vmulq_n_s32, vqmovun_s16, vqmovun_s32, vreinterpretq_s16_u16,
-        vreinterpretq_s32_u32, vsetq_lane_s32, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8,
-        vst1q_s32, vsubq_s32, vtrnq_s32,
+        vreinterpretq_s32_u32, vsetq_lane_s32, vshlq_s32, vshrq_n_s32, vst1_lane_u8, vst1_u16,
+        vst1_u8, vst1q_s32, vsubq_s32, vtrnq_s32,
     };
 
     use super::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    struct NeonI32x4(int32x4_t);
+
+    impl core::ops::Add for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn add(self, rhs: Self) -> Self {
+            Self(unsafe { vaddq_s32(self.0, rhs.0) })
+        }
+    }
+
+    impl core::ops::Sub for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn sub(self, rhs: Self) -> Self {
+            Self(unsafe { vsubq_s32(self.0, rhs.0) })
+        }
+    }
+
+    impl core::ops::Add<i32> for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn add(self, rhs: i32) -> Self {
+            Self(unsafe { vaddq_s32(self.0, vdupq_n_s32(rhs)) })
+        }
+    }
+
+    impl core::ops::Sub<i32> for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn sub(self, rhs: i32) -> Self {
+            Self(unsafe { vsubq_s32(self.0, vdupq_n_s32(rhs)) })
+        }
+    }
+
+    impl core::ops::Mul<i32> for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn mul(self, rhs: i32) -> Self {
+            Self(unsafe { vmulq_n_s32(self.0, rhs) })
+        }
+    }
+
+    impl core::ops::Neg for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn neg(self) -> Self {
+            Self(unsafe { vsubq_s32(vdupq_n_s32(0), self.0) })
+        }
+    }
+
+    impl core::ops::Shr<i32> for NeonI32x4 {
+        type Output = Self;
+
+        #[inline]
+        fn shr(self, rhs: i32) -> Self {
+            Self(unsafe { vshlq_s32(self.0, vdupq_n_s32(-rhs)) })
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn dct64_neon(
+        values: [int32x4_t; 64],
+        min: int32x4_t,
+        max: int32x4_t,
+    ) -> [int32x4_t; 64] {
+        let clip = |value: NeonI32x4| NeonI32x4(vminq_s32(vmaxq_s32(value.0, min), max));
+        let even = unsafe { dct32_neon::<true>(core::array::from_fn(|i| values[i * 2]), min, max) };
+        let in1 = NeonI32x4(values[1]);
+        let in3 = NeonI32x4(values[3]);
+        let in5 = NeonI32x4(values[5]);
+        let in7 = NeonI32x4(values[7]);
+        let in9 = NeonI32x4(values[9]);
+        let in11 = NeonI32x4(values[11]);
+        let in13 = NeonI32x4(values[13]);
+        let in15 = NeonI32x4(values[15]);
+        let in17 = NeonI32x4(values[17]);
+        let in19 = NeonI32x4(values[19]);
+        let in21 = NeonI32x4(values[21]);
+        let in23 = NeonI32x4(values[23]);
+        let in25 = NeonI32x4(values[25]);
+        let in27 = NeonI32x4(values[27]);
+        let in29 = NeonI32x4(values[29]);
+        let in31 = NeonI32x4(values[31]);
+
+        let mut t32a = in1 * 101 + 2048 >> 12;
+        let mut t33a = in31 * -2824 + 2048 >> 12;
+        let mut t34a = in17 * 1660 + 2048 >> 12;
+        let mut t35a = in15 * -1474 + 2048 >> 12;
+        let mut t36a = in9 * 897 + 2048 >> 12;
+        let mut t37a = in23 * -2191 + 2048 >> 12;
+        let mut t38a = in25 * 2359 + 2048 >> 12;
+        let mut t39a = in7 * -700 + 2048 >> 12;
+        let mut t40a = in5 * 501 + 2048 >> 12;
+        let mut t41a = in27 * -2520 + 2048 >> 12;
+        let mut t42a = in21 * 2019 + 2048 >> 12;
+        let mut t43a = in11 * -1092 + 2048 >> 12;
+        let mut t44a = in13 * 1285 + 2048 >> 12;
+        let mut t45a = in19 * -1842 + 2048 >> 12;
+        let mut t46a = in29 * 2675 + 2048 >> 12;
+        let mut t47a = in3 * -301 + 2048 >> 12;
+        let mut t48a = in3 * 4085 + 2048 >> 12;
+        let mut t49a = in29 * 3102 + 2048 >> 12;
+        let mut t50a = in19 * 3659 + 2048 >> 12;
+        let mut t51a = in13 * 3889 + 2048 >> 12;
+        let mut t52a = in11 * 3948 + 2048 >> 12;
+        let mut t53a = in21 * 3564 + 2048 >> 12;
+        let mut t54a = in27 * 3229 + 2048 >> 12;
+        let mut t55a = in5 * 4065 + 2048 >> 12;
+        let mut t56a = in7 * 4036 + 2048 >> 12;
+        let mut t57a = in25 * 3349 + 2048 >> 12;
+        let mut t58a = in23 * 3461 + 2048 >> 12;
+        let mut t59a = in9 * 3996 + 2048 >> 12;
+        let mut t60a = in15 * 3822 + 2048 >> 12;
+        let mut t61a = in17 * 3745 + 2048 >> 12;
+        let mut t62a = in31 * 2967 + 2048 >> 12;
+        let mut t63a = in1 * 4095 + 2048 >> 12;
+
+        let mut t32 = clip(t32a + t33a);
+        let mut t33 = clip(t32a - t33a);
+        let mut t34 = clip(t35a - t34a);
+        let mut t35 = clip(t35a + t34a);
+        let mut t36 = clip(t36a + t37a);
+        let mut t37 = clip(t36a - t37a);
+        let mut t38 = clip(t39a - t38a);
+        let mut t39 = clip(t39a + t38a);
+        let mut t40 = clip(t40a + t41a);
+        let mut t41 = clip(t40a - t41a);
+        let mut t42 = clip(t43a - t42a);
+        let mut t43 = clip(t43a + t42a);
+        let mut t44 = clip(t44a + t45a);
+        let mut t45 = clip(t44a - t45a);
+        let mut t46 = clip(t47a - t46a);
+        let mut t47 = clip(t47a + t46a);
+        let mut t48 = clip(t48a + t49a);
+        let mut t49 = clip(t48a - t49a);
+        let mut t50 = clip(t51a - t50a);
+        let mut t51 = clip(t51a + t50a);
+        let mut t52 = clip(t52a + t53a);
+        let mut t53 = clip(t52a - t53a);
+        let mut t54 = clip(t55a - t54a);
+        let mut t55 = clip(t55a + t54a);
+        let mut t56 = clip(t56a + t57a);
+        let mut t57 = clip(t56a - t57a);
+        let mut t58 = clip(t59a - t58a);
+        let mut t59 = clip(t59a + t58a);
+        let mut t60 = clip(t60a + t61a);
+        let mut t61 = clip(t60a - t61a);
+        let mut t62 = clip(t63a - t62a);
+        let mut t63 = clip(t63a + t62a);
+
+        t33a = (t33 * (4096 - 4076) + t62 * 401 + 2048 >> 12) - t33;
+        t34a = (t34 * -401 + t61 * (4096 - 4076) + 2048 >> 12) - t61;
+        t37a = t37 * -1299 + t58 * 1583 + 1024 >> 11;
+        t38a = t38 * -1583 + t57 * -1299 + 1024 >> 11;
+        t41a = (t41 * (4096 - 3612) + t54 * 1931 + 2048 >> 12) - t41;
+        t42a = (t42 * -1931 + t53 * (4096 - 3612) + 2048 >> 12) - t53;
+        t45a = (t45 * -1189 + t50 * (3920 - 4096) + 2048 >> 12) + t50;
+        t46a = (t46 * (4096 - 3920) + t49 * -1189 + 2048 >> 12) - t46;
+        t49a = (t46 * -1189 + t49 * (3920 - 4096) + 2048 >> 12) + t49;
+        t50a = (t45 * (3920 - 4096) + t50 * 1189 + 2048 >> 12) + t45;
+        t53a = (t42 * (4096 - 3612) + t53 * 1931 + 2048 >> 12) - t42;
+        t54a = (t41 * 1931 + t54 * (3612 - 4096) + 2048 >> 12) + t54;
+        t57a = t38 * -1299 + t57 * 1583 + 1024 >> 11;
+        t58a = t37 * 1583 + t58 * 1299 + 1024 >> 11;
+        t61a = (t34 * (4096 - 4076) + t61 * 401 + 2048 >> 12) - t34;
+        t62a = (t33 * 401 + t62 * (4076 - 4096) + 2048 >> 12) + t62;
+
+        t32a = clip(t32 + t35);
+        t33 = clip(t33a + t34a);
+        t34 = clip(t33a - t34a);
+        t35a = clip(t32 - t35);
+        t36a = clip(t39 - t36);
+        t37 = clip(t38a - t37a);
+        t38 = clip(t38a + t37a);
+        t39a = clip(t39 + t36);
+        t40a = clip(t40 + t43);
+        t41 = clip(t41a + t42a);
+        t42 = clip(t41a - t42a);
+        t43a = clip(t40 - t43);
+        t44a = clip(t47 - t44);
+        t45 = clip(t46a - t45a);
+        t46 = clip(t46a + t45a);
+        t47a = clip(t47 + t44);
+        t48a = clip(t48 + t51);
+        t49 = clip(t49a + t50a);
+        t50 = clip(t49a - t50a);
+        t51a = clip(t48 - t51);
+        t52a = clip(t55 - t52);
+        t53 = clip(t54a - t53a);
+        t54 = clip(t54a + t53a);
+        t55a = clip(t55 + t52);
+        t56a = clip(t56 + t59);
+        t57 = clip(t57a + t58a);
+        t58 = clip(t57a - t58a);
+        t59a = clip(t56 - t59);
+        t60a = clip(t63 - t60);
+        t61 = clip(t62a - t61a);
+        t62 = clip(t62a + t61a);
+        t63a = clip(t63 + t60);
+
+        t34a = (t34 * (4096 - 4017) + t61 * 799 + 2048 >> 12) - t34;
+        t35 = (t35a * (4096 - 4017) + t60a * 799 + 2048 >> 12) - t35a;
+        t36 = (t36a * -799 + t59a * (4096 - 4017) + 2048 >> 12) - t59a;
+        t37a = (t37 * -799 + t58 * (4096 - 4017) + 2048 >> 12) - t58;
+        t42a = t42 * -1138 + t53 * 1703 + 1024 >> 11;
+        t43 = t43a * -1138 + t52a * 1703 + 1024 >> 11;
+        t44 = t44a * -1703 + t51a * -1138 + 1024 >> 11;
+        t45a = t45 * -1703 + t50 * -1138 + 1024 >> 11;
+        t50a = t45 * -1138 + t50 * 1703 + 1024 >> 11;
+        t51 = t44a * -1138 + t51a * 1703 + 1024 >> 11;
+        t52 = t43a * 1703 + t52a * 1138 + 1024 >> 11;
+        t53a = t42 * 1703 + t53 * 1138 + 1024 >> 11;
+        t58a = (t37 * (4096 - 4017) + t58 * 799 + 2048 >> 12) - t37;
+        t59 = (t36a * (4096 - 4017) + t59a * 799 + 2048 >> 12) - t36a;
+        t60 = (t35a * 799 + t60a * (4017 - 4096) + 2048 >> 12) + t60a;
+        t61a = (t34 * 799 + t61 * (4017 - 4096) + 2048 >> 12) + t61;
+
+        t32 = clip(t32a + t39a);
+        t33a = clip(t33 + t38);
+        t34 = clip(t34a + t37a);
+        t35a = clip(t35 + t36);
+        t36a = clip(t35 - t36);
+        t37 = clip(t34a - t37a);
+        t38a = clip(t33 - t38);
+        t39 = clip(t32a - t39a);
+        t40 = clip(t47a - t40a);
+        t41a = clip(t46 - t41);
+        t42 = clip(t45a - t42a);
+        t43a = clip(t44 - t43);
+        t44a = clip(t44 + t43);
+        t45 = clip(t45a + t42a);
+        t46a = clip(t46 + t41);
+        t47 = clip(t47a + t40a);
+        t48 = clip(t48a + t55a);
+        t49a = clip(t49 + t54);
+        t50 = clip(t50a + t53a);
+        t51a = clip(t51 + t52);
+        t52a = clip(t51 - t52);
+        t53 = clip(t50a - t53a);
+        t54a = clip(t49 - t54);
+        t55 = clip(t48a - t55a);
+        t56 = clip(t63a - t56a);
+        t57a = clip(t62 - t57);
+        t58 = clip(t61a - t58a);
+        t59a = clip(t60 - t59);
+        t60a = clip(t60 + t59);
+        t61 = clip(t61a + t58a);
+        t62a = clip(t62 + t57);
+        t63 = clip(t63a + t56a);
+
+        t36 = (t36a * (4096 - 3784) + t59a * 1567 + 2048 >> 12) - t36a;
+        t37a = (t37 * (4096 - 3784) + t58 * 1567 + 2048 >> 12) - t37;
+        t38 = (t38a * (4096 - 3784) + t57a * 1567 + 2048 >> 12) - t38a;
+        t39a = (t39 * (4096 - 3784) + t56 * 1567 + 2048 >> 12) - t39;
+        t40a = (t40 * -1567 + t55 * (4096 - 3784) + 2048 >> 12) - t55;
+        t41 = (t41a * -1567 + t54a * (4096 - 3784) + 2048 >> 12) - t54a;
+        t42a = (t42 * -1567 + t53 * (4096 - 3784) + 2048 >> 12) - t53;
+        t43 = (t43a * -1567 + t52a * (4096 - 3784) + 2048 >> 12) - t52a;
+        t52 = (t43a * (4096 - 3784) + t52a * 1567 + 2048 >> 12) - t43a;
+        t53a = (t42 * (4096 - 3784) + t53 * 1567 + 2048 >> 12) - t42;
+        t54 = (t41a * (4096 - 3784) + t54a * 1567 + 2048 >> 12) - t41a;
+        t55a = (t40 * (4096 - 3784) + t55 * 1567 + 2048 >> 12) - t40;
+        t56a = (t39 * 1567 + t56 * (3784 - 4096) + 2048 >> 12) + t56;
+        t57 = (t38a * 1567 + t57a * (3784 - 4096) + 2048 >> 12) + t57a;
+        t58a = (t37 * 1567 + t58 * (3784 - 4096) + 2048 >> 12) + t58;
+        t59 = (t36a * 1567 + t59a * (3784 - 4096) + 2048 >> 12) + t59a;
+
+        t32a = clip(t32 + t47);
+        t33 = clip(t33a + t46a);
+        t34a = clip(t34 + t45);
+        t35 = clip(t35a + t44a);
+        t36a = clip(t36 + t43);
+        t37 = clip(t37a + t42a);
+        t38a = clip(t38 + t41);
+        t39 = clip(t39a + t40a);
+        t40 = clip(t39a - t40a);
+        t41a = clip(t38 - t41);
+        t42 = clip(t37a - t42a);
+        t43a = clip(t36 - t43);
+        t44 = clip(t35a - t44a);
+        t45a = clip(t34 - t45);
+        t46 = clip(t33a - t46a);
+        t47a = clip(t32 - t47);
+        t48a = clip(t63 - t48);
+        t49 = clip(t62a - t49a);
+        t50a = clip(t61 - t50);
+        t51 = clip(t60a - t51a);
+        t52a = clip(t59 - t52);
+        t53 = clip(t58a - t53a);
+        t54a = clip(t57 - t54);
+        t55 = clip(t56a - t55a);
+        t56 = clip(t56a + t55a);
+        t57a = clip(t57 + t54);
+        t58 = clip(t58a + t53a);
+        t59a = clip(t59 + t52);
+        t60 = clip(t60a + t51a);
+        t61a = clip(t61 + t50);
+        t62 = clip(t62a + t49a);
+        t63a = clip(t63 + t48);
+
+        t40a = (t55 - t40) * 181 + 128 >> 8;
+        t41 = (t54a - t41a) * 181 + 128 >> 8;
+        t42a = (t53 - t42) * 181 + 128 >> 8;
+        t43 = (t52a - t43a) * 181 + 128 >> 8;
+        t44a = (t51 - t44) * 181 + 128 >> 8;
+        t45 = (t50a - t45a) * 181 + 128 >> 8;
+        t46a = (t49 - t46) * 181 + 128 >> 8;
+        t47 = (t48a - t47a) * 181 + 128 >> 8;
+        t48 = (t47a + t48a) * 181 + 128 >> 8;
+        t49a = (t46 + t49) * 181 + 128 >> 8;
+        t50 = (t45a + t50a) * 181 + 128 >> 8;
+        t51a = (t44 + t51) * 181 + 128 >> 8;
+        t52 = (t43a + t52a) * 181 + 128 >> 8;
+        t53a = (t42 + t53) * 181 + 128 >> 8;
+        t54 = (t41a + t54a) * 181 + 128 >> 8;
+        t55a = (t40 + t55) * 181 + 128 >> 8;
+
+        let even = even.map(NeonI32x4);
+        [
+            clip(even[0] + t63a).0,
+            clip(even[1] + t62).0,
+            clip(even[2] + t61a).0,
+            clip(even[3] + t60).0,
+            clip(even[4] + t59a).0,
+            clip(even[5] + t58).0,
+            clip(even[6] + t57a).0,
+            clip(even[7] + t56).0,
+            clip(even[8] + t55a).0,
+            clip(even[9] + t54).0,
+            clip(even[10] + t53a).0,
+            clip(even[11] + t52).0,
+            clip(even[12] + t51a).0,
+            clip(even[13] + t50).0,
+            clip(even[14] + t49a).0,
+            clip(even[15] + t48).0,
+            clip(even[16] + t47).0,
+            clip(even[17] + t46a).0,
+            clip(even[18] + t45).0,
+            clip(even[19] + t44a).0,
+            clip(even[20] + t43).0,
+            clip(even[21] + t42a).0,
+            clip(even[22] + t41).0,
+            clip(even[23] + t40a).0,
+            clip(even[24] + t39).0,
+            clip(even[25] + t38a).0,
+            clip(even[26] + t37).0,
+            clip(even[27] + t36a).0,
+            clip(even[28] + t35).0,
+            clip(even[29] + t34a).0,
+            clip(even[30] + t33).0,
+            clip(even[31] + t32a).0,
+            clip(even[31] - t32a).0,
+            clip(even[30] - t33).0,
+            clip(even[29] - t34a).0,
+            clip(even[28] - t35).0,
+            clip(even[27] - t36a).0,
+            clip(even[26] - t37).0,
+            clip(even[25] - t38a).0,
+            clip(even[24] - t39).0,
+            clip(even[23] - t40a).0,
+            clip(even[22] - t41).0,
+            clip(even[21] - t42a).0,
+            clip(even[20] - t43).0,
+            clip(even[19] - t44a).0,
+            clip(even[18] - t45).0,
+            clip(even[17] - t46a).0,
+            clip(even[16] - t47).0,
+            clip(even[15] - t48).0,
+            clip(even[14] - t49a).0,
+            clip(even[13] - t50).0,
+            clip(even[12] - t51a).0,
+            clip(even[11] - t52).0,
+            clip(even[10] - t53a).0,
+            clip(even[9] - t54).0,
+            clip(even[8] - t55a).0,
+            clip(even[7] - t56).0,
+            clip(even[6] - t57a).0,
+            clip(even[5] - t58).0,
+            clip(even[4] - t59a).0,
+            clip(even[3] - t60).0,
+            clip(even[2] - t61a).0,
+            clip(even[1] - t62).0,
+            clip(even[0] - t63a).0,
+        ]
+    }
 
     #[target_feature(enable = "neon")]
     unsafe fn load4_u8_neon(src: *const u8) -> uint8x8_t {
@@ -10296,6 +10690,40 @@ mod neon {
                 );
                 reduced[..32].try_into().unwrap()
             });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn dct64_neon_matches_scalar_1d_transform() {
+            let inputs: [[i32; 64]; 4] = core::array::from_fn(|lane| {
+                core::array::from_fn(|i| i as i32 * 37 + lane as i32 * 53 - 1_201)
+            });
+            let values = unsafe {
+                core::array::from_fn(|i| {
+                    let lanes = [inputs[0][i], inputs[1][i], inputs[2][i], inputs[3][i]];
+                    vld1q_s32(lanes.as_ptr())
+                })
+            };
+            let min = unsafe { vdupq_n_s32(i16::MIN as i32) };
+            let max = unsafe { vdupq_n_s32(i16::MAX as i32) };
+            let output = unsafe { dct64_neon(values, min, max) };
+            let mut actual = [[0i32; 64]; 4];
+            for (i, value) in output.into_iter().enumerate() {
+                let mut lanes = [0i32; 4];
+                unsafe { vst1q_s32(lanes.as_mut_ptr(), value) };
+                for (lane, value) in lanes.into_iter().enumerate() {
+                    actual[lane][i] = value;
+                }
+            }
+            let mut expected = inputs;
+            for values in &mut expected {
+                rav1d_inv_dct64_1d_c(
+                    values,
+                    1.try_into().unwrap(),
+                    i16::MIN as i32,
+                    i16::MAX as i32,
+                );
+            }
             assert_eq!(actual, expected);
         }
 
