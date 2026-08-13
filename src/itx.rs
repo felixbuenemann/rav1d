@@ -1434,6 +1434,187 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
+    unsafe fn dct32_neon(
+        values: [int32x4_t; 32],
+        min: int32x4_t,
+        max: int32x4_t,
+    ) -> [int32x4_t; 32] {
+        let round11 = vdupq_n_s32(1024);
+        let round12 = vdupq_n_s32(2048);
+        let clip = |v| vminq_s32(vmaxq_s32(v, min), max);
+        let ma12 = |a, am, b, bm| {
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(vmulq_n_s32(a, am), vmulq_n_s32(b, bm)),
+                round12,
+            ))
+        };
+        let ma11 = |a, am, b, bm| {
+            vshrq_n_s32::<11>(vaddq_s32(
+                vaddq_s32(vmulq_n_s32(a, am), vmulq_n_s32(b, bm)),
+                round11,
+            ))
+        };
+        let [in0, in1, in2, in3, in4, in5, in6, in7, in8, in9, in10, in11, in12, in13, in14, in15, in16, in17, in18, in19, in20, in21, in22, in23, in24, in25, in26, in27, in28, in29, in30, in31] =
+            values;
+        let even = unsafe {
+            dct16_neon(
+                [
+                    in0, in2, in4, in6, in8, in10, in12, in14, in16, in18, in20, in22, in24, in26,
+                    in28, in30,
+                ],
+                min,
+                max,
+            )
+        };
+        let t16a = vsubq_s32(ma12(in1, 201, in31, 5), in31);
+        let t17a = vaddq_s32(ma12(in17, -1061, in15, -2751), in17);
+        let t18a = vsubq_s32(ma12(in9, 1751, in23, 393), in23);
+        let t19a = vaddq_s32(ma12(in25, -239, in7, -1380), in25);
+        let t20a = vsubq_s32(ma12(in5, 995, in27, 123), in27);
+        let t21a = vaddq_s32(ma12(in21, -583, in11, -2106), in21);
+        let t22a = ma11(in13, 1220, in19, -1645);
+        let t23a = vaddq_s32(ma12(in29, -44, in3, -601), in29);
+        let t24a = vaddq_s32(ma12(in29, 601, in3, -44), in3);
+        let t25a = ma11(in13, 1645, in19, 1220);
+        let t26a = vaddq_s32(ma12(in21, 2106, in11, -583), in11);
+        let t27a = vaddq_s32(ma12(in5, -123, in27, 995), in5);
+        let t28a = vaddq_s32(ma12(in25, 1380, in7, -239), in7);
+        let t29a = vaddq_s32(ma12(in9, -393, in23, 1751), in9);
+        let t30a = vaddq_s32(ma12(in17, 2751, in15, -1061), in15);
+        let t31a = vaddq_s32(ma12(in1, -5, in31, 201), in1);
+        let mut t16 = clip(vaddq_s32(t16a, t17a));
+        let mut t17 = clip(vsubq_s32(t16a, t17a));
+        let mut t18 = clip(vsubq_s32(t19a, t18a));
+        let mut t19 = clip(vaddq_s32(t19a, t18a));
+        let mut t20 = clip(vaddq_s32(t20a, t21a));
+        let mut t21 = clip(vsubq_s32(t20a, t21a));
+        let mut t22 = clip(vsubq_s32(t23a, t22a));
+        let mut t23 = clip(vaddq_s32(t23a, t22a));
+        let mut t24 = clip(vaddq_s32(t24a, t25a));
+        let mut t25 = clip(vsubq_s32(t24a, t25a));
+        let mut t26 = clip(vsubq_s32(t27a, t26a));
+        let mut t27 = clip(vaddq_s32(t27a, t26a));
+        let mut t28 = clip(vaddq_s32(t28a, t29a));
+        let mut t29 = clip(vsubq_s32(t28a, t29a));
+        let mut t30 = clip(vsubq_s32(t31a, t30a));
+        let mut t31 = clip(vaddq_s32(t31a, t30a));
+        let t17a = vsubq_s32(ma12(t30, 799, t17, 79), t17);
+        let t30a = vaddq_s32(ma12(t30, -79, t17, 799), t30);
+        let t18a = vsubq_s32(ma12(t29, 79, t18, -799), t29);
+        let t29a = vsubq_s32(ma12(t29, 799, t18, 79), t18);
+        let t21a = ma11(t26, 1703, t21, -1138);
+        let t26a = ma11(t26, 1138, t21, 1703);
+        let t22a = ma11(t25, -1138, t22, -1703);
+        let t25a = ma11(t25, 1703, t22, -1138);
+        let t16a = clip(vaddq_s32(t16, t19));
+        t17 = clip(vaddq_s32(t17a, t18a));
+        t18 = clip(vsubq_s32(t17a, t18a));
+        let t19a = clip(vsubq_s32(t16, t19));
+        let t20a = clip(vsubq_s32(t23, t20));
+        t21 = clip(vsubq_s32(t22a, t21a));
+        t22 = clip(vaddq_s32(t22a, t21a));
+        let t23a = clip(vaddq_s32(t23, t20));
+        let t24a = clip(vaddq_s32(t24, t27));
+        t25 = clip(vaddq_s32(t25a, t26a));
+        t26 = clip(vsubq_s32(t25a, t26a));
+        let t27a = clip(vsubq_s32(t24, t27));
+        let t28a = clip(vsubq_s32(t31, t28));
+        t29 = clip(vsubq_s32(t30a, t29a));
+        t30 = clip(vaddq_s32(t30a, t29a));
+        let t31a = clip(vaddq_s32(t31, t28));
+        let t18a = vsubq_s32(ma12(t29, 1567, t18, 312), t18);
+        let t29a = vaddq_s32(ma12(t29, -312, t18, 1567), t29);
+        t19 = vsubq_s32(ma12(t28a, 1567, t19a, 312), t19a);
+        t28 = vaddq_s32(ma12(t28a, -312, t19a, 1567), t28a);
+        t20 = vsubq_s32(ma12(t27a, 312, t20a, -1567), t27a);
+        t27 = vsubq_s32(ma12(t27a, 1567, t20a, 312), t20a);
+        let t21a = vsubq_s32(ma12(t26, 312, t21, -1567), t26);
+        let t26a = vsubq_s32(ma12(t26, 1567, t21, 312), t21);
+        t16 = clip(vaddq_s32(t16a, t23a));
+        let t17a = clip(vaddq_s32(t17, t22));
+        t18 = clip(vaddq_s32(t18a, t21a));
+        let t19a = clip(vaddq_s32(t19, t20));
+        let t20a = clip(vsubq_s32(t19, t20));
+        t21 = clip(vsubq_s32(t18a, t21a));
+        let t22a = clip(vsubq_s32(t17, t22));
+        t23 = clip(vsubq_s32(t16a, t23a));
+        t24 = clip(vsubq_s32(t31a, t24a));
+        let t25a = clip(vsubq_s32(t30, t25));
+        t26 = clip(vsubq_s32(t29a, t26a));
+        let t27a = clip(vsubq_s32(t28, t27));
+        let t28a = clip(vaddq_s32(t28, t27));
+        t29 = clip(vaddq_s32(t29a, t26a));
+        let t30a = clip(vaddq_s32(t30, t25));
+        t31 = clip(vaddq_s32(t31a, t24a));
+        t20 = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vsubq_s32(t27a, t20a), 181),
+            vdupq_n_s32(128),
+        ));
+        t27 = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vaddq_s32(t27a, t20a), 181),
+            vdupq_n_s32(128),
+        ));
+        let t21a = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vsubq_s32(t26, t21), 181),
+            vdupq_n_s32(128),
+        ));
+        let t26a = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vaddq_s32(t26, t21), 181),
+            vdupq_n_s32(128),
+        ));
+        t22 = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vsubq_s32(t25a, t22a), 181),
+            vdupq_n_s32(128),
+        ));
+        t25 = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vaddq_s32(t25a, t22a), 181),
+            vdupq_n_s32(128),
+        ));
+        let t23a = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vsubq_s32(t24, t23), 181),
+            vdupq_n_s32(128),
+        ));
+        let t24a = vshrq_n_s32::<8>(vaddq_s32(
+            vmulq_n_s32(vaddq_s32(t24, t23), 181),
+            vdupq_n_s32(128),
+        ));
+        [
+            clip(vaddq_s32(even[0], t31)),
+            clip(vaddq_s32(even[1], t30a)),
+            clip(vaddq_s32(even[2], t29)),
+            clip(vaddq_s32(even[3], t28a)),
+            clip(vaddq_s32(even[4], t27)),
+            clip(vaddq_s32(even[5], t26a)),
+            clip(vaddq_s32(even[6], t25)),
+            clip(vaddq_s32(even[7], t24a)),
+            clip(vaddq_s32(even[8], t23a)),
+            clip(vaddq_s32(even[9], t22)),
+            clip(vaddq_s32(even[10], t21a)),
+            clip(vaddq_s32(even[11], t20)),
+            clip(vaddq_s32(even[12], t19a)),
+            clip(vaddq_s32(even[13], t18)),
+            clip(vaddq_s32(even[14], t17a)),
+            clip(vaddq_s32(even[15], t16)),
+            clip(vsubq_s32(even[15], t16)),
+            clip(vsubq_s32(even[14], t17a)),
+            clip(vsubq_s32(even[13], t18)),
+            clip(vsubq_s32(even[12], t19a)),
+            clip(vsubq_s32(even[11], t20)),
+            clip(vsubq_s32(even[10], t21a)),
+            clip(vsubq_s32(even[9], t22)),
+            clip(vsubq_s32(even[8], t23a)),
+            clip(vsubq_s32(even[7], t24a)),
+            clip(vsubq_s32(even[6], t25)),
+            clip(vsubq_s32(even[5], t26a)),
+            clip(vsubq_s32(even[4], t27)),
+            clip(vsubq_s32(even[3], t28a)),
+            clip(vsubq_s32(even[2], t29)),
+            clip(vsubq_s32(even[1], t30a)),
+            clip(vsubq_s32(even[0], t31)),
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
     unsafe fn adst16_neon(
         [
             in0, in1, in2, in3, in4, in5, in6, in7, in8, in9, in10, in11, in12, in13, in14,
@@ -4459,6 +4640,45 @@ mod neon {
             }
             for (actual, mut expected) in actual.into_iter().zip(cases) {
                 rav1d_inv_dct16_1d_c(
+                    &mut expected,
+                    1.try_into().unwrap(),
+                    i16::MIN as i32,
+                    i16::MAX as i32,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+
+        #[test]
+        fn dct32_neon_matches_scalar_transform() {
+            let cases: [[i32; 32]; 4] = core::array::from_fn(|lane| {
+                core::array::from_fn(|i| match lane {
+                    0 => i as i32 * 17 - 255,
+                    1 => i as i32 * 113 - 1_799,
+                    2 => i as i32 * 701 - 10_511,
+                    _ => i as i32 * 2_001 - 30_007,
+                })
+            });
+            let values = unsafe {
+                core::array::from_fn(|i| {
+                    let lanes = [cases[0][i], cases[1][i], cases[2][i], cases[3][i]];
+                    vld1q_s32(lanes.as_ptr())
+                })
+            };
+            let min = unsafe { vdupq_n_s32(i16::MIN as i32) };
+            let max = unsafe { vdupq_n_s32(i16::MAX as i32) };
+            let values = unsafe { dct32_neon(values, min, max) };
+            let mut actual = [[0i32; 32]; 4];
+            for (i, value) in values.into_iter().enumerate() {
+                let mut lanes = [0i32; 4];
+                // SAFETY: `lanes` has exactly four writable i32 lanes.
+                unsafe { vst1q_s32(lanes.as_mut_ptr(), value) };
+                for (actual, lane) in actual.iter_mut().zip(lanes) {
+                    actual[i] = lane;
+                }
+            }
+            for (actual, mut expected) in actual.into_iter().zip(cases) {
+                rav1d_inv_dct32_1d_c(
                     &mut expected,
                     1.try_into().unwrap(),
                     i16::MIN as i32,
