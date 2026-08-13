@@ -2792,26 +2792,28 @@ mod neon_intrinsics {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32,
-        vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
-        vdupq_n_u8, vget_high_s16, vget_low_s16, vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16,
-        vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8,
-        vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16,
-        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
-        vrev32q_s16, vshl_n_s16, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
-        vst1q_u8, vsub_s16, vsubq_s16, vuzp_s16,
+        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vand_u8, vbslq_s16, vbslq_s32, vcgtq_s16,
+        vcltq_s32, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32,
+        vdupq_n_u16, vdupq_n_u8, vget_high_s16, vget_high_u8, vget_low_s16, vget_low_u8,
+        vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
+        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpret_u16_u8,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vreinterpretq_u8_u16, vrev32q_s16,
+        vshl_n_s16, vshr_n_u8, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsub_s16, vsubq_s16, vtbl1_u8, vuzp_s16, vuzp_u8, vzip_u8,
     };
     #[cfg(target_arch = "arm")]
     use std::arch::arm::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32,
-        vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
-        vdupq_n_u8, vget_high_s16, vget_low_s16, vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16,
-        vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8,
-        vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16,
-        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16,
-        vrev32q_s16, vshl_n_s16, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
-        vst1q_u8, vsub_s16, vsubq_s16, vuzp_s16,
+        vabsq_s32, vadd_s16, vaddq_s16, vaddq_s32, vand_u8, vbslq_s16, vbslq_s32, vcgtq_s16,
+        vcltq_s32, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32,
+        vdupq_n_u16, vdupq_n_u8, vget_high_s16, vget_high_u8, vget_low_s16, vget_low_u8,
+        vgetq_lane_s32, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
+        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpret_u16_u8,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vreinterpretq_u8_u16, vrev32q_s16,
+        vshl_n_s16, vshr_n_u8, vshrq_n_s32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsub_s16, vsubq_s16, vtbl1_u8, vuzp_s16, vuzp_u8, vzip_u8,
     };
 
     use super::*;
@@ -3224,6 +3226,60 @@ mod neon_intrinsics {
         for x in (0..width * height).step_by(4) {
             let values = vsub_s16(unsafe { vld1_s16(ac_ptr.add(x)) }, sum);
             unsafe { vst1_s16(ac_ptr.add(x), values) };
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn pal_indices_neon(packed: uint8x8_t) -> uint8x8_t {
+        vzip_u8(vand_u8(packed, vdup_n_u8(7)), vshr_n_u8::<4>(packed)).0
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn pal_pred_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        pal: &[BD::Pixel; 8],
+        idx: &[u8],
+        width: usize,
+        height: usize,
+    ) {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let pal = unsafe { vld1_u8(pal.as_ptr().cast()) };
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u8>();
+                let idx = idx[y * width / 2..].as_ptr();
+                for x in (0..width).step_by(8) {
+                    let indices = unsafe { pal_indices_neon(load4_u8(idx.add(x / 2))) };
+                    let pixels = vtbl1_u8(pal, indices);
+                    if x + 8 <= width {
+                        unsafe { vst1_u8(row.add(x), pixels) };
+                    } else {
+                        unsafe { store4_u8(row.add(x), pixels) };
+                    }
+                }
+            }
+        } else {
+            let pal = vreinterpretq_u8_u16(unsafe { vld1q_u16(pal.as_ptr().cast()) });
+            let pal = vuzp_u8(vget_low_u8(pal), vget_high_u8(pal));
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u16>();
+                let idx = idx[y * width / 2..].as_ptr();
+                for x in (0..width).step_by(8) {
+                    let indices = unsafe { pal_indices_neon(load4_u8(idx.add(x / 2))) };
+                    let lo = vtbl1_u8(pal.0, indices);
+                    let hi = vtbl1_u8(pal.1, indices);
+                    let pixels = vzip_u8(lo, hi);
+                    unsafe { vst1_u16(row.add(x), vreinterpret_u16_u8(pixels.0)) };
+                    if x + 8 <= width {
+                        unsafe { vst1_u16(row.add(x + 4), vreinterpret_u16_u8(pixels.1)) };
+                    }
+                }
+            }
         }
     }
 
@@ -3663,6 +3719,27 @@ mod neon_intrinsics {
         };
     }
 
+    /// # Safety
+    ///
+    /// Must be called by [`pal_pred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn pal_pred_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        pal: *const [DynPixel; 8],
+        idx: *const u8,
+        width: c_int,
+        height: c_int,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let pal = unsafe { &*pal.cast::<[BD::Pixel; 8]>() };
+        let [width, height] = [width, height].map(|it| it as usize);
+        let idx = unsafe { slice::from_raw_parts(idx, width * height / 2) };
+        unsafe { pal_pred_neon::<BD>(dst, pal, idx, width, height) };
+    }
+
     #[cfg(test)]
     mod tests {
         #[cfg(target_arch = "aarch64")]
@@ -4099,6 +4176,52 @@ mod neon_intrinsics {
             cfl_ac_neon_matches_scalar::<BitDepth16, true, true>();
             cfl_ac_neon_matches_scalar::<BitDepth16, true, false>();
             cfl_ac_neon_matches_scalar::<BitDepth16, false, false>();
+        }
+
+        fn pal_pred_neon_matches_scalar<BD: BitDepth>() {
+            const STRIDE: usize = 64;
+            #[repr(align(64))]
+            struct Aligned<T>(T);
+            let pal = core::array::from_fn(|i| (((i * 137 + 29) & 1023) as u16).as_::<BD::Pixel>());
+            for width in [4usize, 8, 16, 32, 64] {
+                let height = width;
+                let idx: Vec<_> = (0..width * height / 2)
+                    .map(|i| ((i & 7) | (((i * 5 + 3) & 7) << 4)) as u8)
+                    .collect();
+                let mut expected = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+                let mut actual = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+                let expected_component =
+                    Rav1dPictureDataComponent::wrap_buf::<BD>(&mut expected.0, STRIDE);
+                let actual_component =
+                    Rav1dPictureDataComponent::wrap_buf::<BD>(&mut actual.0, STRIDE);
+                pal_pred_rust::<BD>(
+                    expected_component.with_offset::<BD>(),
+                    &pal,
+                    &idx,
+                    width as c_int,
+                    height as c_int,
+                );
+                unsafe {
+                    pal_pred_neon::<BD>(
+                        actual_component.with_offset::<BD>(),
+                        &pal,
+                        &idx,
+                        width,
+                        height,
+                    )
+                };
+                assert!(actual.0 == expected.0, "width={width}");
+            }
+        }
+
+        #[test]
+        fn pal_pred_neon_matches_scalar_8bpc() {
+            pal_pred_neon_matches_scalar::<BitDepth8>();
+        }
+
+        #[test]
+        fn pal_pred_neon_matches_scalar_16bpc() {
+            pal_pred_neon_matches_scalar::<BitDepth16>();
         }
     }
 }
@@ -5816,6 +5939,7 @@ impl Rav1dIntraPredDSPContext {
                 I422 => cfl_ac::Fn::new(neon_intrinsics::cfl_ac_neon_erased::<BD, true, false>),
                 I444 => cfl_ac::Fn::new(neon_intrinsics::cfl_ac_neon_erased::<BD, false, false>),
             });
+            self.pal_pred = pal_pred::Fn::new(neon_intrinsics::pal_pred_neon_erased::<BD>);
         }
         self
     }
