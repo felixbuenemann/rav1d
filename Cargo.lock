@@ -213,7 +213,6 @@ dependencies = [
  "atomig",
  "av-data",
  "bitflags",
- "cc",
  "cfg-if",
  "libc",
  "parking_lot",
