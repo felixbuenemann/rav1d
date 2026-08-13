@@ -10,10 +10,7 @@ use crate::ffi_safe::FFISafe;
     feature = "asm",
     not(any(target_arch = "riscv64", target_arch = "riscv32"))
 ))]
-#[cfg(all(
-    feature = "asm",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm")
-))]
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 use crate::include::common::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 use crate::include::common::bitdepth::bpc_fn;
@@ -6054,8 +6051,14 @@ mod sse2 {
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
 mod neon {
+    #![cfg_attr(target_arch = "arm", allow(inline_always_mismatching_target_features))]
+
+    #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
         int32x4_t, uint8x8_t, vaddq_s16, vaddq_s32, vcombine_s32, vdup_n_u8, vdupq_laneq_s32,
         vdupq_n_s16, vdupq_n_s32, vget_high_s32, vget_low_s32, vgetq_lane_s32, vld1_lane_u8,
@@ -6064,8 +6067,30 @@ mod neon {
         vreinterpretq_s32_u32, vsetq_lane_s32, vshlq_s32, vshrq_n_s32, vst1_lane_u8, vst1_u16,
         vst1_u8, vst1q_s32, vsubq_s32, vtrnq_s32,
     };
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm::{
+        int32x4_t, uint8x8_t, vaddq_s16, vaddq_s32, vcombine_s32, vdup_n_u8, vdupq_n_s16,
+        vdupq_n_s32, vget_high_s32, vget_low_s32, vgetq_lane_s32, vld1_lane_u8, vld1_u16, vld1_u8,
+        vld1q_s32, vmaxq_s16, vmaxq_s32, vminq_s16, vminq_s32, vmovl_u16, vmovl_u8, vmulq_n_s32,
+        vqmovun_s16, vqmovun_s32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vsetq_lane_s32,
+        vshlq_s32, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_s32, vsubq_s32, vtrnq_s32,
+    };
 
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn duplicate_lane<const LANE: i32>(values: int32x4_t) -> int32x4_t {
+        vdupq_laneq_s32::<LANE>(values)
+    }
+
+    #[cfg(target_arch = "arm")]
+    #[inline]
+    #[target_feature(enable = "neon,v7")]
+    unsafe fn duplicate_lane<const LANE: i32>(values: int32x4_t) -> int32x4_t {
+        vdupq_n_s32(vgetq_lane_s32::<LANE>(values))
+    }
 
     #[derive(Clone, Copy)]
     #[repr(transparent)]
@@ -6134,7 +6159,8 @@ mod neon {
         }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct64_neon(
         values: [int32x4_t; 64],
         min: int32x4_t,
@@ -6461,7 +6487,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn load4_u8_neon(src: *const u8) -> uint8x8_t {
         let value = vdup_n_u8(0);
         // SAFETY: The caller supplies four readable bytes.
@@ -6471,7 +6498,8 @@ mod neon {
         unsafe { vld1_lane_u8::<3>(src.add(3), value) }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn store4_u8_neon(dst: *mut u8, value: uint8x8_t) {
         // SAFETY: The caller supplies four writable bytes.
         unsafe { vst1_lane_u8::<0>(dst, value) };
@@ -6480,7 +6508,8 @@ mod neon {
         unsafe { vst1_lane_u8::<3>(dst.add(3), value) };
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn add_dc_8bpc_neon<const W: usize, const H: usize>(
         dst: Rav1dPictureDataComponentOffset,
         dc_value: i32,
@@ -6533,7 +6562,8 @@ mod neon {
         }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn add_dc_16bpc_neon<const W: usize, const H: usize>(
         dst: Rav1dPictureDataComponentOffset,
         dc_value: i32,
@@ -6571,7 +6601,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_8bpc_neon_erased<
         const W: usize,
         const H: usize,
@@ -6625,7 +6656,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_16bpc_neon_erased<
         const W: usize,
         const H: usize,
@@ -6676,12 +6708,13 @@ mod neon {
         unsafe { add_dc_16bpc_neon::<W, H>(dst, dc, bitdepth_max) };
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn wht4_neon(values: int32x4_t) -> int32x4_t {
-        let in0 = vdupq_laneq_s32::<0>(values);
-        let in1 = vdupq_laneq_s32::<1>(values);
-        let in2 = vdupq_laneq_s32::<2>(values);
-        let in3 = vdupq_laneq_s32::<3>(values);
+        let in0 = unsafe { duplicate_lane::<0>(values) };
+        let in1 = unsafe { duplicate_lane::<1>(values) };
+        let in2 = unsafe { duplicate_lane::<2>(values) };
+        let in3 = unsafe { duplicate_lane::<3>(values) };
         let t0 = vaddq_s32(in0, in1);
         let t2 = vsubq_s32(in2, in3);
         let t4 = vshrq_n_s32::<1>(vsubq_s32(t0, t2));
@@ -6693,7 +6726,8 @@ mod neon {
         vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(vaddq_s32(t2, t1)), out)
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn transpose_4x4_neon(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
         let ab = vtrnq_s32(rows[0], rows[1]);
         let cd = vtrnq_s32(rows[2], rows[3]);
@@ -6705,24 +6739,27 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn identity4_neon(values: int32x4_t) -> int32x4_t {
         let scaled = vaddq_s32(vmulq_n_s32(values, 1697), vdupq_n_s32(2048));
         vaddq_s32(values, vshrq_n_s32::<12>(scaled))
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn identity16_neon(values: int32x4_t) -> int32x4_t {
         let scaled = vaddq_s32(vmulq_n_s32(values, 1697), vdupq_n_s32(1024));
         vaddq_s32(vaddq_s32(values, values), vshrq_n_s32::<11>(scaled))
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn adst4_neon(values: int32x4_t) -> int32x4_t {
-        let in0 = vdupq_laneq_s32::<0>(values);
-        let in1 = vdupq_laneq_s32::<1>(values);
-        let in2 = vdupq_laneq_s32::<2>(values);
-        let in3 = vdupq_laneq_s32::<3>(values);
+        let in0 = unsafe { duplicate_lane::<0>(values) };
+        let in1 = unsafe { duplicate_lane::<1>(values) };
+        let in2 = unsafe { duplicate_lane::<2>(values) };
+        let in3 = unsafe { duplicate_lane::<3>(values) };
         let round = vdupq_n_s32(2048);
 
         let out0 = vaddq_s32(
@@ -6766,7 +6803,8 @@ mod neon {
         vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(out3), out)
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct8_neon(
         [in0, in1, in2, in3, in4, in5, in6, in7]: [int32x4_t; 8],
         min: int32x4_t,
@@ -6822,7 +6860,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct8_tx64_neon(
         [in0, in1, in2, in3, _in4, _in5, _in6, _in7]: [int32x4_t; 8],
         min: int32x4_t,
@@ -6868,7 +6907,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn adst8_neon(
         [in0, in1, in2, in3, in4, in5, in6, in7]: [int32x4_t; 8],
         min: int32x4_t,
@@ -6933,7 +6973,8 @@ mod neon {
         [out0, out1, out2, out3, out4, out5, out6, out7]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn adst8_with_flip_neon(
         values: [int32x4_t; 8],
         flip: bool,
@@ -6951,7 +6992,8 @@ mod neon {
         }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct16_neon<const TX64: bool>(
         [
             in0, in1, in2, in3, in4, in5, in6, in7, in8, in9, in10, in11, in12, in13, in14,
@@ -7058,7 +7100,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct32_neon<const TX64: bool>(
         values: [int32x4_t; 32],
         min: int32x4_t,
@@ -7282,7 +7325,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn adst16_neon(
         [
             in0, in1, in2, in3, in4, in5, in6, in7, in8, in9, in10, in11, in12, in13, in14,
@@ -7415,7 +7459,8 @@ mod neon {
         ]
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn adst4_with_flip_neon(values: int32x4_t, flip: bool) -> int32x4_t {
         let values = unsafe { adst4_neon(values) };
         if !flip {
@@ -7427,12 +7472,13 @@ mod neon {
         vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(values), out)
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn dct4_neon(values: int32x4_t, min: int32x4_t, max: int32x4_t) -> int32x4_t {
-        let in0 = vdupq_laneq_s32::<0>(values);
-        let in1 = vdupq_laneq_s32::<1>(values);
-        let in2 = vdupq_laneq_s32::<2>(values);
-        let in3 = vdupq_laneq_s32::<3>(values);
+        let in0 = unsafe { duplicate_lane::<0>(values) };
+        let in1 = unsafe { duplicate_lane::<1>(values) };
+        let in2 = unsafe { duplicate_lane::<2>(values) };
+        let in3 = unsafe { duplicate_lane::<3>(values) };
         let round8 = vdupq_n_s32(128);
         let round12 = vdupq_n_s32(2048);
         let clip = |value| vminq_s32(vmaxq_s32(value, min), max);
@@ -7461,7 +7507,8 @@ mod neon {
         vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(clip(vsubq_s32(t0, t3))), out)
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn itx4_neon<const KIND: u8>(
         values: int32x4_t,
         min: int32x4_t,
@@ -7476,7 +7523,8 @@ mod neon {
         }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn itx8_neon<const KIND: u8>(
         values: [int32x4_t; 8],
         min: int32x4_t,
@@ -7491,7 +7539,8 @@ mod neon {
         }
     }
 
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn itx16_neon<const KIND: u8>(
         values: [int32x4_t; 16],
         min: int32x4_t,
@@ -7513,7 +7562,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_8x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -7581,7 +7631,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_32x8_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -7654,7 +7705,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_16x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -7728,7 +7780,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_32x16_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -7802,7 +7855,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx16x16_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -7879,7 +7933,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_64_neon_erased<
         const W: usize,
         const H: usize,
@@ -8003,7 +8058,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_32x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8076,7 +8132,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_4x4_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8131,7 +8188,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_adst_4x4_neon_erased<
         BD: BitDepth,
         const FIRST_FLIP: bool,
@@ -8190,7 +8248,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx4_4x4_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -8257,7 +8316,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_4x8_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8311,7 +8371,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx4x8_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -8369,7 +8430,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_4x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -8426,7 +8488,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_4x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -8480,7 +8543,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_4x16_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8535,7 +8599,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_4x16_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -8593,7 +8658,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_4x16_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -8651,7 +8717,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_4x16_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8708,7 +8775,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_8x4_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -8770,7 +8838,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx8x4_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -8841,7 +8910,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx8x8_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -8929,7 +8999,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_8x4_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9005,7 +9076,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_8x4_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9070,7 +9142,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_16x4_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -9134,7 +9207,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_16x4_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9220,7 +9294,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_16x4_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9293,7 +9368,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_16x4_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -9358,7 +9434,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_8x8_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -9416,7 +9493,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_8x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9493,7 +9571,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_8x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9554,7 +9633,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_8x16_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -9612,7 +9692,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx8x16_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -9687,7 +9768,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_8x16_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9752,7 +9834,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_8x16_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -9829,7 +9912,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_16x8_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -9892,7 +9976,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_itx16x8_neon_erased<
         BD: BitDepth,
         const FIRST_KIND: u8,
@@ -9972,7 +10057,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_16x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -10055,7 +10141,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_16x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -10127,7 +10214,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_8x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10184,7 +10272,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_8x32_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -10260,7 +10349,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_32x8_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10320,7 +10410,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_32x8_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -10387,7 +10478,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_16x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10445,7 +10537,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_32x16_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10504,7 +10597,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_idtx_32x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10562,7 +10656,8 @@ mod neon {
     /// # Safety
     ///
     /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     pub(super) unsafe extern "C" fn inv_txfm_add_wht_wht_4x4_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -14134,85 +14229,6 @@ mod neon {
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "arm"))]
-#[allow(unsafe_op_in_unsafe_fn)]
-mod neon_arm {
-    use std::arch::arm::{
-        int32x4_t, vaddq_s32, vcombine_s32, vdupq_n_s32, vget_high_s32, vget_low_s32,
-        vgetq_lane_s32, vld1q_s32, vsetq_lane_s32, vshrq_n_s32, vst1q_s32, vsubq_s32, vtrnq_s32,
-    };
-
-    use super::*;
-
-    #[target_feature(enable = "neon,v7")]
-    unsafe fn wht4_neon(values: int32x4_t) -> int32x4_t {
-        let in0 = vdupq_n_s32(vgetq_lane_s32::<0>(values));
-        let in1 = vdupq_n_s32(vgetq_lane_s32::<1>(values));
-        let in2 = vdupq_n_s32(vgetq_lane_s32::<2>(values));
-        let in3 = vdupq_n_s32(vgetq_lane_s32::<3>(values));
-        let t0 = vaddq_s32(in0, in1);
-        let t2 = vsubq_s32(in2, in3);
-        let t4 = vshrq_n_s32::<1>(vsubq_s32(t0, t2));
-        let t3 = vsubq_s32(t4, in3);
-        let t1 = vsubq_s32(t4, in1);
-        let mut out = vsetq_lane_s32::<0>(vgetq_lane_s32::<0>(vsubq_s32(t0, t3)), values);
-        out = vsetq_lane_s32::<1>(vgetq_lane_s32::<0>(t3), out);
-        out = vsetq_lane_s32::<2>(vgetq_lane_s32::<0>(t1), out);
-        vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(vaddq_s32(t2, t1)), out)
-    }
-
-    #[target_feature(enable = "neon,v7")]
-    unsafe fn transpose_4x4_neon(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
-        let ab = vtrnq_s32(rows[0], rows[1]);
-        let cd = vtrnq_s32(rows[2], rows[3]);
-        [
-            vcombine_s32(vget_low_s32(ab.0), vget_low_s32(cd.0)),
-            vcombine_s32(vget_low_s32(ab.1), vget_low_s32(cd.1)),
-            vcombine_s32(vget_high_s32(ab.0), vget_high_s32(cd.0)),
-            vcombine_s32(vget_high_s32(ab.1), vget_high_s32(cd.1)),
-        ]
-    }
-
-    /// # Safety
-    ///
-    /// Must be called by [`itxfm::Fn::call`].
-    #[target_feature(enable = "neon,v7")]
-    pub(super) unsafe extern "C" fn inv_txfm_add_wht_wht_4x4_neon_erased<BD: BitDepth>(
-        _dst_ptr: *mut DynPixel,
-        _stride: isize,
-        coeff: *mut DynCoef,
-        _eob: i32,
-        bitdepth_max: i32,
-        coeff_len: u16,
-        dst: FFISafeRav1dPictureDataComponentOffset,
-    ) {
-        let dst = unsafe { FFISafe::from_with_offset(dst) };
-        let coeff =
-            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
-        let coeff = &mut coeff[..16];
-        let bd = BD::from_c(bitdepth_max);
-        let rows: [[i32; 4]; 4] =
-            core::array::from_fn(|y| core::array::from_fn(|x| coeff[y + x * 4].as_::<i32>() >> 2));
-        let rows = unsafe { rows.map(|row| vld1q_s32(row.as_ptr())) };
-        let rows = rows.map(|row| unsafe { wht4_neon(row) });
-        let rows = unsafe { transpose_4x4_neon(rows) };
-        let rows = rows.map(|row| unsafe { wht4_neon(row) });
-        let rows = unsafe { transpose_4x4_neon(rows) };
-        let mut values = [[0i32; 4]; 4];
-        for (row, values) in rows.into_iter().zip(&mut values) {
-            unsafe { vst1q_s32(values.as_mut_ptr(), row) };
-        }
-        coeff.fill(0.into());
-        for (y, values) in values.into_iter().enumerate() {
-            let row = dst + (y as isize * dst.pixel_stride::<BD>());
-            let row = &mut *row.slice_mut::<BD>(4);
-            for (dst, value) in row.iter_mut().zip(values) {
-                *dst = bd.iclip_pixel((*dst).as_::<i32>() + value);
-            }
-        }
-    }
-}
-
 #[cfg(all(
     feature = "asm",
     any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm")
@@ -14251,26 +14267,11 @@ macro_rules! assign_itx1_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", target_arch = "arm"))]
-macro_rules! assign_itx1_fn {
-    ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
-        assign_itx_fn!($c, BD, $w, $h, dct_dct, DCT_DCT, $ext)
-    }};
-}
-
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 macro_rules! assign_itx2_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
         assign_itx1_bpc_fn!($c, $w, $h, $bpc bpc, $ext);
         assign_itx_bpc_fn!($c, $w, $h, identity_identity, IDTX, $bpc bpc, $ext)
-    }};
-}
-
-#[cfg(all(feature = "asm", target_arch = "arm"))]
-macro_rules! assign_itx2_fn {
-    ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
-        assign_itx1_fn!($c, BD, $w, $h, $ext);
-        assign_itx_fn!($c, BD, $w, $h, identity_identity, IDTX, $ext)
     }};
 }
 
@@ -14291,23 +14292,6 @@ macro_rules! assign_itx12_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", target_arch = "arm"))]
-macro_rules! assign_itx12_fn {
-    ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
-        assign_itx2_fn!($c, BD, $w, $h, $ext);
-        assign_itx_fn!($c, BD, $w, $h, dct_flipadst, FLIPADST_DCT, $ext);
-        assign_itx_fn!($c, BD, $w, $h, dct_adst, ADST_DCT, $ext);
-        assign_itx_fn!($c, BD, $w, $h, dct_identity, H_DCT, $ext);
-        assign_itx_fn!($c, BD, $w, $h, adst_dct, DCT_ADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, adst_adst, ADST_ADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, adst_flipadst, FLIPADST_ADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, flipadst_dct, DCT_FLIPADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, flipadst_adst, ADST_FLIPADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, flipadst_flipadst, FLIPADST_FLIPADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, identity_dct, V_DCT, $ext);
-    }};
-}
-
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 macro_rules! assign_itx16_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
@@ -14316,17 +14300,6 @@ macro_rules! assign_itx16_bpc_fn {
         assign_itx_bpc_fn!($c, $w, $h, flipadst_identity, H_FLIPADST, $bpc bpc, $ext);
         assign_itx_bpc_fn!($c, $w, $h, identity_adst, V_ADST, $bpc bpc, $ext);
         assign_itx_bpc_fn!($c, $w, $h, identity_flipadst, V_FLIPADST, $bpc bpc, $ext);
-    }};
-}
-
-#[cfg(all(feature = "asm", target_arch = "arm"))]
-macro_rules! assign_itx16_fn {
-    ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
-        assign_itx12_fn!($c, BD, $w, $h, $ext);
-        assign_itx_fn!($c, BD, $w, $h, adst_identity, H_ADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, flipadst_identity, H_FLIPADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, identity_adst, V_ADST, $ext);
-        assign_itx_fn!($c, BD, $w, $h, identity_flipadst, V_FLIPADST, $ext);
     }};
 }
 
@@ -14586,60 +14559,12 @@ impl Rav1dInvTxfmDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", target_arch = "arm"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
     #[inline(always)]
-    const fn init_arm<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
-        if !flags.contains(CpuFlags::NEON) {
-            return self;
-        }
-
-        if BD::BITDEPTH == 16 && bpc != 10 {
-            return self;
-        }
-
-        #[rustfmt::skip]
-        const fn assign<BD: BitDepth>(mut c: Rav1dInvTxfmDSPContext) -> Rav1dInvTxfmDSPContext {
-            assign_itx16_fn!(c, BD,  4,  4, neon);
-            assign_itx16_fn!(c, BD,  4,  8, neon);
-            assign_itx16_fn!(c, BD,  4, 16, neon);
-            assign_itx16_fn!(c, BD,  8,  4, neon);
-            assign_itx16_fn!(c, BD,  8,  8, neon);
-            assign_itx16_fn!(c, BD,  8, 16, neon);
-            assign_itx16_fn!(c, BD, 16,  4, neon);
-            assign_itx16_fn!(c, BD, 16,  8, neon);
-            assign_itx12_fn!(c, BD, 16, 16, neon);
-            assign_itx2_fn! (c, BD,  8, 32, neon);
-            assign_itx2_fn! (c, BD, 16, 32, neon);
-            assign_itx2_fn! (c, BD, 32,  8, neon);
-            assign_itx2_fn! (c, BD, 32, 16, neon);
-            assign_itx2_fn! (c, BD, 32, 32, neon);
-            assign_itx1_fn! (c, BD, 16, 64, neon);
-            assign_itx1_fn! (c, BD, 32, 64, neon);
-            assign_itx1_fn! (c, BD, 64, 16, neon);
-            assign_itx1_fn! (c, BD, 64, 32, neon);
-            assign_itx1_fn! (c, BD, 64, 64, neon);
-
-            c
-        }
-
-        assign::<BD>(self)
-    }
-
-    #[cfg(all(feature = "rust_simd", target_arch = "arm"))]
-    #[inline(always)]
-    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
-        if flags.contains(CpuFlags::NEON) {
-            let tx = TxfmSize::S4x4 as usize;
-            self.itxfm_add[tx][WHT_WHT as usize] =
-                itxfm::Fn::new(neon_arm::inv_txfm_add_wht_wht_4x4_neon_erased::<BD>);
-        }
-
-        self
-    }
-
-    #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
-    #[inline(always)]
-    const fn init_rust_simd_aarch64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+    const fn init_rust_simd_neon<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if flags.contains(CpuFlags::NEON) {
             macro_rules! assign_dct_dct {
                 ($w:literal, $h:literal) => {{
@@ -15241,21 +15166,20 @@ impl Rav1dInvTxfmDSPContext {
             }
             #[cfg(target_arch = "arm")]
             {
-                let context = self.init_arm::<BD>(flags, bpc);
                 #[cfg(all(feature = "rust_simd", target_arch = "arm"))]
                 {
-                    return context.init_rust_simd_arm::<BD>(flags);
+                    return self.init_rust_simd_neon::<BD>(flags);
                 }
                 #[cfg(not(feature = "rust_simd"))]
                 {
-                    return context;
+                    return self;
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
                 #[cfg(feature = "rust_simd")]
                 {
-                    return self.init_rust_simd_aarch64::<BD>(flags);
+                    return self.init_rust_simd_neon::<BD>(flags);
                 }
                 #[cfg(not(feature = "rust_simd"))]
                 {
@@ -15266,12 +15190,12 @@ impl Rav1dInvTxfmDSPContext {
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "aarch64"))]
         {
-            return self.init_rust_simd_aarch64::<BD>(flags);
+            return self.init_rust_simd_neon::<BD>(flags);
         }
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "arm"))]
         {
-            return self.init_rust_simd_arm::<BD>(flags);
+            return self.init_rust_simd_neon::<BD>(flags);
         }
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]
