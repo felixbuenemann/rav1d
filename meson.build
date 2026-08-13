@@ -57,18 +57,8 @@ foreach bitdepth : ['8', '16']
     cdata.set10('CONFIG_@0@BPC'.format(bitdepth), dav1d_bitdepths.contains(bitdepth))
 endforeach
 
-# ASM option
-is_asm_enabled = (get_option('enable_asm') == true and
-    (host_machine.cpu_family() == 'aarch64'      or
-     host_machine.cpu_family().startswith('arm') or
-     host_machine.cpu() == 'ppc64le' or
-     host_machine.cpu_family().startswith('riscv') or
-     host_machine.cpu_family().startswith('loongarch')))
-cdata.set10('HAVE_ASM', is_asm_enabled)
-
-if is_asm_enabled and get_option('b_sanitize') == 'memory'
-    error('asm causes false positive with memory sanitizer. Use \'-Denable_asm=false\'.')
-endif
+# Rust intrinsic DSP backends replace all assembly implementations.
+cdata.set10('HAVE_ASM', false)
 
 cdata.set10('TRIM_DSP_FUNCTIONS', get_option('trim_dsp') == 'true' or
     (get_option('trim_dsp') == 'if-release' and get_option('buildtype') == 'release'))
@@ -325,96 +315,6 @@ cdata.set10('ENDIANNESS_BIG', host_machine.endian() == 'big')
 
 cdata.set10('ARCH_AARCH64', host_machine.cpu_family() == 'aarch64' or host_machine.cpu() == 'arm64')
 cdata.set10('ARCH_ARM',     host_machine.cpu_family().startswith('arm') and host_machine.cpu() != 'arm64')
-if (is_asm_enabled and
-    (host_machine.cpu_family() == 'aarch64' or
-     host_machine.cpu_family().startswith('arm')))
-
-   as_func_code = '''__asm__ (
-".func meson_test"
-".endfunc"
-);
-'''
-    have_as_func = cc.compiles(as_func_code)
-    cdata.set10('HAVE_AS_FUNC', have_as_func)
-
-    # fedora package build infrastructure uses a gcc specs file to enable
-    # '-fPIE' by default. The chosen way only adds '-fPIE' to the C compiler
-    # with integrated preprocessor. It is not added to the standalone
-    # preprocessor or the preprocessing stage of '.S' files. So we have to
-    # compile code to check if we have to define PIC for the arm asm to
-    # avoid absolute relocations when building for example checkasm.
-    check_pic_code = '''
-#if defined(PIC)
-#error "PIC already defined"
-#elif !(defined(__PIC__) || defined(__pic__))
-#error "no pic"
-#endif
-'''
-    if cc.compiles(check_pic_code)
-        cdata.set('PIC', '3')
-    endif
-
-    if host_machine.cpu_family() == 'aarch64'
-        have_as_arch = cc.compiles('''__asm__ (".arch armv8-a");''')
-        cdata.set10('HAVE_AS_ARCH_DIRECTIVE', have_as_arch)
-        as_arch_str = ''
-        if have_as_arch
-            as_arch_level = 'armv8-a'
-            # Check what .arch levels are supported. In principle, we only
-            # want to detect up to armv8.2-a here (binutils requires that
-            # in order to enable i8mm). However, older Clang versions
-            # (before Clang 17, and Xcode versions up to and including 15.0)
-            # didn't support controlling dotprod/i8mm extensions via
-            # .arch_extension, therefore try to enable a high enough .arch
-            # level as well, to implicitly make them available via that.
-            foreach arch : ['armv8.2-a', 'armv8.4-a', 'armv8.6-a']
-                if cc.compiles('__asm__ (".arch ' + arch + '\\n");')
-                    as_arch_level = arch
-                endif
-            endforeach
-            # Clang versions before 17 also had a bug
-            # (https://github.com/llvm/llvm-project/issues/32220)
-            # causing a plain ".arch <level>" to not have any effect unless it
-            # had an extra "+<feature>" included - but it was activated on the
-            # next ".arch_extension" directive instead. Check if we can include
-            # "+crc" as dummy feature to make the .arch directive behave as
-            # expected and take effect right away.
-            if cc.compiles('__asm__ (".arch ' + as_arch_level + '+crc\\n");')
-                as_arch_level = as_arch_level + '+crc'
-            endif
-            cdata.set('AS_ARCH_LEVEL', as_arch_level)
-            as_arch_str = '".arch ' + as_arch_level + '\\n"'
-        endif
-        extensions = {
-            'dotprod': 'udot v0.4s, v0.16b, v0.16b',
-            'i8mm':    'usdot v0.4s, v0.16b, v0.16b',
-            'sve':     'whilelt p0.s, x0, x1',
-            'sve2':    'sqrdmulh z0.s, z0.s, z0.s',
-        }
-        foreach name, instr : extensions
-            # Test for support for the various extensions. First test if
-            # the assembler supports the .arch_extension directive for
-            # enabling/disabling the extension, then separately check whether
-            # the instructions themselves are supported. Even if .arch_extension
-            # isn't supported, we may be able to assemble the instructions
-            # if the .arch level includes support for them.
-            code = '__asm__ (' + as_arch_str
-            code += '".arch_extension ' + name + '\\n"'
-            code += ');'
-            supports_archext = cc.compiles(code)
-            cdata.set10('HAVE_AS_ARCHEXT_' + name.to_upper() + '_DIRECTIVE', supports_archext)
-            code = '__asm__ (' + as_arch_str
-            if supports_archext
-                code += '".arch_extension ' + name + '\\n"'
-            endif
-            code += '"' + instr + '\\n"'
-            code += ');'
-            supports_instr = cc.compiles(code, name: name.to_upper())
-            cdata.set10('HAVE_' + name.to_upper(), supports_instr)
-        endforeach
-    endif
-endif
-
 cdata.set10('ARCH_X86', host_machine.cpu_family().startswith('x86'))
 cdata.set10('ARCH_X86_64', host_machine.cpu_family() == 'x86_64')
 cdata.set10('ARCH_X86_32', host_machine.cpu_family() == 'x86')
@@ -435,30 +335,6 @@ cdata.set10('ARCH_LOONGARCH64', host_machine.cpu_family() == 'loongarch64')
 if (host_machine.system() in ['darwin', 'ios', 'tvos'] or
    (host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86'))
     cdata.set10('PREFIX', true)
-endif
-
-use_gaspp = false
-if (is_asm_enabled and
-    (host_machine.cpu_family() == 'aarch64' or
-     host_machine.cpu_family().startswith('arm')) and
-    cc.get_argument_syntax() == 'msvc' and
-    (cc.get_id() != 'clang-cl' or meson.version().version_compare('<0.58.0')))
-    gaspp = find_program('gas-preprocessor.pl')
-    use_gaspp = true
-    gaspp_gen = generator(gaspp,
-        output: '@BASENAME@.obj',
-        arguments: [
-            '-as-type', 'armasm',
-            '-arch', host_machine.cpu_family(),
-            '--',
-            host_machine.cpu_family() == 'aarch64' ? 'armasm64' : 'armasm',
-            '-nologo',
-            '-I@0@'.format(dav1d_src_root),
-            '-I@0@/'.format(meson.current_build_dir()),
-            '@INPUT@',
-            '-c',
-            '-o', '@OUTPUT@'
-        ])
 endif
 
 # Generate config.h

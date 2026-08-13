@@ -5,11 +5,6 @@ option('bitdepths',
     choices: ['8', '16'],
     description: 'Enable only specified bitdepths')
 
-option('enable_asm',
-    type: 'boolean',
-    value: true,
-    description: 'Build asm files, if available')
-
 option('enable_tools',
     type: 'boolean',
     value: true,

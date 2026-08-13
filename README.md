@@ -13,9 +13,8 @@ requires a nightly compiler for `arm` and `riscv64`. The project is configured
 to use a nightly compiler by default via `rust-toolchain.toml`, but a stable
 library build can be made with the `+stable` cargo flag.
 
-For x86 targets, [`nasm`](https://nasm.us/) is required only while the selected
-feature set still enables an unported assembly kernel. Rust SIMD replacements do
-not require it.
+No external assembler, including NASM, is required. Optimized DSP paths use
+Rust `core::arch` intrinsics.
 
 A release build can then be made using cargo:
 
@@ -40,27 +39,23 @@ cargo +stable build --lib --release
 
 The following feature flags are supported:
 
-* `asm` - Enables optimized assembly routines, if available for the target
-  platform.
-* `rust_simd` - Enables reviewed Rust `core::arch` SIMD replacements. It is
-  enabled by default. When a replacement is added, its corresponding assembly
-  object is removed rather than retained as a second runtime backend.
+* `rust_simd` - Enables reviewed Rust `core::arch` SIMD implementations. It
+  is enabled by default.
 * `bitdepth_8` - Enables support for 8 bitdepth decoding.
 * `bitdepth_16` - Enables support for 10 and 12 bitdepth decoding.
 
 All of these features are enabled by default. In order to build a version of
 `librav1d` that disables one or more of these features use the
 `--no-default-features` flag in combination with the `--features` flag to enable
-any desired features. For example, to build without assembly routines but with
-reviewed Rust SIMD replacements, do the following:
+any desired features. For example, to build with both supported bitdepths and
+reviewed Rust SIMD enabled, do the following:
 
 ```sh
 cargo build --no-default-features --features="rust_simd,bitdepth_8,bitdepth_16"
 ```
 
-The migration policy is: scalar Rust remains the portable fallback; Rust SIMD is
-runtime-gated by the relevant CPU feature; and an assembly file is deleted from
-the build when its Rust replacement lands. Current release support prioritizes
+The SIMD policy is: scalar Rust remains the portable fallback, while Rust SIMD
+is runtime-gated by the relevant CPU feature. Current release support prioritizes
 `x86_64` (SSE2 and newer) and `aarch64` (NEON); other supported targets retain
 the scalar fallback until a Rust SIMD implementation is added.
 

@@ -74,93 +74,12 @@ libdav1d_tmpl_sources = files(
 )
 
 libdav1d_arch_tmpl_sources = []
+arch_flags = []
 
 libdav1d_bitdepth_objs = []
 
-# ASM specific sources
+# Retained for the library definition; no assembly objects are built.
 libdav1d_asm_objs = []
-# Arch-specific flags
-arch_flags = []
-if is_asm_enabled
-    if (host_machine.cpu_family() == 'aarch64' or
-        host_machine.cpu_family().startswith('arm'))
-
-        libdav1d_sources += files(
-            'arm/cpu.c',
-        )
-        if (host_machine.cpu_family() == 'aarch64' or
-            host_machine.cpu() == 'arm64')
-            libdav1d_sources_asm = files(
-                # itx.S is used for both 8 and 16 bpc.
-                'arm/64/itx.S',
-                'arm/64/msac.S',
-                'arm/64/refmvs.S',
-            )
-
-            if dav1d_bitdepths.contains('8')
-                libdav1d_sources_asm += files(
-                    'arm/64/cdef.S',
-                    'arm/64/loopfilter.S',
-                )
-            endif
-
-            if dav1d_bitdepths.contains('16')
-                libdav1d_sources_asm += files(
-                    'arm/64/cdef16.S',
-                    'arm/64/itx16.S',
-                    'arm/64/loopfilter16.S',
-                )
-            endif
-        elif host_machine.cpu_family().startswith('arm')
-            libdav1d_sources_asm = files(
-                # itx.S is used for both 8 and 16 bpc.
-                'arm/32/itx.S',
-                'arm/32/msac.S',
-                'arm/32/refmvs.S',
-            )
-
-            if dav1d_bitdepths.contains('8')
-                libdav1d_sources_asm += files(
-                    'arm/32/cdef.S',
-                    'arm/32/loopfilter.S',
-                )
-            endif
-
-            if dav1d_bitdepths.contains('16')
-                libdav1d_sources_asm += files(
-                    'arm/32/cdef16.S',
-                    'arm/32/itx16.S',
-                    'arm/32/loopfilter16.S',
-                )
-            endif
-        endif
-
-        if use_gaspp
-            libdav1d_asm_objs = gaspp_gen.process(libdav1d_sources_asm)
-        else
-            libdav1d_sources += libdav1d_sources_asm
-        endif
-    elif host_machine.cpu() == 'ppc64le'
-        arch_flags = ['-maltivec', '-mvsx']
-        libdav1d_sources += files(
-            'ppc/cpu.c',
-        )
-        libdav1d_arch_tmpl_sources += files(
-            'ppc/cdef_tmpl.c',
-            'ppc/looprestoration_tmpl.c',
-        )
-    elif host_machine.cpu_family().startswith('riscv')
-        libdav1d_sources += files(
-            'riscv/cpu.c',
-        )
-    elif host_machine.cpu_family().startswith('loongarch')
-        libdav1d_sources += files(
-            'loongarch/cpu.c',
-        )
-    endif
-endif
-
-
 
 libdav1d_rc_obj = []
 libdav1d_flags = []
@@ -212,19 +131,21 @@ foreach bitdepth : dav1d_bitdepths
     ).extract_all_objects(recursive: true)
 endforeach
 
-# Helper library for each bitdepth and architecture-specific flags
-foreach bitdepth : dav1d_bitdepths
-    libdav1d_bitdepth_objs += static_library(
-        'dav1d_arch_bitdepth_@0@'.format(bitdepth),
-        libdav1d_arch_tmpl_sources, config_h_target,
-        include_directories: dav1d_inc_dirs,
-        dependencies : [stdatomic_dependencies],
-        c_args : ['-DBITDEPTH=@0@'.format(bitdepth)] + libdav1d_flags + arch_flags,
-        install : false,
-        build_by_default : false,
-    ).extract_all_objects(recursive: true)
-endforeach
-
+# Helper library for architecture-specific C sources. The Rust intrinsic
+# implementations leave this list empty.
+if libdav1d_arch_tmpl_sources.length() > 0
+    foreach bitdepth : dav1d_bitdepths
+        libdav1d_bitdepth_objs += static_library(
+            'dav1d_arch_bitdepth_@0@'.format(bitdepth),
+            libdav1d_arch_tmpl_sources, config_h_target,
+            include_directories: dav1d_inc_dirs,
+            dependencies : [stdatomic_dependencies],
+            c_args : ['-DBITDEPTH=@0@'.format(bitdepth)] + libdav1d_flags + arch_flags,
+            install : false,
+            build_by_default : false,
+        ).extract_all_objects(recursive: true)
+    endforeach
+endif
 # The final dav1d library
 if host_machine.system() == 'windows'
     dav1d_soversion = ''

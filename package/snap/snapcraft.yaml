@@ -18,7 +18,6 @@ parts:
   dav1d:
     plugin: meson
     source: ../../
-    build-packages: [ 'nasm' ]
     meson-parameters:
       - --prefix=/usr
       - --buildtype=release
