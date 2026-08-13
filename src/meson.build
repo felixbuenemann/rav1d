@@ -100,7 +100,6 @@ if is_asm_enabled
             if dav1d_bitdepths.contains('8')
                 libdav1d_sources_asm += files(
                     'arm/64/cdef.S',
-                    'arm/64/ipred.S',
                     'arm/64/loopfilter.S',
                     'arm/64/mc.S',
                     'arm/64/mc_dotprod.S',
@@ -110,7 +109,6 @@ if is_asm_enabled
             if dav1d_bitdepths.contains('16')
                 libdav1d_sources_asm += files(
                     'arm/64/cdef16.S',
-                    'arm/64/ipred16.S',
                     'arm/64/itx16.S',
                     'arm/64/loopfilter16.S',
                     'arm/64/mc16.S',
@@ -128,7 +126,6 @@ if is_asm_enabled
             if dav1d_bitdepths.contains('8')
                 libdav1d_sources_asm += files(
                     'arm/32/cdef.S',
-                    'arm/32/ipred.S',
                     'arm/32/loopfilter.S',
                     'arm/32/mc.S',
                 )
@@ -137,7 +134,6 @@ if is_asm_enabled
             if dav1d_bitdepths.contains('16')
                 libdav1d_sources_asm += files(
                     'arm/32/cdef16.S',
-                    'arm/32/ipred16.S',
                     'arm/32/itx16.S',
                     'arm/32/loopfilter16.S',
                     'arm/32/mc16.S',

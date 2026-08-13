@@ -6673,14 +6673,13 @@ impl Rav1dIntraPredDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                let context = self.init_arm::<BD>(flags);
                 #[cfg(feature = "rust_simd")]
                 {
-                    return context.init_rust_simd_arm::<BD>(flags);
+                    return self.init_rust_simd_arm::<BD>(flags);
                 }
                 #[cfg(not(feature = "rust_simd"))]
                 {
-                    return context;
+                    return self.init_arm::<BD>(flags);
                 }
             }
         }
