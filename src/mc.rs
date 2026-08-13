@@ -11861,22 +11861,24 @@ mod neon {
         vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
         vld1_u16, vld1_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16, vld1q_u8,
-        vld2_dup_u8, vext_u8, vextq_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16,
-        vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_s8,
-        vmovl_u16, vmovl_u8, vmovn_s32, vmovn_u16, vmull_n_s16, vmull_s16, vmull_u16,
-        vmull_u8, vmulq_n_s16, vmulq_s32, vmulq_u16, vmulq_u8, vneg_s8, vnegq_s16,
-        vnegq_s8, vqaddq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16, vqmovn_u32,
-        vqmovun_s16, vqmovun_s32, vqrdmulh_s16, vqrdmulhq_s16, vqrshrn_n_u16,
+        vld2_dup_u8, vext_u8, vextq_u16, vextq_u8, vmaxq_s16, vmin_u16, vminq_s16,
+        vminq_u16, vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmlaq_s32, vmlaq_u16,
+        vmovl_s16, vmovl_s8, vmovl_u16, vmovl_u8, vmovn_s32, vmovn_u16, vmovn_u32,
+        vmull_n_s16, vmull_s16, vmull_u16, vmull_u8, vmulq_n_s16, vmulq_n_s32, vmulq_s32,
+        vmulq_u16, vmulq_u8, vneg_s8, vnegq_s16, vnegq_s8, vqaddq_s16, vqdmulhq_s16,
+        vqmovn_s32, vqmovn_u16, vqmovn_u32, vqmovun_s16, vqmovun_s32, vqrdmulh_s16,
+        vqrdmulhq_s16, vqrshrn_n_u16,
         vqrshrun_n_s16, vqsubq_s16, vqsubq_u16, vreinterpret_s16_u16, vreinterpret_s8_u8,
         vreinterpret_u16_s16, vreinterpret_u16_u32, vreinterpret_u16_u8, vreinterpret_u32_u16,
         vreinterpret_u32_u8, vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16,
         vreinterpretq_s32_u32, vreinterpretq_s8_u8, vreinterpretq_u16_s16,
         vreinterpretq_u16_u64, vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16,
-        vrshlq_s32, vrshrn_n_u16, vrshrq_n_u16, vshl_n_s16, vshll_n_u8, vshlq_n_s16,
-        vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
-        vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8,
-        vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16, vsub_u16, vsub_u8,
-        vsubq_s16, vsubq_u16, vsubq_u8, vsubl_s16, vhsub_u8, vzip_u8,
+        vrshlq_s32, vrshlq_u16, vrshlq_u32, vrshrn_n_u16, vrshrn_n_u32, vrshrq_n_u16,
+        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_s32, vshlq_n_u16, vshlq_s16,
+        vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32, vst1_lane_u16, vst1_lane_u32,
+        vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8, vst1q_lane_u32, vst1q_s16, vst1q_u16,
+        vst1q_u8, vsub_s16, vsub_u16, vsub_u8, vsubq_s16, vsubq_s32, vsubq_u16, vsubq_u8,
+        vsubl_s16, vhsub_u8, vzip_u8,
     };
     #[cfg(target_arch = "arm")]
     use neon_arch::{vadd_u16, vpadd_u16};
@@ -12298,6 +12300,389 @@ mod neon {
                 h as usize,
                 mx as i16,
                 my as i16,
+            )
+        };
+    }
+
+    /// Fixed-width load matching the 2/4/8/16+ bilinear jump-table paths.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn load_bilin_16bpc_block(src: *const u16, x: usize, w: usize) -> uint16x8_t {
+        if w <= 4 {
+            let pixels = unsafe { vld1_u16(src.add(x)) };
+            vcombine_u16(pixels, pixels)
+        } else {
+            unsafe { vld1q_u16(src.add(x)) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn load_bilin_h_16bpc_block(
+        src: *const u16,
+        x: usize,
+        w: usize,
+    ) -> (uint16x8_t, uint16x8_t) {
+        let pixels = if w == 2 {
+            let pixels = unsafe { vld1_u16(src.add(x)) };
+            vcombine_u16(pixels, pixels)
+        } else {
+            unsafe { vld1q_u16(src.add(x)) }
+        };
+        let next = match w {
+            2 | 4 => pixels,
+            8 => unsafe { vld1q_dup_u16(src.add(x + 8)) },
+            _ => unsafe { vld1q_u16(src.add(x + 8)) },
+        };
+        (pixels, next)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn store_bilin_16bpc_block(dst: *mut u16, pixels: uint16x8_t, w: usize) {
+        match w {
+            2 => unsafe {
+                vst1_lane_u32::<0>(
+                    dst.cast(),
+                    vreinterpret_u32_u16(vget_low_u16(pixels)),
+                )
+            },
+            4 => unsafe { vst1_u16(dst, vget_low_u16(pixels)) },
+            _ => unsafe { vst1q_u16(dst, pixels) },
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_h_16bpc_block(
+        src: *const u16,
+        x: usize,
+        w: usize,
+        mx: u16,
+        intermediate_bits: i16,
+    ) -> uint16x8_t {
+        let (pixels, next) = unsafe { load_bilin_h_16bpc_block(src, x, w) };
+        let right = vextq_u16::<1>(pixels, next);
+        let sum = vmlaq_u16(
+            vmulq_u16(pixels, vdupq_n_u16(16 - mx)),
+            right,
+            vdupq_n_u16(mx),
+        );
+        vrshlq_u16(sum, vdupq_n_s16(-(4 - intermediate_bits)))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_v_16bpc_block(top: uint16x8_t, bottom: uint16x8_t, my: u16) -> uint16x8_t {
+        vmlaq_u16(
+            vmulq_u16(top, vdupq_n_u16(16 - my)),
+            bottom,
+            vdupq_n_u16(my),
+        )
+    }
+
+    // Kept for the later scaled-bilinear kernels, which use this exact
+    // widening multiply-accumulate sequence for their vector body.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_v_sum_16bpc_neon(top: int16x4_t, bottom: int16x4_t, my: i16) -> int32x4_t {
+        vmlal_n_s16(vmull_n_s16(top, 16 - my), bottom, my)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_hv_put_16bpc_block(
+        top: uint16x8_t,
+        bottom: uint16x8_t,
+        my: u16,
+        intermediate_bits: i32,
+    ) -> uint16x8_t {
+        let my0 = vdup_n_u16(16 - my);
+        let my1 = vdup_n_u16(my);
+        let lo = vmlal_u16(
+            vmull_u16(vget_low_u16(top), my0),
+            vget_low_u16(bottom),
+            my1,
+        );
+        let hi = vmlal_u16(
+            vmull_u16(vget_high_u16(top), my0),
+            vget_high_u16(bottom),
+            my1,
+        );
+        let shift = vdupq_n_s32(-(4 + intermediate_bits));
+        vcombine_u16(vmovn_u32(vrshlq_u32(lo, shift)), vmovn_u32(vrshlq_u32(hi, shift)))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_hv_prep_16bpc_block(
+        top: uint16x8_t,
+        bottom: uint16x8_t,
+        my: u16,
+    ) -> uint16x8_t {
+        let my0 = vdup_n_u16(16 - my);
+        let my1 = vdup_n_u16(my);
+        let lo = vmlal_u16(
+            vmull_u16(vget_low_u16(top), my0),
+            vget_low_u16(bottom),
+            my1,
+        );
+        let hi = vmlal_u16(
+            vmull_u16(vget_high_u16(top), my0),
+            vget_high_u16(bottom),
+            my1,
+        );
+        vcombine_u16(vrshrn_n_u32::<4>(lo), vrshrn_n_u32::<4>(hi))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn put_bilin_16bpc_neon_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+        bitdepth_max: u16,
+    ) {
+        assert!(
+            matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && h & 1 == 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+        );
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let block_w = if w <= 4 { w } else { 8 };
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                let dst_row = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                let src_row = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let pixels = unsafe { load_bilin_16bpc_block(src_row, x, w) };
+                    unsafe { store_bilin_16bpc_block(dst_row.add(x), pixels, w) };
+                }
+            }
+        } else if my == 0 {
+            for y in (0..h).step_by(2) {
+                let dst0 = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                let dst1 = unsafe { dst.cast::<u8>().offset((y + 1) as isize * dst_stride).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { bilin_h_16bpc_block(src0, x, w, mx as u16, ib) };
+                    let row1 = unsafe { bilin_h_16bpc_block(src1, x, w, mx as u16, ib) };
+                    let row0 = vrshlq_u16(row0, vdupq_n_s16(-ib));
+                    let row1 = vrshlq_u16(row1, vdupq_n_s16(-ib));
+                    unsafe {
+                        store_bilin_16bpc_block(dst0.add(x), row0, w);
+                        store_bilin_16bpc_block(dst1.add(x), row1, w);
+                    }
+                }
+            }
+        } else if mx == 0 {
+            for y in (0..h).step_by(2) {
+                let dst0 = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                let dst1 = unsafe { dst.cast::<u8>().offset((y + 1) as isize * dst_stride).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                let src2 = unsafe { src.cast::<u8>().offset((y + 2) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { load_bilin_16bpc_block(src0, x, w) };
+                    let row1 = unsafe { load_bilin_16bpc_block(src1, x, w) };
+                    let row2 = unsafe { load_bilin_16bpc_block(src2, x, w) };
+                    let row0 = vrshrq_n_u16::<4>(unsafe { bilin_v_16bpc_block(row0, row1, my as u16) });
+                    let row1 = vrshrq_n_u16::<4>(unsafe { bilin_v_16bpc_block(row1, row2, my as u16) });
+                    unsafe {
+                        store_bilin_16bpc_block(dst0.add(x), row0, w);
+                        store_bilin_16bpc_block(dst1.add(x), row1, w);
+                    }
+                }
+            }
+        } else {
+            for y in (0..h).step_by(2) {
+                let dst0 = unsafe { dst.cast::<u8>().offset(y as isize * dst_stride).cast::<u16>() };
+                let dst1 = unsafe { dst.cast::<u8>().offset((y + 1) as isize * dst_stride).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                let src2 = unsafe { src.cast::<u8>().offset((y + 2) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { bilin_h_16bpc_block(src0, x, w, mx as u16, ib) };
+                    let row1 = unsafe { bilin_h_16bpc_block(src1, x, w, mx as u16, ib) };
+                    let row2 = unsafe { bilin_h_16bpc_block(src2, x, w, mx as u16, ib) };
+                    let row0 = unsafe { bilin_hv_put_16bpc_block(row0, row1, my as u16, ib as i32) };
+                    let row1 = unsafe { bilin_hv_put_16bpc_block(row1, row2, my as u16, ib as i32) };
+                    unsafe {
+                        store_bilin_16bpc_block(dst0.add(x), row0, w);
+                        store_bilin_16bpc_block(dst1.add(x), row1, w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn put_bilin_16bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        unsafe {
+            put_bilin_16bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn prep_bilin_16bpc_neon_inner(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+        bitdepth_max: u16,
+    ) {
+        assert!(
+            matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && h & 1 == 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+        );
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let block_w = if w <= 4 { w } else { 8 };
+        let bias = vdupq_n_u16(8192);
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                let src_row = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let tmp_row = unsafe { tmp.add(y * w).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let pixels = unsafe { load_bilin_16bpc_block(src_row, x, w) };
+                    let pixels = match ib {
+                        4 => vshlq_n_u16::<4>(pixels),
+                        2 => vshlq_n_u16::<2>(pixels),
+                        _ => unreachable!(),
+                    };
+                    unsafe { store_bilin_16bpc_block(tmp_row.add(x), vsubq_u16(pixels, bias), w) };
+                }
+            }
+        } else if my == 0 {
+            for y in (0..h).step_by(2) {
+                let tmp0 = unsafe { tmp.add(y * w).cast::<u16>() };
+                let tmp1 = unsafe { tmp.add((y + 1) * w).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { bilin_h_16bpc_block(src0, x, w, mx as u16, ib) };
+                    let row1 = unsafe { bilin_h_16bpc_block(src1, x, w, mx as u16, ib) };
+                    unsafe {
+                        store_bilin_16bpc_block(tmp0.add(x), vsubq_u16(row0, bias), w);
+                        store_bilin_16bpc_block(tmp1.add(x), vsubq_u16(row1, bias), w);
+                    }
+                }
+            }
+        } else if mx == 0 {
+            for y in (0..h).step_by(2) {
+                let tmp0 = unsafe { tmp.add(y * w).cast::<u16>() };
+                let tmp1 = unsafe { tmp.add((y + 1) * w).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                let src2 = unsafe { src.cast::<u8>().offset((y + 2) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { load_bilin_16bpc_block(src0, x, w) };
+                    let row1 = unsafe { load_bilin_16bpc_block(src1, x, w) };
+                    let row2 = unsafe { load_bilin_16bpc_block(src2, x, w) };
+                    let row0 = vrshlq_u16(
+                        unsafe { bilin_v_16bpc_block(row0, row1, my as u16) },
+                        vdupq_n_s16(-(4 - ib)),
+                    );
+                    let row1 = vrshlq_u16(
+                        unsafe { bilin_v_16bpc_block(row1, row2, my as u16) },
+                        vdupq_n_s16(-(4 - ib)),
+                    );
+                    unsafe {
+                        store_bilin_16bpc_block(tmp0.add(x), vsubq_u16(row0, bias), w);
+                        store_bilin_16bpc_block(tmp1.add(x), vsubq_u16(row1, bias), w);
+                    }
+                }
+            }
+        } else {
+            for y in (0..h).step_by(2) {
+                let tmp0 = unsafe { tmp.add(y * w).cast::<u16>() };
+                let tmp1 = unsafe { tmp.add((y + 1) * w).cast::<u16>() };
+                let src0 = unsafe { src.cast::<u8>().offset(y as isize * src_stride).cast::<u16>() };
+                let src1 = unsafe { src.cast::<u8>().offset((y + 1) as isize * src_stride).cast::<u16>() };
+                let src2 = unsafe { src.cast::<u8>().offset((y + 2) as isize * src_stride).cast::<u16>() };
+                for x in (0..w).step_by(block_w) {
+                    let row0 = unsafe { bilin_h_16bpc_block(src0, x, w, mx as u16, ib) };
+                    let row1 = unsafe { bilin_h_16bpc_block(src1, x, w, mx as u16, ib) };
+                    let row2 = unsafe { bilin_h_16bpc_block(src2, x, w, mx as u16, ib) };
+                    let row0 = unsafe { bilin_hv_prep_16bpc_block(row0, row1, my as u16) };
+                    let row1 = unsafe { bilin_hv_prep_16bpc_block(row1, row2, my as u16) };
+                    unsafe {
+                        store_bilin_16bpc_block(tmp0.add(x), vsubq_u16(row0, bias), w);
+                        store_bilin_16bpc_block(tmp1.add(x), vsubq_u16(row1, bias), w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn prep_bilin_16bpc_neon(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        unsafe {
+            prep_bilin_16bpc_neon_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+                bitdepth_max as u16,
             )
         };
     }
@@ -16264,6 +16649,97 @@ mod neon_tests {
             }
         }
     }
+
+    #[test]
+    fn bilin_16bpc_neon_matches_scalar_formula() {
+        const W: usize = 16;
+        const H: usize = 8;
+        const SRC_STRIDE: usize = 20;
+        const DST_STRIDE: usize = 24;
+        for bitdepth_max in [1023u16, 4095] {
+            let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+            let src = (0..SRC_STRIDE * (H + 1))
+                .map(|i| ((i * 997 + 113) as u16) & bitdepth_max)
+                .collect::<Vec<_>>();
+            for (mx, my) in [(0, 0), (7, 0), (0, 5), (7, 5)] {
+                let mut got_dst = vec![0xa5a5; DST_STRIDE * H];
+                let mut expected_dst = got_dst.clone();
+                let mut got_tmp = vec![0xa5a5u16 as i16; W * H];
+                let mut expected_tmp = got_tmp.clone();
+                for y in 0..H {
+                    for x in 0..W {
+                        let a = i32::from(src[y * SRC_STRIDE + x]);
+                        let b = i32::from(src[y * SRC_STRIDE + x + 1]);
+                        let below = i32::from(src[(y + 1) * SRC_STRIDE + x]);
+                        let below_right = i32::from(src[(y + 1) * SRC_STRIDE + x + 1]);
+                        let h0 = 16 * a + mx * (b - a);
+                        let h1 = 16 * below + mx * (below_right - below);
+                        let h0 = if ib == 4 { h0 } else { (h0 + 2) >> 2 };
+                        let h1 = if ib == 4 { h1 } else { (h1 + 2) >> 2 };
+                        let (put, prep) = match (mx, my) {
+                            (0, 0) => (a, (a << ib) - 8192),
+                            (_, 0) => {
+                                let put = if ib == 4 {
+                                    (h0 + 8) >> 4
+                                } else {
+                                    (h0 + 2) >> 2
+                                };
+                                (put, h0 - 8192)
+                            }
+                            (0, _) => {
+                                let sum = 16 * a + my * (below - a);
+                                let prep = if ib == 4 { sum } else { (sum + 2) >> 2 };
+                                ((sum + 8) >> 4, prep - 8192)
+                            }
+                            _ => {
+                                let sum = 16 * h0 + my * (h1 - h0);
+                                let put = if ib == 4 {
+                                    (sum + 128) >> 8
+                                } else {
+                                    (sum + 32) >> 6
+                                };
+                                (put, ((sum + 8) >> 4) - 8192)
+                            }
+                        };
+                        expected_dst[y * DST_STRIDE + x] = put as u16;
+                        expected_tmp[y * W + x] = prep as i16;
+                    }
+                }
+                // SAFETY: source has the one extra row and column required by bilinear MC.
+                unsafe {
+                    neon::put_bilin_16bpc_neon_inner(
+                        got_dst.as_mut_ptr(),
+                        (DST_STRIDE * size_of::<u16>()) as isize,
+                        src.as_ptr(),
+                        (SRC_STRIDE * size_of::<u16>()) as isize,
+                        W,
+                        H,
+                        mx as i16,
+                        my as i16,
+                        bitdepth_max,
+                    );
+                    neon::prep_bilin_16bpc_neon_inner(
+                        got_tmp.as_mut_ptr(),
+                        src.as_ptr(),
+                        (SRC_STRIDE * size_of::<u16>()) as isize,
+                        W,
+                        H,
+                        mx as i16,
+                        my as i16,
+                        bitdepth_max,
+                    );
+                }
+                assert_eq!(
+                    got_dst, expected_dst,
+                    "bdmax={bitdepth_max}, mx={mx}, my={my}"
+                );
+                assert_eq!(
+                    got_tmp, expected_tmp,
+                    "bdmax={bitdepth_max}, mx={mx}, my={my}"
+                );
+            }
+        }
+    }
 }
 
 fn w_avg_rust<BD: BitDepth>(
@@ -18009,6 +18485,14 @@ impl Rav1dMCDSPContext {
             self.emu_edge = emu_edge::Fn::new(neon::emu_edge_8bpc_neon);
         }
         if BD::BITDEPTH == 16 && flags.contains(CpuFlags::NEON) {
+            self.mc = self.mc.with_index(
+                Filter2d::Bilinear as usize,
+                mc::Fn::new(neon::put_bilin_16bpc_neon),
+            );
+            self.mct = self.mct.with_index(
+                Filter2d::Bilinear as usize,
+                mct::Fn::new(neon::prep_bilin_16bpc_neon),
+            );
             self.avg = avg::Fn::new(neon::avg_16bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_16bpc_neon);
             self.mask = mask::Fn::new(neon::mask_16bpc_neon);
