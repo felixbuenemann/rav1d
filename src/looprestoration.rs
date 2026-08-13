@@ -1422,6 +1422,256 @@ mod sse41 {
     }
 }
 
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+mod neon_intrinsics {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64 as neon_arch;
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm as neon_arch;
+
+    use neon_arch::{
+        int32x4_t, vaddq_s32, vdupq_n_s32, vget_low_u16, vld1_u16, vld1_u8, vmaxq_s32, vminq_s32,
+        vmlaq_n_s32, vmovl_u16, vmovl_u8, vqmovun_s32, vreinterpretq_s32_u32, vshrq_n_s32,
+        vst1_u16, vst1q_s32,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn load_pixels_4<BD: BitDepth>(src: *const BD::Pixel) -> int32x4_t {
+        if BD::BPC == BPC::BPC8 {
+            let pixels = unsafe { vld1_u8(src.cast()) };
+            let pixels = vmovl_u8(pixels);
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(pixels)))
+        } else {
+            vreinterpretq_s32_u32(vmovl_u16(unsafe { vld1_u16(src.cast()) }))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn store_pixels_4<BD: BitDepth>(dst: *mut BD::Pixel, pixels: int32x4_t, bd: BD) {
+        let mut values = [0i32; 4];
+        unsafe { vst1q_s32(values.as_mut_ptr(), pixels) };
+        for (i, &value) in values.iter().enumerate() {
+            unsafe { dst.add(i).write(bd.iclip_pixel(value)) };
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn wiener<BD: BitDepth>(
+        p: Rav1dPictureDataComponentOffset,
+        left: &[LeftPixelRow<BD::Pixel>],
+        lpf: &DisjointMut<AlignedVec64<u8>>,
+        lpf_off: isize,
+        w: usize,
+        h: usize,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bd: BD,
+    ) {
+        assert_eq!(w & 3, 0);
+        let mut tmp = [0.into(); (64 + 3 + 3) * REST_UNIT_STRIDE];
+        padding::<BD>(&mut tmp, p, left, lpf, lpf_off, w, h, edges);
+        let mut hor = [0u16; (64 + 3 + 3) * REST_UNIT_STRIDE];
+        let bitdepth = bd.bitdepth().as_::<i32>();
+        let round_h = 3 + (bitdepth == 12) as i32 * 2;
+        let clip_limit = 1 << bitdepth + 1 + 7 - round_h;
+        let zero = vdupq_n_s32(0);
+        let clip_h = vdupq_n_s32(clip_limit - 1);
+
+        for y in 0..h + 6 {
+            for x in (0..w).step_by(4) {
+                let mut sum = vdupq_n_s32(1 << bitdepth + 6);
+                if BD::BPC == BPC::BPC8 {
+                    let center = unsafe {
+                        load_pixels_4::<BD>(tmp[y * REST_UNIT_STRIDE + x + 3..].as_ptr())
+                    };
+                    sum = vmlaq_n_s32(sum, center, 128);
+                }
+                for k in 0..7 {
+                    let values = unsafe {
+                        load_pixels_4::<BD>(tmp[y * REST_UNIT_STRIDE + x + k..].as_ptr())
+                    };
+                    sum = vmlaq_n_s32(sum, values, params.filter[0][k] as i32);
+                }
+                let sum = vaddq_s32(sum, vdupq_n_s32(1 << (round_h - 1)));
+                let sum = if round_h == 3 {
+                    vshrq_n_s32::<3>(sum)
+                } else {
+                    vshrq_n_s32::<5>(sum)
+                };
+                let sum = vminq_s32(vmaxq_s32(sum, zero), clip_h);
+                unsafe {
+                    vst1_u16(
+                        hor[y * REST_UNIT_STRIDE + x..].as_mut_ptr(),
+                        vqmovun_s32(sum),
+                    )
+                };
+            }
+        }
+
+        let round_v = 11 - (bitdepth == 12) as i32 * 2;
+        let round_offset = 1 << bitdepth + round_v - 1;
+        let clip_v = vdupq_n_s32(bd.into_c());
+        for y in 0..h {
+            for x in (0..w).step_by(4) {
+                let mut sum = vdupq_n_s32(-round_offset);
+                for k in 0..7 {
+                    let values = vreinterpretq_s32_u32(vmovl_u16(unsafe {
+                        vld1_u16(hor[(y + k) * REST_UNIT_STRIDE + x..].as_ptr())
+                    }));
+                    sum = vmlaq_n_s32(sum, values, params.filter[1][k] as i32);
+                }
+                let sum = vaddq_s32(sum, vdupq_n_s32(1 << (round_v - 1)));
+                let sum = if round_v == 11 {
+                    vshrq_n_s32::<11>(sum)
+                } else {
+                    vshrq_n_s32::<9>(sum)
+                };
+                let sum = vminq_s32(vmaxq_s32(sum, zero), clip_v);
+                let dst = p + (y as isize * p.pixel_stride::<BD>() + x as isize);
+                unsafe { store_pixels_4::<BD>(dst.as_mut_ptr::<BD>(), sum, bd) };
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`loop_restoration_filter::Fn::call`].
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn wiener_erased<BD: BitDepth>(
+        _p_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        left: *const LeftPixelRow<DynPixel>,
+        lpf_ptr: *const DynPixel,
+        w: c_int,
+        h: c_int,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bitdepth_max: c_int,
+        p: FFISafeRav1dPictureDataComponentOffset,
+        lpf: *const FFISafe<DisjointMut<AlignedVec64<u8>>>,
+    ) {
+        let p = unsafe { FFISafe::from_with_offset(p) };
+        let lpf = unsafe { FFISafe::get(lpf) };
+        let lpf_off = reconstruct_lpf_offset::<BD>(lpf, lpf_ptr.cast());
+        let left = unsafe { slice::from_raw_parts(left.cast(), h as usize) };
+        wiener(
+            p,
+            left,
+            lpf,
+            lpf_off,
+            w as usize,
+            h as usize,
+            params,
+            edges,
+            BD::from_c(bitdepth_max),
+        );
+    }
+
+    #[cfg(all(test, target_arch = "aarch64"))]
+    mod tests {
+        use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        #[test]
+        fn wiener_neon_matches_scalar_without_external_edges() {
+            const W: usize = 8;
+            const H: usize = 8;
+            let params = LooprestorationParams {
+                filter: [[3, -7, 15, 106, 15, -7, 3, 0]; 2],
+            };
+            let mut scalar_lpf = AlignedVec64::new();
+            scalar_lpf.resize(1, 0);
+            let mut neon_lpf = AlignedVec64::new();
+            neon_lpf.resize(1, 0);
+            let scalar_lpf = DisjointMut::new(scalar_lpf);
+            let neon_lpf = DisjointMut::new(neon_lpf);
+
+            #[repr(align(64))]
+            struct Aligned8([u8; W * H]);
+            let mut scalar_pixels = Aligned8(core::array::from_fn(|i| 32 + (i % 192) as u8));
+            let mut neon_pixels = Aligned8(scalar_pixels.0);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, W);
+            let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, W);
+            let left = [[0u8; 4]; H];
+            let bd = BitDepth8::new(());
+            wiener_rust(
+                scalar.with_offset::<BitDepth8>(),
+                &left,
+                &scalar_lpf,
+                0,
+                W,
+                H,
+                &params,
+                LrEdgeFlags::empty(),
+                bd,
+            );
+            unsafe {
+                wiener(
+                    neon.with_offset::<BitDepth8>(),
+                    &left,
+                    &neon_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                )
+            };
+            assert_eq!(neon_pixels.0, scalar_pixels.0, "8-bit");
+
+            #[repr(align(64))]
+            struct Aligned16([u16; W * H]);
+            for bitdepth_max in [1023u16, 4095] {
+                let mut scalar_pixels = Aligned16(core::array::from_fn(|i| {
+                    ((i * 977 + 128) % (usize::from(bitdepth_max) + 1)) as u16
+                }));
+                let mut neon_pixels = Aligned16(scalar_pixels.0);
+                let scalar =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+                let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, W);
+                let left = [[0u16; 4]; H];
+                let bd = BitDepth16::new(bitdepth_max);
+                wiener_rust(
+                    scalar.with_offset::<BitDepth16>(),
+                    &left,
+                    &scalar_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                );
+                unsafe {
+                    wiener(
+                        neon.with_offset::<BitDepth16>(),
+                        &left,
+                        &neon_lpf,
+                        0,
+                        W,
+                        H,
+                        &params,
+                        LrEdgeFlags::empty(),
+                        bd,
+                    )
+                };
+                assert_eq!(neon_pixels.0, scalar_pixels.0, "bdmax={bitdepth_max}");
+            }
+        }
+    }
+}
+
 /// Sum over a 3x3 area
 ///
 /// The `dst` and `src` pointers are positioned 3 pixels above and 3 pixels to the
@@ -4435,6 +4685,19 @@ impl Rav1dLoopRestorationDSPContext {
         self
     }
 
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    #[inline(always)]
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            self.wiener[0] = loop_restoration_filter::Fn::new(neon_intrinsics::wiener_erased::<BD>);
+            self.wiener[1] = loop_restoration_filter::Fn::new(neon_intrinsics::wiener_erased::<BD>);
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         #[cfg(feature = "asm")]
@@ -4448,7 +4711,16 @@ impl Rav1dLoopRestorationDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags, bpc);
+                #[cfg(feature = "rust_simd")]
+                {
+                    return self
+                        .init_arm::<BD>(flags, bpc)
+                        .init_rust_simd_arm::<BD>(flags);
+                }
+                #[cfg(not(feature = "rust_simd"))]
+                {
+                    return self.init_arm::<BD>(flags, bpc);
+                }
             }
         }
 
@@ -4460,6 +4732,16 @@ impl Rav1dLoopRestorationDSPContext {
         {
             let _ = bpc;
             return self.init_rust_simd_x86_64::<BD>(flags);
+        }
+
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        {
+            let _ = bpc;
+            return self.init_rust_simd_arm::<BD>(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
