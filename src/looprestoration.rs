@@ -1522,6 +1522,44 @@ mod neon_intrinsics {
 
     #[target_feature(enable = "neon")]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn boxsum5<BD: BitDepth>(
+        sumsq: &mut [i32; (64 + 2 + 2) * REST_UNIT_STRIDE],
+        sum: &mut [BD::Coef; (64 + 2 + 2) * REST_UNIT_STRIDE],
+        src: &[BD::Pixel; (64 + 3 + 3) * REST_UNIT_STRIDE],
+        w: usize,
+        h: usize,
+    ) {
+        for y in 1..h - 3 {
+            for x in (2..w - 2).step_by(4) {
+                let count = cmp::min(4, w - 2 - x);
+                let mut sum_vector = vdupq_n_s32(0);
+                let mut sumsq_vector = vdupq_n_s32(0);
+                for dy in 0..5 {
+                    for dx in 0..5 {
+                        let values = core::array::from_fn(|i| {
+                            if i < count {
+                                src[(y + dy - 1) * REST_UNIT_STRIDE + x + dx - 2 + i].as_()
+                            } else {
+                                0
+                            }
+                        });
+                        let values = unsafe { load_i32_4(values) };
+                        sum_vector = vaddq_s32(sum_vector, values);
+                        sumsq_vector = vmlaq_s32(sumsq_vector, values, values);
+                    }
+                }
+                let sum_vector = unsafe { store_i32_4(sum_vector) };
+                let sumsq_vector = unsafe { store_i32_4(sumsq_vector) };
+                for i in 0..count {
+                    sum[y * REST_UNIT_STRIDE + x + i] = sum_vector[i].as_();
+                    sumsq[y * REST_UNIT_STRIDE + x + i] = sumsq_vector[i];
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     fn wiener<BD: BitDepth>(
         p: Rav1dPictureDataComponentOffset,
         left: &[LeftPixelRow<BD::Pixel>],
@@ -1807,6 +1845,188 @@ mod neon_intrinsics {
 
     #[target_feature(enable = "neon")]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn selfguided_filter_5x5<BD: BitDepth>(
+        dst: &mut [BD::Coef; 64 * 384],
+        src: &[BD::Pixel; (64 + 3 + 3) * REST_UNIT_STRIDE],
+        w: usize,
+        h: usize,
+        s: c_uint,
+        bd: BD,
+    ) {
+        assert_eq!(w & 3, 0);
+        let mut sumsq = [0; (64 + 2 + 2) * REST_UNIT_STRIDE];
+        let mut sum = [0.as_::<BD::Coef>(); (64 + 2 + 2) * REST_UNIT_STRIDE];
+        boxsum5::<BD>(&mut sumsq, &mut sum, src, w + 6, h + 6);
+        let bitdepth_min_8 = bd.bitdepth() - 8;
+        let round_a = (1 << (2 * bitdepth_min_8) >> 1) as i32;
+        let round_b = (1 << bitdepth_min_8 >> 1) as i32;
+        let base = REST_UNIT_STRIDE + 3;
+        let zero = vdupq_n_s32(0);
+        for row in (0..h + 2).step_by(2) {
+            let offset = base + row * REST_UNIT_STRIDE;
+            for x in (0..w + 2).step_by(4) {
+                let count = cmp::min(4, w + 2 - x);
+                let a = unsafe {
+                    load_i32_4(core::array::from_fn(|i| {
+                        if i < count {
+                            sumsq[offset + x + i - 1]
+                        } else {
+                            0
+                        }
+                    }))
+                };
+                let b_original = core::array::from_fn(|i| {
+                    if i < count {
+                        sum[offset + x + i - 1].as_::<i32>()
+                    } else {
+                        0
+                    }
+                });
+                let b = unsafe { load_i32_4(b_original) };
+                let a = vaddq_s32(a, vdupq_n_s32(round_a));
+                let b = vaddq_s32(b, vdupq_n_s32(round_b));
+                let a = match bitdepth_min_8 {
+                    0 => a,
+                    2 => vshrq_n_s32::<4>(a),
+                    4 => vshrq_n_s32::<8>(a),
+                    _ => unreachable!(),
+                };
+                let b = match bitdepth_min_8 {
+                    0 => b,
+                    2 => vshrq_n_s32::<2>(b),
+                    4 => vshrq_n_s32::<4>(b),
+                    _ => unreachable!(),
+                };
+                let p = vmaxq_s32(vsubq_s32(vmulq_n_s32(a, 25), vmulq_s32(b, b)), zero);
+                let z = unsafe {
+                    store_i32_4(vshrq_n_s32::<20>(vaddq_s32(
+                        vmulq_n_s32(p, s as i32),
+                        vdupq_n_s32(1 << 19),
+                    )))
+                };
+                let x_values = core::array::from_fn(|i| {
+                    if i < count {
+                        dav1d_sgr_x_by_x[cmp::min(z[i] as u32, 255) as usize] as i32
+                    } else {
+                        0
+                    }
+                });
+                let a_out = vshrq_n_s32::<12>(vaddq_s32(
+                    vmulq_n_s32(
+                        vmulq_s32(unsafe { load_i32_4(x_values) }, unsafe {
+                            load_i32_4(b_original)
+                        }),
+                        164,
+                    ),
+                    vdupq_n_s32(1 << 11),
+                ));
+                let a_out = unsafe { store_i32_4(a_out) };
+                for i in 0..count {
+                    sumsq[offset + x + i - 1] = a_out[i];
+                    sum[offset + x + i - 1] = x_values[i].as_();
+                }
+            }
+        }
+        let src_base = 3 * REST_UNIT_STRIDE + 3;
+        for y in 0..h {
+            let row = (2 + y) * REST_UNIT_STRIDE + 3;
+            for x in (0..w).step_by(4) {
+                let a = unsafe { load_coef_4::<BD>(&sum, row + x) };
+                let b = unsafe { load_i32_4(core::array::from_fn(|i| sumsq[row + x + i])) };
+                let (a, b, shift) = if y & 1 != 0 {
+                    let a_lr = vaddq_s32(unsafe { load_coef_4::<BD>(&sum, row + x - 1) }, unsafe {
+                        load_coef_4::<BD>(&sum, row + x + 1)
+                    });
+                    let b_lr = vaddq_s32(
+                        unsafe { load_i32_4(core::array::from_fn(|i| sumsq[row + x + i - 1])) },
+                        unsafe { load_i32_4(core::array::from_fn(|i| sumsq[row + x + i + 1])) },
+                    );
+                    (
+                        vaddq_s32(vmulq_n_s32(a, 6), vmulq_n_s32(a_lr, 5)),
+                        vaddq_s32(vmulq_n_s32(b, 6), vmulq_n_s32(b_lr, 5)),
+                        8,
+                    )
+                } else {
+                    let a_vertical = vaddq_s32(
+                        unsafe { load_coef_4::<BD>(&sum, row + x - REST_UNIT_STRIDE) },
+                        unsafe { load_coef_4::<BD>(&sum, row + x + REST_UNIT_STRIDE) },
+                    );
+                    let b_vertical = vaddq_s32(
+                        unsafe {
+                            load_i32_4(core::array::from_fn(|i| {
+                                sumsq[row + x + i - REST_UNIT_STRIDE]
+                            }))
+                        },
+                        unsafe {
+                            load_i32_4(core::array::from_fn(|i| {
+                                sumsq[row + x + i + REST_UNIT_STRIDE]
+                            }))
+                        },
+                    );
+                    let a_diagonal = vaddq_s32(
+                        vaddq_s32(
+                            unsafe { load_coef_4::<BD>(&sum, row + x - REST_UNIT_STRIDE - 1) },
+                            unsafe { load_coef_4::<BD>(&sum, row + x - REST_UNIT_STRIDE + 1) },
+                        ),
+                        vaddq_s32(
+                            unsafe { load_coef_4::<BD>(&sum, row + x + REST_UNIT_STRIDE - 1) },
+                            unsafe { load_coef_4::<BD>(&sum, row + x + REST_UNIT_STRIDE + 1) },
+                        ),
+                    );
+                    let b_diagonal = vaddq_s32(
+                        vaddq_s32(
+                            unsafe {
+                                load_i32_4(core::array::from_fn(|i| {
+                                    sumsq[row + x + i - REST_UNIT_STRIDE - 1]
+                                }))
+                            },
+                            unsafe {
+                                load_i32_4(core::array::from_fn(|i| {
+                                    sumsq[row + x + i - REST_UNIT_STRIDE + 1]
+                                }))
+                            },
+                        ),
+                        vaddq_s32(
+                            unsafe {
+                                load_i32_4(core::array::from_fn(|i| {
+                                    sumsq[row + x + i + REST_UNIT_STRIDE - 1]
+                                }))
+                            },
+                            unsafe {
+                                load_i32_4(core::array::from_fn(|i| {
+                                    sumsq[row + x + i + REST_UNIT_STRIDE + 1]
+                                }))
+                            },
+                        ),
+                    );
+                    (
+                        vaddq_s32(vmulq_n_s32(a_vertical, 6), vmulq_n_s32(a_diagonal, 5)),
+                        vaddq_s32(vmulq_n_s32(b_vertical, 6), vmulq_n_s32(b_diagonal, 5)),
+                        9,
+                    )
+                };
+                let src = unsafe {
+                    load_pixels_4::<BD>(src[src_base + y * REST_UNIT_STRIDE + x..].as_ptr())
+                };
+                let output = vaddq_s32(
+                    vsubq_s32(b, vmulq_s32(a, src)),
+                    vdupq_n_s32(1 << (shift - 1)),
+                );
+                let output = if shift == 8 {
+                    vshrq_n_s32::<8>(output)
+                } else {
+                    vshrq_n_s32::<9>(output)
+                };
+                let output = unsafe { store_i32_4(output) };
+                for i in 0..4 {
+                    dst[y * 384 + x + i] = output[i].as_();
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     fn apply_weighted_1<BD: BitDepth>(
         p: Rav1dPictureDataComponentOffset,
         filtered: &[BD::Coef; 64 * 384],
@@ -1852,6 +2072,27 @@ mod neon_intrinsics {
         apply_weighted_1(p, &filtered, w, h, sgr.w1, bd);
     }
 
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn sgr_5x5<BD: BitDepth>(
+        p: Rav1dPictureDataComponentOffset,
+        left: &[LeftPixelRow<BD::Pixel>],
+        lpf: &DisjointMut<AlignedVec64<u8>>,
+        lpf_off: isize,
+        w: usize,
+        h: usize,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bd: BD,
+    ) {
+        let mut tmp = [0.as_(); (64 + 3 + 3) * REST_UNIT_STRIDE];
+        let mut filtered = [0.as_(); 64 * 384];
+        padding::<BD>(&mut tmp, p, left, lpf, lpf_off, w, h, edges);
+        let sgr = params.sgr();
+        selfguided_filter_5x5(&mut filtered, &tmp, w, h, sgr.s0, bd);
+        apply_weighted_1(p, &filtered, w, h, sgr.w0, bd);
+    }
+
     /// # Safety
     ///
     /// Must be called by [`loop_restoration_filter::Fn::call`].
@@ -1875,6 +2116,38 @@ mod neon_intrinsics {
         let lpf_off = reconstruct_lpf_offset::<BD>(lpf, lpf_ptr.cast());
         let left = unsafe { slice::from_raw_parts(left.cast(), h as usize) };
         sgr_3x3(
+            p,
+            left,
+            lpf,
+            lpf_off,
+            w as usize,
+            h as usize,
+            params,
+            edges,
+            BD::from_c(bitdepth_max),
+        );
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn sgr_5x5_erased<BD: BitDepth>(
+        _p_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        left: *const LeftPixelRow<DynPixel>,
+        lpf_ptr: *const DynPixel,
+        w: c_int,
+        h: c_int,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bitdepth_max: c_int,
+        p: FFISafeRav1dPictureDataComponentOffset,
+        lpf: *const FFISafe<DisjointMut<AlignedVec64<u8>>>,
+    ) {
+        let p = unsafe { FFISafe::from_with_offset(p) };
+        let lpf = unsafe { FFISafe::get(lpf) };
+        let lpf_off = reconstruct_lpf_offset::<BD>(lpf, lpf_ptr.cast());
+        let left = unsafe { slice::from_raw_parts(left.cast(), h as usize) };
+        sgr_5x5(
             p,
             left,
             lpf,
@@ -2071,6 +2344,93 @@ mod neon_intrinsics {
                 };
                 assert_eq!(neon_pixels.0, scalar_pixels.0, "bdmax={bitdepth_max}");
             }
+        }
+
+        #[test]
+        fn sgr_5x5_neon_matches_scalar_without_external_edges() {
+            const W: usize = 8;
+            const H: usize = 8;
+            let mut params = LooprestorationParams::default();
+            *params.sgr_mut() = LooprestorationParamsSgr {
+                s0: 140,
+                s1: 323,
+                w0: 56,
+                w1: 47,
+            };
+            let mut scalar_lpf = AlignedVec64::new();
+            scalar_lpf.resize(1, 0);
+            let mut neon_lpf = AlignedVec64::new();
+            neon_lpf.resize(1, 0);
+            let scalar_lpf = DisjointMut::new(scalar_lpf);
+            let neon_lpf = DisjointMut::new(neon_lpf);
+            #[repr(align(64))]
+            struct Aligned8([u8; W * H]);
+            let mut scalar_pixels = Aligned8(core::array::from_fn(|i| 32 + (i % 192) as u8));
+            let mut neon_pixels = Aligned8(scalar_pixels.0);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, W);
+            let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, W);
+            let left = [[0u8; 4]; H];
+            let bd = BitDepth8::new(());
+            sgr_5x5_rust(
+                scalar.with_offset::<BitDepth8>(),
+                &left,
+                &scalar_lpf,
+                0,
+                W,
+                H,
+                &params,
+                LrEdgeFlags::empty(),
+                bd,
+            );
+            unsafe {
+                sgr_5x5(
+                    neon.with_offset::<BitDepth8>(),
+                    &left,
+                    &neon_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                )
+            };
+            assert_eq!(neon_pixels.0, scalar_pixels.0, "8-bit");
+
+            #[repr(align(64))]
+            struct Aligned16([u16; W * H]);
+            let mut scalar_pixels =
+                Aligned16(core::array::from_fn(|i| ((i * 977 + 128) & 1023) as u16));
+            let mut neon_pixels = Aligned16(scalar_pixels.0);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+            let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, W);
+            let left = [[0u16; 4]; H];
+            let bd = BitDepth16::new(1023);
+            sgr_5x5_rust(
+                scalar.with_offset::<BitDepth16>(),
+                &left,
+                &scalar_lpf,
+                0,
+                W,
+                H,
+                &params,
+                LrEdgeFlags::empty(),
+                bd,
+            );
+            unsafe {
+                sgr_5x5(
+                    neon.with_offset::<BitDepth16>(),
+                    &left,
+                    &neon_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                )
+            };
+            assert_eq!(neon_pixels.0, scalar_pixels.0, "10-bit");
         }
     }
 }
@@ -5098,6 +5458,8 @@ impl Rav1dLoopRestorationDSPContext {
             self.wiener[0] = loop_restoration_filter::Fn::new(neon_intrinsics::wiener_erased::<BD>);
             self.wiener[1] = loop_restoration_filter::Fn::new(neon_intrinsics::wiener_erased::<BD>);
             if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
+                self.sgr[0] =
+                    loop_restoration_filter::Fn::new(neon_intrinsics::sgr_5x5_erased::<BD>);
                 self.sgr[1] =
                     loop_restoration_filter::Fn::new(neon_intrinsics::sgr_3x3_erased::<BD>);
             }
