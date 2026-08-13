@@ -2783,6 +2783,621 @@ mod sse2 {
     }
 }
 
+#[deny(unsafe_op_in_unsafe_fn)]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+mod neon_intrinsics {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::{
+        int16x4_t, int16x8_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16, vaddq_s16,
+        vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16,
+        vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8, vld1_u16, vld1_u8, vld1q_u16,
+        vld1q_u8, vmovl_u8, vorrq_u16, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsubq_s16,
+    };
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm::{
+        int16x4_t, int16x8_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16, vaddq_s16,
+        vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16,
+        vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8, vld1_u16, vld1_u8, vld1q_u16,
+        vld1q_u8, vmovl_u8, vorrq_u16, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16,
+        vst1q_u8, vsubq_s16,
+    };
+
+    use super::*;
+
+    #[inline]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn load4_u8(src: *const u8) -> uint8x8_t {
+        let values = vdup_n_u8(0);
+        let values = unsafe { vld1_lane_u8::<0>(src, values) };
+        let values = unsafe { vld1_lane_u8::<1>(src.add(1), values) };
+        let values = unsafe { vld1_lane_u8::<2>(src.add(2), values) };
+        unsafe { vld1_lane_u8::<3>(src.add(3), values) }
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn store4_u8(dst: *mut u8, values: uint8x8_t) {
+        unsafe { vst1_lane_u8::<0>(dst, values) };
+        unsafe { vst1_lane_u8::<1>(dst.add(1), values) };
+        unsafe { vst1_lane_u8::<2>(dst.add(2), values) };
+        unsafe { vst1_lane_u8::<3>(dst.add(3), values) };
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn splat_dc_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        width: usize,
+        height: usize,
+        dc: c_int,
+    ) {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values_q: uint8x16_t = vdupq_n_u8(dc as u8);
+            let values_d: uint8x8_t = vdup_n_u8(dc as u8);
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+                let row = row.cast::<u8>();
+                let mut x = 0;
+                while x + 16 <= width {
+                    unsafe { vst1q_u8(row.add(x), values_q) };
+                    x += 16;
+                }
+                if x + 8 <= width {
+                    unsafe { vst1_u8(row.add(x), values_d) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    unsafe { store4_u8(row.add(x), values_d) };
+                }
+            }
+        } else {
+            let values_q: uint16x8_t = vdupq_n_u16(dc as u16);
+            let values_d: uint16x4_t = vdup_n_u16(dc as u16);
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+                let row = row.cast::<u16>();
+                let mut x = 0;
+                while x + 8 <= width {
+                    unsafe { vst1q_u16(row.add(x), values_q) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    unsafe { vst1_u16(row.add(x), values_d) };
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_v_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let src = topleft[topleft_off + 1..].as_ptr().cast::<u8>();
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u8>();
+                let mut x = 0;
+                while x + 16 <= width {
+                    let values = unsafe { vld1q_u8(src.add(x)) };
+                    unsafe { vst1q_u8(row.add(x), values) };
+                    x += 16;
+                }
+                if x + 8 <= width {
+                    let values = unsafe { vld1_u8(src.add(x)) };
+                    unsafe { vst1_u8(row.add(x), values) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    let values = unsafe { load4_u8(src.add(x)) };
+                    unsafe { store4_u8(row.add(x), values) };
+                }
+            }
+        } else {
+            let src = topleft[topleft_off + 1..].as_ptr().cast::<u16>();
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u16>();
+                let mut x = 0;
+                while x + 8 <= width {
+                    let values = unsafe { vld1q_u16(src.add(x)) };
+                    unsafe { vst1q_u16(row.add(x), values) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    let values = unsafe { vld1_u16(src.add(x)) };
+                    unsafe { vst1_u16(row.add(x), values) };
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_h_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        if matches!(BD::BPC, BPC::BPC8) {
+            for y in 0..height {
+                let pixel = topleft[topleft_off - (y + 1)].as_::<c_int>() as u8;
+                let values_q: uint8x16_t = vdupq_n_u8(pixel);
+                let values_d: uint8x8_t = vdup_n_u8(pixel);
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u8>();
+                let mut x = 0;
+                while x + 16 <= width {
+                    unsafe { vst1q_u8(row.add(x), values_q) };
+                    x += 16;
+                }
+                if x + 8 <= width {
+                    unsafe { vst1_u8(row.add(x), values_d) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    unsafe { store4_u8(row.add(x), values_d) };
+                }
+            }
+        } else {
+            for y in 0..height {
+                let pixel = topleft[topleft_off - (y + 1)].as_::<c_int>() as u16;
+                let values_q: uint16x8_t = vdupq_n_u16(pixel);
+                let values_d: uint16x4_t = vdup_n_u16(pixel);
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u16>();
+                let mut x = 0;
+                while x + 8 <= width {
+                    unsafe { vst1q_u16(row.add(x), values_q) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    unsafe { vst1_u16(row.add(x), values_d) };
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn paeth_pixels_neon(top: int16x8_t, left: i16, topleft: i16) -> int16x8_t {
+        let left = vdupq_n_s16(left);
+        let topleft = vdupq_n_s16(topleft);
+        let base = vsubq_s16(vaddq_s16(left, top), topleft);
+        let left_diff = vabsq_s16(vsubq_s16(left, base));
+        let top_diff = vabsq_s16(vsubq_s16(top, base));
+        let topleft_diff = vabsq_s16(vsubq_s16(topleft, base));
+        let left_invalid = vorrq_u16(
+            vcgtq_s16(left_diff, top_diff),
+            vcgtq_s16(left_diff, topleft_diff),
+        );
+        let top_invalid = vcgtq_s16(top_diff, topleft_diff);
+        let non_left = vbslq_s16(top_invalid, topleft, top);
+        vbslq_s16(left_invalid, non_left, left)
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_paeth_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let top_left = topleft[topleft_off].as_::<c_int>() as i16;
+        if matches!(BD::BPC, BPC::BPC8) {
+            let top = topleft[topleft_off + 1..].as_ptr().cast::<u8>();
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u8>();
+                let left = topleft[topleft_off - (y + 1)].as_::<c_int>() as i16;
+                let mut x = 0;
+                while x + 8 <= width {
+                    let top_values =
+                        vreinterpretq_s16_u16(vmovl_u8(unsafe { vld1_u8(top.add(x)) }));
+                    let values = unsafe { paeth_pixels_neon(top_values, left, top_left) };
+                    unsafe { vst1_u8(row.add(x), vqmovun_s16(values)) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    let top_values =
+                        vreinterpretq_s16_u16(vmovl_u8(unsafe { load4_u8(top.add(x)) }));
+                    let values = unsafe { paeth_pixels_neon(top_values, left, top_left) };
+                    unsafe { store4_u8(row.add(x), vqmovun_s16(values)) };
+                }
+            }
+        } else {
+            let top = topleft[topleft_off + 1..].as_ptr().cast::<u16>();
+            for y in 0..height {
+                let row = (dst + (y as isize * dst.pixel_stride::<BD>()))
+                    .as_mut_ptr::<BD>()
+                    .cast::<u16>();
+                let left = topleft[topleft_off - (y + 1)].as_::<c_int>() as i16;
+                let mut x = 0;
+                while x + 8 <= width {
+                    let top_values = vreinterpretq_s16_u16(unsafe { vld1q_u16(top.add(x)) });
+                    let values = unsafe { paeth_pixels_neon(top_values, left, top_left) };
+                    unsafe { vst1q_u16(row.add(x), vreinterpretq_u16_s16(values)) };
+                    x += 8;
+                }
+                if x != width {
+                    debug_assert_eq!(width - x, 4);
+                    let top_values = vcombine_s16(
+                        vreinterpret_s16_u16(unsafe { vld1_u16(top.add(x)) }),
+                        vdup_n_s16(0),
+                    );
+                    let values = unsafe { paeth_pixels_neon(top_values, left, top_left) };
+                    let values: int16x4_t = vget_low_s16(values);
+                    unsafe { vst1_u16(row.add(x), vreinterpret_u16_s16(values)) };
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_dc_neon_erased<BD: BitDepth, const DC_GEN: u8>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dc_gen = DcGen::from_repr(DC_GEN).unwrap();
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        let dc = dc_gen.call::<BD>(topleft, topleft_off, width, height) as c_int;
+        unsafe { splat_dc_neon::<BD>(dst, width as usize, height as usize, dc) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_dc_128_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        _topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        bitdepth_max: c_int,
+        _topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let bd = BD::from_c(bitdepth_max);
+        let dc = bd.bitdepth_max().as_::<c_int>() + 1 >> 1;
+        unsafe { splat_dc_neon::<BD>(dst, width as usize, height as usize, dc) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_v_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        unsafe { ipred_v_neon::<BD>(dst, topleft, topleft_off, width as usize, height as usize) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_h_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        unsafe { ipred_h_neon::<BD>(dst, topleft, topleft_off, width as usize, height as usize) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_paeth_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        _a: c_int,
+        _max_width: c_int,
+        _max_height: c_int,
+        _bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        unsafe {
+            ipred_paeth_neon::<BD>(dst, topleft, topleft_off, width as usize, height as usize)
+        };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        #[test]
+        fn axis_predictors_neon_match_scalar_8bpc() {
+            const STRIDE: usize = 64;
+            const OFFSET: usize = 128;
+            let mut topleft = [0u8; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft[OFFSET + 1 + x] = (x as u8).wrapping_mul(29).wrapping_add(7);
+                topleft[OFFSET - 1 - x] = (x as u8).wrapping_mul(17).wrapping_add(11);
+            }
+
+            for width in [4usize, 8, 16, 32, 64] {
+                let height = width;
+                #[repr(align(64))]
+                struct Aligned([u8; STRIDE * STRIDE]);
+                let mut pixels = Aligned([0; STRIDE * STRIDE]);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        splat_dc_neon::<BitDepth8>(
+                            dst.with_offset::<BitDepth8>(),
+                            width,
+                            height,
+                            173,
+                        )
+                    };
+                }
+                for row in pixels.0.chunks_exact(STRIDE).take(height) {
+                    assert!(row[..width].iter().all(|&pixel| pixel == 173));
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_v_neon::<BitDepth8>(
+                            dst.with_offset::<BitDepth8>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for row in pixels.0.chunks_exact(STRIDE).take(height) {
+                    assert_eq!(&row[..width], &topleft[OFFSET + 1..][..width]);
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_h_neon::<BitDepth8>(
+                            dst.with_offset::<BitDepth8>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for (y, row) in pixels.0.chunks_exact(STRIDE).take(height).enumerate() {
+                    assert!(row[..width]
+                        .iter()
+                        .all(|&pixel| pixel == topleft[OFFSET - 1 - y]));
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_paeth_neon::<BitDepth8>(
+                            dst.with_offset::<BitDepth8>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for (y, row) in pixels.0.chunks_exact(STRIDE).take(height).enumerate() {
+                    let left = i32::from(topleft[OFFSET - 1 - y]);
+                    let top_left = i32::from(topleft[OFFSET]);
+                    for (x, &pixel) in row[..width].iter().enumerate() {
+                        let top = i32::from(topleft[OFFSET + 1 + x]);
+                        let base = left + top - top_left;
+                        let expected = if (left - base).abs() <= (top - base).abs()
+                            && (left - base).abs() <= (top_left - base).abs()
+                        {
+                            left
+                        } else if (top - base).abs() <= (top_left - base).abs() {
+                            top
+                        } else {
+                            top_left
+                        } as u8;
+                        assert_eq!(pixel, expected);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn axis_predictors_neon_match_scalar_16bpc() {
+            const STRIDE: usize = 64;
+            const OFFSET: usize = 128;
+            let mut topleft = [0u16; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft[OFFSET + 1 + x] = (x as u16 * 97 + 211) & 1023;
+                topleft[OFFSET - 1 - x] = (x as u16 * 61 + 173) & 1023;
+            }
+
+            for width in [4usize, 8, 16, 32, 64] {
+                let height = width;
+                #[repr(align(64))]
+                struct Aligned([u16; STRIDE * STRIDE]);
+                let mut pixels = Aligned([0; STRIDE * STRIDE]);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        splat_dc_neon::<BitDepth16>(
+                            dst.with_offset::<BitDepth16>(),
+                            width,
+                            height,
+                            683,
+                        )
+                    };
+                }
+                for row in pixels.0.chunks_exact(STRIDE).take(height) {
+                    assert!(row[..width].iter().all(|&pixel| pixel == 683));
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_v_neon::<BitDepth16>(
+                            dst.with_offset::<BitDepth16>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for row in pixels.0.chunks_exact(STRIDE).take(height) {
+                    assert_eq!(&row[..width], &topleft[OFFSET + 1..][..width]);
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_h_neon::<BitDepth16>(
+                            dst.with_offset::<BitDepth16>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for (y, row) in pixels.0.chunks_exact(STRIDE).take(height).enumerate() {
+                    assert!(row[..width]
+                        .iter()
+                        .all(|&pixel| pixel == topleft[OFFSET - 1 - y]));
+                }
+
+                pixels.0.fill(0);
+                {
+                    let dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+                    unsafe {
+                        ipred_paeth_neon::<BitDepth16>(
+                            dst.with_offset::<BitDepth16>(),
+                            &topleft,
+                            OFFSET,
+                            width,
+                            height,
+                        )
+                    };
+                }
+                for (y, row) in pixels.0.chunks_exact(STRIDE).take(height).enumerate() {
+                    let left = i32::from(topleft[OFFSET - 1 - y]);
+                    let top_left = i32::from(topleft[OFFSET]);
+                    for (x, &pixel) in row[..width].iter().enumerate() {
+                        let top = i32::from(topleft[OFFSET + 1 + x]);
+                        let base = left + top - top_left;
+                        let expected = if (left - base).abs() <= (top - base).abs()
+                            && (left - base).abs() <= (top_left - base).abs()
+                        {
+                            left
+                        } else if (top - base).abs() <= (top_left - base).abs() {
+                            top
+                        } else {
+                            top_left
+                        } as u16;
+                        assert_eq!(pixel, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ipred_paeth_rust<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
     tl: &[BD::Pixel; SCRATCH_EDGE_LEN],
@@ -4450,6 +5065,34 @@ impl Rav1dIntraPredDSPContext {
 
     #[cfg(all(
         feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    #[inline(always)]
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            self.intra_pred[DC_PRED as usize] = angular_ipred::Fn::new(
+                neon_intrinsics::ipred_dc_neon_erased::<BD, { DcGen::TopLeft as u8 }>,
+            );
+            self.intra_pred[DC_128_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_dc_128_neon_erased::<BD>);
+            self.intra_pred[TOP_DC_PRED as usize] = angular_ipred::Fn::new(
+                neon_intrinsics::ipred_dc_neon_erased::<BD, { DcGen::Top as u8 }>,
+            );
+            self.intra_pred[LEFT_DC_PRED as usize] = angular_ipred::Fn::new(
+                neon_intrinsics::ipred_dc_neon_erased::<BD, { DcGen::Left as u8 }>,
+            );
+            self.intra_pred[HOR_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_h_neon_erased::<BD>);
+            self.intra_pred[VERT_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_v_neon_erased::<BD>);
+            self.intra_pred[PAETH_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_paeth_neon_erased::<BD>);
+        }
+        self
+    }
+
+    #[cfg(all(
+        feature = "rust_simd",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     #[inline(always)]
@@ -4526,7 +5169,15 @@ impl Rav1dIntraPredDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags);
+                let context = self.init_arm::<BD>(flags);
+                #[cfg(feature = "rust_simd")]
+                {
+                    return context.init_rust_simd_arm::<BD>(flags);
+                }
+                #[cfg(not(feature = "rust_simd"))]
+                {
+                    return context;
+                }
             }
         }
 
@@ -4536,6 +5187,13 @@ impl Rav1dIntraPredDSPContext {
             any(target_arch = "x86", target_arch = "x86_64")
         ))]
         return self.init_rust_simd_x86_64::<BD>(flags);
+
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        return self.init_rust_simd_arm::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
         {
