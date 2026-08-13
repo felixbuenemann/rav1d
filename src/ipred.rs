@@ -2792,22 +2792,24 @@ mod neon_intrinsics {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vaddq_s16, vaddq_s32, vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16,
-        vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8,
-        vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmovl_s16, vmovl_u8, vmulq_n_s32,
-        vmulq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
-        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8,
-        vst1q_u16, vst1q_u8, vsubq_s16,
+        vabsq_s32, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32, vcombine_s16,
+        vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8,
+        vget_low_s16, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
+        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
+        vsubq_s16,
     };
     #[cfg(target_arch = "arm")]
     use std::arch::arm::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
-        vaddq_s16, vaddq_s32, vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16,
-        vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8,
-        vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8, vmovl_s16, vmovl_u8, vmulq_n_s32,
-        vmulq_s32, vorrq_u16, vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
-        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8,
-        vst1q_u16, vst1q_u8, vsubq_s16,
+        vabsq_s32, vaddq_s16, vaddq_s32, vbslq_s16, vbslq_s32, vcgtq_s16, vcltq_s32, vcombine_s16,
+        vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8,
+        vget_low_s16, vld1_lane_u8, vld1_s16, vld1_u16, vld1_u8, vld1q_s32, vld1q_u16, vld1q_u8,
+        vmaxq_s32, vminq_s32, vmovl_s16, vmovl_u8, vmulq_n_s32, vmulq_s32, vnegq_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
+        vsubq_s16,
     };
 
     use super::*;
@@ -3088,6 +3090,45 @@ mod neon_intrinsics {
             );
         }
         vshrq_n_s32::<4>(vaddq_s32(sum, vdupq_n_s32(8)))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cfl_pred_4_neon(ac: int16x4_t, alpha: i32, dc: i32, bitdepth_max: i32) -> int16x4_t {
+        let diff = vmulq_n_s32(vmovl_s16(ac), alpha);
+        let magnitude = vshrq_n_s32::<6>(vaddq_s32(vabsq_s32(diff), vdupq_n_s32(32)));
+        let diff = vbslq_s32(
+            vcltq_s32(diff, vdupq_n_s32(0)),
+            vnegq_s32(magnitude),
+            magnitude,
+        );
+        let values = vminq_s32(
+            vmaxq_s32(vaddq_s32(diff, vdupq_n_s32(dc)), vdupq_n_s32(0)),
+            vdupq_n_s32(bitdepth_max),
+        );
+        vqmovn_s32(values)
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cfl_pred_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        width: usize,
+        height: usize,
+        dc: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bd: BD,
+    ) {
+        let bitdepth_max = bd.bitdepth_max().as_::<c_int>();
+        for y in 0..height {
+            let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+            for x in (0..width).step_by(4) {
+                let ac = unsafe { vld1_s16(ac[y * width + x..].as_ptr()) };
+                let values = unsafe { cfl_pred_4_neon(ac, alpha, dc, bitdepth_max) };
+                unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
+            }
+        }
     }
 
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3453,6 +3494,54 @@ mod neon_intrinsics {
         };
     }
 
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_pred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_cfl_neon_erased<BD: BitDepth, const DC_GEN: u8>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dc_gen = DcGen::from_repr(DC_GEN).unwrap();
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+        let bd = BD::from_c(bitdepth_max);
+        let dc = dc_gen.call::<BD>(topleft, topleft_off, width, height) as c_int;
+        unsafe { cfl_pred_neon::<BD>(dst, width as usize, height as usize, dc, ac, alpha, bd) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cfl_pred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_cfl_128_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        _topleft: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        ac: &[i16; SCRATCH_AC_TXTP_LEN],
+        alpha: c_int,
+        bitdepth_max: c_int,
+        _topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let bd = BD::from_c(bitdepth_max);
+        let dc = bd.bitdepth_max().as_::<c_int>() + 1 >> 1;
+        unsafe { cfl_pred_neon::<BD>(dst, width as usize, height as usize, dc, ac, alpha, bd) };
+    }
+
     #[cfg(test)]
     mod tests {
         #[cfg(target_arch = "aarch64")]
@@ -3760,6 +3849,78 @@ mod neon_intrinsics {
         #[test]
         fn filter_intra_neon_matches_scalar_16bpc() {
             filter_intra_neon_matches_scalar::<BitDepth16>();
+        }
+
+        #[test]
+        fn cfl_pred_4_neon_matches_scalar_formula() {
+            let ac = [-2048i16, -31, 33, 2047];
+            for alpha in [-16, -7, -1, 0, 1, 9, 16] {
+                let mut actual = [0u16; 4];
+                unsafe {
+                    let values = cfl_pred_4_neon(vld1_s16(ac.as_ptr()), alpha, 512, 1023);
+                    vst1_u16(actual.as_mut_ptr(), vreinterpret_u16_s16(values));
+                }
+                let expected = ac.map(|ac| {
+                    let diff = alpha * i32::from(ac);
+                    (512 + apply_sign((diff.abs() + 32) >> 6, diff)).clamp(0, 1023) as u16
+                });
+                assert_eq!(actual, expected, "alpha={alpha}");
+            }
+        }
+
+        fn cfl_pred_neon_matches_scalar<BD: BitDepth>() {
+            const STRIDE: usize = 64;
+            #[repr(align(64))]
+            struct Aligned<T>(T);
+            let mut ac = [0i16; SCRATCH_AC_TXTP_LEN];
+            for (i, value) in ac.iter_mut().enumerate() {
+                *value = ((i * 173 % 8192) as i32 - 4096) as i16;
+            }
+            let bitdepth_max = match BD::BPC {
+                BPC::BPC8 => 255,
+                BPC::BPC16 => 1023,
+            };
+            let bd = BD::from_c(bitdepth_max);
+
+            for alpha in [-16, -3, 0, 11, 16] {
+                let mut expected = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+                let mut actual = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+                let expected_component =
+                    Rav1dPictureDataComponent::wrap_buf::<BD>(&mut expected.0, STRIDE);
+                let actual_component =
+                    Rav1dPictureDataComponent::wrap_buf::<BD>(&mut actual.0, STRIDE);
+                cfl_pred(
+                    expected_component.with_offset::<BD>(),
+                    32,
+                    32,
+                    bitdepth_max / 2,
+                    &ac,
+                    alpha,
+                    bd,
+                );
+                unsafe {
+                    cfl_pred_neon::<BD>(
+                        actual_component.with_offset::<BD>(),
+                        32,
+                        32,
+                        bitdepth_max / 2,
+                        &ac,
+                        alpha,
+                        bd,
+                    )
+                };
+                assert!(actual.0 == expected.0, "alpha={alpha}");
+            }
+        }
+
+        #[test]
+        fn cfl_pred_neon_matches_scalar_8bpc() {
+            cfl_pred_neon_matches_scalar::<BitDepth8>();
+        }
+
+        #[test]
+        fn cfl_pred_neon_matches_scalar_16bpc() {
+            cfl_pred_neon_matches_scalar::<BitDepth16>();
         }
     }
 }
@@ -5461,6 +5622,17 @@ impl Rav1dIntraPredDSPContext {
                 angular_ipred::Fn::new(neon_intrinsics::ipred_smooth_v_neon_erased::<BD>);
             self.intra_pred[FILTER_PRED as usize] =
                 angular_ipred::Fn::new(neon_intrinsics::ipred_filter_neon_erased::<BD>);
+            self.cfl_pred[DC_PRED as usize] = cfl_pred::Fn::new(
+                neon_intrinsics::ipred_cfl_neon_erased::<BD, { DcGen::TopLeft as u8 }>,
+            );
+            self.cfl_pred[DC_128_PRED as usize] =
+                cfl_pred::Fn::new(neon_intrinsics::ipred_cfl_128_neon_erased::<BD>);
+            self.cfl_pred[TOP_DC_PRED as usize] = cfl_pred::Fn::new(
+                neon_intrinsics::ipred_cfl_neon_erased::<BD, { DcGen::Top as u8 }>,
+            );
+            self.cfl_pred[LEFT_DC_PRED as usize] = cfl_pred::Fn::new(
+                neon_intrinsics::ipred_cfl_neon_erased::<BD, { DcGen::Left as u8 }>,
+            );
         }
         self
     }
