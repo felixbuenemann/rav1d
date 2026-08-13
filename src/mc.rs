@@ -11840,36 +11840,46 @@ mod sse2 {
     }
 }
 
-#[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
 mod neon {
-    use std::arch::aarch64::{
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64 as neon_arch;
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm as neon_arch;
+    use std::ffi::c_int;
+
+    use neon_arch::{
         int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t,
         vabdq_s16,
         vabsq_s16, vadd_s16, vaddq_s16,
-        vaddq_s32, vaddq_u16, vaddw_s16,
-        vaddq_u32, vcombine_s16, vcombine_u16,
-        vcombine_u8, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
+        vaddq_s32, vaddq_u16, vaddq_u32, vaddw_s16, vcombine_s16, vcombine_u16, vcombine_u8,
+        vdup_n_s16, vdup_n_u16, vdup_n_u8, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
         vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_s16, vget_high_s8, vget_high_u16,
         vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
-        vld1_u16, vld1_u8, vld2_dup_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16,
-        vld1q_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16, vmlal_n_s16, vmlal_s16,
-        vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_u16, vmovl_u8, vmull_n_s16,
-        vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8, vneg_s8, vnegq_s16, vnegq_s8,
-        vqaddq_s16, vqdmulhq_s16, vmovn_s32, vqrdmulh_s16, vqrdmulhq_s16, vqmovn_s32,
-        vqmovn_u16, vqmovn_u32, vqmovun_s16, vqmovun_s32, vqrshrun_n_s16, vqsubq_s16,
-        vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16, vreinterpret_u16_u8,
-        vreinterpret_u16_u32, vreinterpret_u32_u16, vreinterpret_u32_u8, vreinterpret_u8_u16,
-        vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_s8_u8,
-        vreinterpretq_u16_s16, vreinterpretq_u16_u64, vreinterpretq_u32_u8,
-        vreinterpretq_u64_s16, vrshlq_s16, vrshlq_s32, vrshrn_n_u16, vshl_n_s16, vshll_n_u8,
-        vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16,
-        vshrq_n_u32, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_u16, vst1_u8,
-        vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16, vsub_u8, vsubq_s16,
-        vsubq_u16, vsubq_u8, vext_u8, vextq_u8, vzip_u8, vtrn1q_u64, vtrn2q_u64,
-        vhsub_u8, vmovn_u16, vpaddq_u16, vqsubq_u16, vsubl_s16,
+        vld1_u16, vld1_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16, vld1q_u8,
+        vld2_dup_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16, vmlal_n_s16, vmlal_s16,
+        vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_s8, vmovl_u16, vmovl_u8, vmovn_s32,
+        vmovn_u16, vmull_n_s16, vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8,
+        vneg_s8, vnegq_s16, vnegq_s8, vqaddq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16,
+        vqmovn_u32, vqmovun_s16, vqmovun_s32, vqrdmulh_s16, vqrdmulhq_s16, vqrshrun_n_s16,
+        vqsubq_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
+        vreinterpret_u16_u32, vreinterpret_u16_u8, vreinterpret_u32_u16, vreinterpret_u32_u8,
+        vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+        vreinterpretq_s8_u8, vreinterpretq_u16_s16, vreinterpretq_u16_u64,
+        vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16, vrshlq_s32, vrshrn_n_u16,
+        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16,
+        vshrq_n_s32, vshrq_n_u16, vshrq_n_u32, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8,
+        vst1_u16, vst1_u8, vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16,
+        vsub_u16, vsub_u8, vsubq_s16, vsubq_u16, vsubq_u8, vsubl_s16, vhsub_u8, vzip_u8,
     };
-    use std::ffi::c_int;
+    #[cfg(target_arch = "aarch64")]
+    use neon_arch::{vpaddq_u16, vtrn1q_u64, vtrn2q_u64};
+    #[cfg(target_arch = "arm")]
+    use neon_arch::{vadd_u16, vpadd_u16};
 
     use super::{
         dav1d_obmc_masks, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
@@ -11881,6 +11891,7 @@ mod neon {
     /// each predictor, add them, then use the saturating rounding narrow.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn avg_16px_neon(tmp1: *const i16, tmp2: *const i16) -> uint8x16_t {
         let tmp1_lo = unsafe { vld1q_s16(tmp1) };
         let tmp1_hi = unsafe { vld1q_s16(tmp1.add(8)) };
@@ -11897,6 +11908,7 @@ mod neon {
     /// width dispatch packs four, eight, sixteen, thirty-two, sixty-four, or
     /// 128 output pixels exclusively with NEON loads, narrows, and stores.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn avg_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12043,6 +12055,7 @@ mod neon {
     ///
     /// Has the same contract as the `avg` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn avg_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12063,6 +12076,7 @@ mod neon {
     /// add the second predictor, then round and narrow.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn w_avg_16px_neon(
         tmp1: *const i16,
         tmp2: *const i16,
@@ -12088,6 +12102,7 @@ mod neon {
     /// routine. As in the assembly, all supported widths use only NEON loads,
     /// arithmetic, narrows, and stores.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn w_avg_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12236,6 +12251,7 @@ mod neon {
     ///
     /// Has the same contract as the `w_avg` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn w_avg_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12267,6 +12283,7 @@ mod neon {
     /// the predictors before the saturating rounding narrow.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn mask_16px_neon(
         tmp1: *const i16,
         tmp2: *const i16,
@@ -12296,6 +12313,7 @@ mod neon {
     /// routine. It intentionally has no scalar tail; all supported block sizes
     /// follow the same NEON load, blend, narrow, and store schedule as assembly.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn mask_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12444,6 +12462,7 @@ mod neon {
     ///
     /// Has the same contract as the `mask` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn mask_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12477,6 +12496,7 @@ mod neon {
     /// by the 8-pixel blend kernels.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn blend_8px_neon(
         tmp: uint8x8_t,
         dst: uint8x8_t,
@@ -12490,6 +12510,7 @@ mod neon {
     /// translation for one Q register of pixels.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn blend_16px_neon(
         tmp: uint8x16_t,
         dst: uint8x16_t,
@@ -12520,6 +12541,7 @@ mod neon {
     /// lanes of one D register. These helpers express those lane instructions.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn load_2x4_neon(dst0: *const u8, dst1: *const u8) -> uint8x8_t {
         let dst = unsafe { vld1_lane_u32::<0>(dst0.cast(), vdup_n_u32(0)) };
         let dst = unsafe { vld1_lane_u32::<1>(dst1.cast(), dst) };
@@ -12528,6 +12550,7 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn store_2x4_neon(dst0: *mut u8, dst1: *mut u8, pixels: uint8x8_t) {
         let pixels = vreinterpret_u32_u8(pixels);
         unsafe { vst1_lane_u32::<0>(dst0.cast(), pixels) };
@@ -12538,6 +12561,7 @@ mod neon {
     /// routine. The original has only 4-, 8-, 16-, and 32-pixel two-row paths;
     /// it does not have a scalar tail.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12701,6 +12725,7 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12727,6 +12752,7 @@ mod neon {
     /// full vector loads but use their exact partial lane stores; they do not
     /// fall back to scalar pixels.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_v_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12741,6 +12767,8 @@ mod neon {
         let max = vdupq_n_u8(64);
 
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_2x3(dst0: *mut u8, dst1: *mut u8, pixels: uint8x8_t) {
             let words = unsafe { vreinterpret_u16_u8(pixels) };
             unsafe { vst1_lane_u16::<0>(dst0.cast(), words) };
@@ -12750,12 +12778,16 @@ mod neon {
         }
 
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_6(dst: *mut u8, pixels: uint8x8_t) {
             unsafe { vst1_lane_u32::<0>(dst.cast(), vreinterpret_u32_u8(pixels)) };
             unsafe { vst1_lane_u16::<2>(dst.add(4).cast(), vreinterpret_u16_u8(pixels)) };
         }
 
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_12(dst: *mut u8, pixels: uint8x16_t) {
             unsafe { vst1_u8(dst, vget_low_u8(pixels)) };
             unsafe {
@@ -12767,6 +12799,8 @@ mod neon {
         }
 
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_24(dst: *mut u8, lo: uint8x16_t, hi: uint8x16_t) {
             unsafe { vst1q_u8(dst, lo) };
             unsafe { vst1_u8(dst.add(16), vget_low_u8(hi)) };
@@ -12856,6 +12890,7 @@ mod neon {
     ///
     /// Has the same contract as the `blend_v` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_v_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12878,6 +12913,7 @@ mod neon {
     /// 16-, and 32-byte width schedules. The 32-byte body is repeated for the
     /// 32/64/128 entry points exactly as in the assembly jump table.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_h_8bpc_neon_inner(
         dst: *mut u8,
         dst_stride: isize,
@@ -12972,6 +13008,7 @@ mod neon {
     ///
     /// Has the same contract as the `blend_h` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_h_8bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -12999,6 +13036,7 @@ mod neon {
     /// `sub; sabd; uqsub; ushr; shl; sqdmulh; add; sqrshrun`.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn w_mask_pixels_sabd_neon(a: int16x8_t, b: int16x8_t) -> (uint8x8_t, uint16x8_t) {
         let difference = vsubq_s16(b, a);
         let absolute = vreinterpretq_u16_s16(vabdq_s16(a, b));
@@ -13011,6 +13049,7 @@ mod neon {
     /// `sub; abs; uqsub; ushr; shl; sqdmulh; add; sqrshrun`.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn w_mask_pixels_abs_neon(a: int16x8_t, b: int16x8_t) -> (uint8x8_t, uint16x8_t) {
         let difference = vsubq_s16(b, a);
         let absolute = vreinterpretq_u16_s16(vabsq_s16(difference));
@@ -13022,6 +13061,7 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn w_mask_store_444(mask: *mut u8, first: uint16x8_t, second: uint16x8_t) {
         let weights = vcombine_u8(vmovn_u16(first), vmovn_u16(second));
         unsafe { vst1q_u8(mask, vsubq_u8(vdupq_n_u8(64), weights)) };
@@ -13029,6 +13069,7 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "aarch64")]
     unsafe fn w_mask_store_422(mask: *mut u8, first: uint16x8_t, second: uint16x8_t, sign: u8) {
         let sums = vmovn_u16(vpaddq_u16(first, second));
         unsafe { vst1_u8(mask, vhsub_u8(vdup_n_u8(129 - sign), sums)) };
@@ -13036,6 +13077,18 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "arm")]
+    #[target_feature(enable = "v7")]
+    unsafe fn w_mask_store_422(mask: *mut u8, first: uint16x8_t, second: uint16x8_t, sign: u8) {
+        let first = vpadd_u16(vget_low_u16(first), vget_high_u16(first));
+        let second = vpadd_u16(vget_low_u16(second), vget_high_u16(second));
+        let sums = vmovn_u16(vcombine_u16(first, second));
+        unsafe { vst1_u8(mask, vhsub_u8(vdup_n_u8(129 - sign), sums)) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "aarch64")]
     unsafe fn w_mask_store_420_4rows(
         mask: *mut u8,
         first: uint16x8_t,
@@ -13055,6 +13108,30 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "arm")]
+    #[target_feature(enable = "v7")]
+    unsafe fn w_mask_store_420_4rows(
+        mask: *mut u8,
+        first: uint16x8_t,
+        second: uint16x8_t,
+        sign: u8,
+    ) {
+        let vertical = vcombine_u16(
+            vadd_u16(vget_low_u16(first), vget_high_u16(first)),
+            vadd_u16(vget_low_u16(second), vget_high_u16(second)),
+        );
+        let pairs = vpadd_u16(vget_low_u16(vertical), vget_high_u16(vertical));
+        let sums = vsubq_u16(
+            vdupq_n_u16(256 - u16::from(sign)),
+            vcombine_u16(pairs, pairs),
+        );
+        let output = vrshrn_n_u16::<2>(sums);
+        unsafe { vst1_lane_u32::<0>(mask.cast(), vreinterpret_u32_u8(output)) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "aarch64")]
     unsafe fn w_mask_store_420_2rows(mask: *mut u8, first: uint16x8_t, second: uint16x8_t, sign: u8) {
         let vertical = vaddq_u16(first, second);
         let sums = vsubq_u16(vdupq_n_u16(256 - u16::from(sign)), vpaddq_u16(vertical, vertical));
@@ -13064,6 +13141,22 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "arm")]
+    #[target_feature(enable = "v7")]
+    unsafe fn w_mask_store_420_2rows(mask: *mut u8, first: uint16x8_t, second: uint16x8_t, sign: u8) {
+        let vertical = vaddq_u16(first, second);
+        let pairs = vpadd_u16(vget_low_u16(vertical), vget_high_u16(vertical));
+        let sums = vsubq_u16(
+            vdupq_n_u16(256 - u16::from(sign)),
+            vcombine_u16(pairs, pairs),
+        );
+        let output = vrshrn_n_u16::<2>(sums);
+        unsafe { vst1_lane_u32::<0>(mask.cast(), vreinterpret_u32_u8(output)) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "aarch64")]
     unsafe fn w_mask_store_420_16px(
         mask: *mut u8,
         row0_lo: uint16x8_t,
@@ -13080,6 +13173,27 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg(target_arch = "arm")]
+    #[target_feature(enable = "v7")]
+    unsafe fn w_mask_store_420_16px(
+        mask: *mut u8,
+        row0_lo: uint16x8_t,
+        row0_hi: uint16x8_t,
+        row1_lo: uint16x8_t,
+        row1_hi: uint16x8_t,
+        sign: u8,
+    ) {
+        let vertical_lo = vaddq_u16(row0_lo, row1_lo);
+        let vertical_hi = vaddq_u16(row0_hi, row1_hi);
+        let lo = vpadd_u16(vget_low_u16(vertical_lo), vget_high_u16(vertical_lo));
+        let hi = vpadd_u16(vget_low_u16(vertical_hi), vget_high_u16(vertical_hi));
+        let sums = vsubq_u16(vdupq_n_u16(256 - u16::from(sign)), vcombine_u16(lo, hi));
+        unsafe { vst1_u8(mask, vrshrn_n_u16::<2>(sums)) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn w_mask_store_2x4(dst0: *mut u8, dst1: *mut u8, pixels: uint8x8_t) {
         let pixels = vreinterpret_u32_u8(pixels);
         unsafe { vst1_lane_u32::<0>(dst0.cast(), pixels) };
@@ -13090,6 +13204,7 @@ mod neon {
     /// entries. As in the assembly, block dimensions select a fixed vector
     /// schedule; there is no scalar tail or lane extraction in the DSP path.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn w_mask_8bpc_neon_inner<const SS_HOR: bool, const SS_VER: bool>(
         dst: *mut u8,
         dst_stride: isize,
@@ -13231,6 +13346,7 @@ mod neon {
             /// Has the same contract as the corresponding `w_mask` DSP raw
             /// function pointer.
             #[target_feature(enable = "neon")]
+            #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
             pub(super) unsafe extern "C" fn $name(
                 dst: *mut DynPixel,
                 dst_stride: isize,
@@ -13269,6 +13385,7 @@ mod neon {
     /// saturating subtraction, and signed variable shift sequence.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn avg_16bpc_8px_neon(
         tmp1: *const i16,
         tmp2: *const i16,
@@ -13282,6 +13399,7 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn avg_16bpc_16px_neon(
         tmp1: *const i16,
         tmp2: *const i16,
@@ -13301,6 +13419,7 @@ mod neon {
     /// `dst` must address `h` rows of `w` writable u16 pixels at the given
     /// byte stride, and both temporary buffers must contain `w * h` entries.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn avg_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -13440,6 +13559,7 @@ mod neon {
     /// Has the same contract as the `avg` DSP raw function pointer at 16-bit
     /// pixel depth.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn avg_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -13535,6 +13655,7 @@ mod neon {
     /// `dst` must address `h` rows of `w` writable u16 pixels at the given
     /// byte stride, and both temporary buffers must contain `w * h` entries.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn w_avg_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -13687,6 +13808,7 @@ mod neon {
     /// Has the same contract as the `w_avg` DSP raw function pointer at
     /// 16-bit pixel depth.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn w_avg_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -13796,6 +13918,7 @@ mod neon {
     /// `dst` must address `h` rows of `w` writable u16 pixels at the given
     /// byte stride; source buffers and `mask` must contain `w * h` entries.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn mask_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -13958,6 +14081,7 @@ mod neon {
     /// Has the same contract as the `mask` DSP raw function pointer at 16-bit
     /// pixel depth.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn mask_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -14033,6 +14157,7 @@ mod neon {
     /// buffers must contain `w * h` entries, and `mask` must have the shape
     /// specified by `SS_HOR` and `SS_VER`.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn w_mask_16bpc_neon_inner<const SS_HOR: bool, const SS_VER: bool>(
         dst: *mut u16,
         dst_stride: isize,
@@ -14161,6 +14286,7 @@ mod neon {
             /// Has the same contract as the corresponding `w_mask` DSP raw
             /// function pointer at 16-bit pixel depth.
             #[target_feature(enable = "neon")]
+            #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
             pub(super) unsafe extern "C" fn $name(
                 dst: *mut DynPixel,
                 dst_stride: isize,
@@ -14201,6 +14327,7 @@ mod neon {
     /// arithmetic. `mask` is retained as bytes until the signed widening step.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn blend_16bpc_8px_neon(
         dst: uint16x8_t,
         tmp: uint16x8_t,
@@ -14216,6 +14343,7 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn blend_16bpc_4px_neon(
         dst: uint16x4_t,
         tmp: uint16x4_t,
@@ -14232,6 +14360,7 @@ mod neon {
     /// Exact 4/8/16/32-width schedule of `blend_16bpc_neon`; all pixels are
     /// processed in the same vector groups as the assembly jump table.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -14321,6 +14450,7 @@ mod neon {
     ///
     /// Has the same contract as the `blend` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -14346,6 +14476,7 @@ mod neon {
     ///
     /// Has the vertical-OBMC `blend_v` memory contract at 16-bit pixel depth.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_v_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -14363,6 +14494,8 @@ mod neon {
             };
         }
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_2x3(dst0: *mut u16, dst1: *mut u16, pixels: uint16x8_t) {
             let lo = unsafe { vget_low_u16(pixels) };
             let hi = unsafe { vget_high_u16(pixels) };
@@ -14372,6 +14505,8 @@ mod neon {
             unsafe { vst1_lane_u16::<2>(dst1.add(2), hi) };
         }
         #[inline]
+        #[target_feature(enable = "neon")]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
         unsafe fn store_6(dst: *mut u16, pixels: uint16x8_t) {
             unsafe { vst1_u16(dst, vget_low_u16(pixels)) };
             unsafe { vst1_lane_u32::<0>(dst.add(4).cast(), vreinterpret_u32_u16(vget_high_u16(pixels))) };
@@ -14464,6 +14599,7 @@ mod neon {
     ///
     /// Has the same contract as the `blend_v` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_v_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -14484,6 +14620,7 @@ mod neon {
     ///
     /// Has the horizontal-OBMC `blend_h` memory contract at 16-bit pixel depth.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn blend_h_16bpc_neon_inner(
         dst: *mut u16,
         dst_stride: isize,
@@ -14582,6 +14719,7 @@ mod neon {
     ///
     /// Has the same contract as the `blend_h` DSP raw function pointer.
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn blend_h_16bpc_neon(
         dst: *mut DynPixel,
         dst_stride: isize,
@@ -14602,6 +14740,7 @@ mod neon {
     /// AArch64 edge-emulation center and row-replication loops.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn copy_32_bytes_neon(dst: *mut u8, src: *const u8) {
         let lo = unsafe { vld1q_u8(src) };
         let hi = unsafe { vld1q_u8(src.add(16)) };
@@ -14614,6 +14753,7 @@ mod neon {
     /// loaded vector live for each of the loop's stores, as the assembly does.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn load_repeated_16_bytes_neon(src: *const u8) -> uint8x16_t {
         unsafe { vld1q_dup_u8(src) }
     }
@@ -14624,6 +14764,7 @@ mod neon {
     /// function pointer.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn emu_edge_8bpc_neon_inner(
         bw: usize,
         bh: usize,
@@ -14704,6 +14845,7 @@ mod neon {
     /// Has the same contract as the `emu_edge` DSP raw function pointer.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn emu_edge_8bpc_neon(
         bw: isize,
         bh: isize,
@@ -14739,6 +14881,7 @@ mod neon {
     /// used by the 16-bit edge-emulation center and row-replication loops.
     #[inline]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn copy_32_u16_neon(dst: *mut u16, src: *const u16) {
         let q0 = unsafe { vld1q_u16(src) };
         let q1 = unsafe { vld1q_u16(src.add(8)) };
@@ -14768,6 +14911,7 @@ mod neon {
     /// function pointer.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe fn emu_edge_16bpc_neon_inner(
         bw: usize,
         bh: usize,
@@ -14870,6 +15014,7 @@ mod neon {
     /// Has the same contract as the `emu_edge` DSP raw function pointer.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     pub(super) unsafe extern "C" fn emu_edge_16bpc_neon(
         bw: isize,
         bh: isize,
@@ -17279,28 +17424,8 @@ impl Rav1dMCDSPContext {
             Bilinear => bd_fn!(mct::decl_fn, BD, prep_bilin, neon),
         });
 
-        #[cfg(target_arch = "arm")]
-        {
-            self.avg = bd_fn!(avg::decl_fn, BD, avg, neon);
-            self.w_avg = bd_fn!(w_avg::decl_fn, BD, w_avg, neon);
-            self.mask = bd_fn!(mask::decl_fn, BD, mask, neon);
-            self.blend = bd_fn!(blend::decl_fn, BD, blend, neon);
-            self.blend_h = bd_fn!(blend_dir::decl_fn, BD, blend_h, neon);
-            self.blend_v = bd_fn!(blend_dir::decl_fn, BD, blend_v, neon);
-
-            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
-                I420 => bd_fn!(w_mask::decl_fn, BD, w_mask_420, neon),
-                I422 => bd_fn!(w_mask::decl_fn, BD, w_mask_422, neon),
-                I444 => bd_fn!(w_mask::decl_fn, BD, w_mask_444, neon),
-            });
-        }
-
         self.warp8x8 = bd_fn!(warp8x8::decl_fn, BD, warp_affine_8x8, neon);
         self.warp8x8t = bd_fn!(warp8x8t::decl_fn, BD, warp_affine_8x8t, neon);
-        #[cfg(target_arch = "arm")]
-        {
-            self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, neon);
-        }
 
         #[cfg(all(target_arch = "aarch64", feature = "asm_arm64_dotprod"))]
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::DOTPROD) {
@@ -17389,9 +17514,12 @@ impl Rav1dMCDSPContext {
         self
     }
 
-    #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
     #[inline(always)]
-    const fn init_rust_simd_aarch64<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
             self.avg = avg::Fn::new(neon::avg_8bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_8bpc_neon);
@@ -17779,18 +17907,25 @@ impl Rav1dMCDSPContext {
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 let context = self.init_arm::<BD>(flags);
-                #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
+                #[cfg(all(
+                    feature = "rust_simd",
+                    any(target_arch = "arm", target_arch = "aarch64")
+                ))]
                 {
-                    return context.init_rust_simd_aarch64::<BD>(flags);
+                    return context.init_rust_simd_arm::<BD>(flags);
                 }
-                #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on AArch64.
+                #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on ARM.
                 return context;
             }
         }
 
-        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "aarch64"))]
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
         {
-            return self.init_rust_simd_aarch64::<BD>(flags);
+            return self.init_rust_simd_arm::<BD>(flags);
         }
 
         #[cfg(all(
