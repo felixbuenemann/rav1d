@@ -2791,21 +2791,23 @@ mod sse2 {
 mod neon_intrinsics {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
-        int16x4_t, int16x8_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16, vaddq_s16,
-        vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16,
-        vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8, vld1_u16, vld1_u8, vld1q_u16,
-        vld1q_u8, vmovl_u8, vorrq_u16, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
-        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16,
-        vst1q_u8, vsubq_s16,
+        int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
+        vaddq_s16, vaddq_s32, vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16,
+        vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8,
+        vld1_u16, vld1_u8, vld1q_u16, vld1q_u8, vmovl_s16, vmovl_u8, vmulq_n_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
+        vsubq_s16,
     };
     #[cfg(target_arch = "arm")]
     use std::arch::arm::{
-        int16x4_t, int16x8_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16, vaddq_s16,
-        vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16, vdup_n_u8, vdupq_n_s16,
-        vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8, vld1_u16, vld1_u8, vld1q_u16,
-        vld1q_u8, vmovl_u8, vorrq_u16, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16,
-        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16,
-        vst1q_u8, vsubq_s16,
+        int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x8_t, vabsq_s16,
+        vaddq_s16, vaddq_s32, vbslq_s16, vcgtq_s16, vcombine_s16, vdup_n_s16, vdup_n_u16,
+        vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vdupq_n_u8, vget_low_s16, vld1_lane_u8,
+        vld1_u16, vld1_u8, vld1q_u16, vld1q_u8, vmovl_s16, vmovl_u8, vmulq_n_s32, vorrq_u16,
+        vqmovn_s32, vqmovun_s16, vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vshrq_n_s32, vst1_lane_u8, vst1_u16, vst1_u8, vst1q_u16, vst1q_u8,
+        vsubq_s16,
     };
 
     use super::*;
@@ -3003,6 +3005,146 @@ mod neon_intrinsics {
 
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn load4_pixels_i16<BD: BitDepth>(src: *const BD::Pixel) -> int16x4_t {
+        if matches!(BD::BPC, BPC::BPC8) {
+            vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(unsafe {
+                load4_u8(src.cast())
+            })))
+        } else {
+            vreinterpret_s16_u16(unsafe { vld1_u16(src.cast()) })
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn store4_pixels_i16<BD: BitDepth>(dst: *mut BD::Pixel, values: int16x4_t) {
+        if matches!(BD::BPC, BPC::BPC8) {
+            let values = vqmovun_s16(vcombine_s16(values, vdup_n_s16(0)));
+            unsafe { store4_u8(dst.cast(), values) };
+        } else {
+            unsafe { vst1_u16(dst.cast(), vreinterpret_u16_s16(values)) };
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn smooth_v4_neon(top: int16x4_t, bottom: i16, weight: i16) -> int16x4_t {
+        let top: int32x4_t = vmovl_s16(top);
+        let values = vaddq_s32(
+            vmulq_n_s32(top, i32::from(weight)),
+            vdupq_n_s32(i32::from(bottom) * (256 - i32::from(weight)) + 128),
+        );
+        vqmovn_s32(vshrq_n_s32::<8>(values))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn smooth_h4_neon(left: i16, right: i16, weights: int16x4_t) -> int16x4_t {
+        let weights: int32x4_t = vmovl_s16(weights);
+        let values = vaddq_s32(
+            vmulq_n_s32(weights, i32::from(left - right)),
+            vdupq_n_s32(i32::from(right) * 256 + 128),
+        );
+        vqmovn_s32(vshrq_n_s32::<8>(values))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn smooth4_neon(
+        top: int16x4_t,
+        bottom: i16,
+        left: i16,
+        right: i16,
+        weight_ver: i16,
+        weights_hor: int16x4_t,
+    ) -> int16x4_t {
+        let top = vmulq_n_s32(vmovl_s16(top), i32::from(weight_ver));
+        let left = vmulq_n_s32(vmovl_s16(weights_hor), i32::from(left - right));
+        let values = vaddq_s32(
+            vaddq_s32(top, left),
+            vdupq_n_s32(
+                i32::from(bottom) * (256 - i32::from(weight_ver)) + i32::from(right) * 256 + 256,
+            ),
+        );
+        vqmovn_s32(vshrq_n_s32::<9>(values))
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_smooth_v_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        tl: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let weights = &dav1d_sm_weights.0[height..][..height];
+        let bottom = tl[off - height].as_::<c_int>() as i16;
+        for y in 0..height {
+            let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+            for x in (0..width).step_by(4) {
+                let top = unsafe { load4_pixels_i16::<BD>(tl[off + 1 + x..].as_ptr()) };
+                let values = unsafe { smooth_v4_neon(top, bottom, weights[y] as i16) };
+                unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_smooth_h_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        tl: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let weights = &dav1d_sm_weights.0[width..][..width];
+        let right = tl[off + width].as_::<c_int>() as i16;
+        for y in 0..height {
+            let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+            let left = tl[off - 1 - y].as_::<c_int>() as i16;
+            for x in (0..width).step_by(4) {
+                let weights = vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(unsafe {
+                    load4_u8(weights[x..].as_ptr())
+                })));
+                let values = unsafe { smooth_h4_neon(left, right, weights) };
+                unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_smooth_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        tl: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        off: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let weights_hor = &dav1d_sm_weights.0[width..][..width];
+        let weights_ver = &dav1d_sm_weights.0[height..][..height];
+        let right = tl[off + width].as_::<c_int>() as i16;
+        let bottom = tl[off - height].as_::<c_int>() as i16;
+        for y in 0..height {
+            let row = (dst + (y as isize * dst.pixel_stride::<BD>())).as_mut_ptr::<BD>();
+            let left = tl[off - 1 - y].as_::<c_int>() as i16;
+            for x in (0..width).step_by(4) {
+                let top = unsafe { load4_pixels_i16::<BD>(tl[off + 1 + x..].as_ptr()) };
+                let weights = vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(unsafe {
+                    load4_u8(weights_hor[x..].as_ptr())
+                })));
+                let values = unsafe {
+                    smooth4_neon(top, bottom, left, right, weights_ver[y] as i16, weights)
+                };
+                unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn ipred_paeth_neon<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         topleft: &[BD::Pixel; SCRATCH_EDGE_LEN],
@@ -3181,6 +3323,35 @@ mod neon_intrinsics {
             ipred_paeth_neon::<BD>(dst, topleft, topleft_off, width as usize, height as usize)
         };
     }
+
+    macro_rules! smooth_erased {
+        ($name:ident, $function:ident) => {
+            #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+            #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+            pub(super) unsafe extern "C" fn $name<BD: BitDepth>(
+                _dst_ptr: *mut DynPixel,
+                _stride: ptrdiff_t,
+                topleft: *const DynPixel,
+                width: c_int,
+                height: c_int,
+                _a: c_int,
+                _max_width: c_int,
+                _max_height: c_int,
+                _bitdepth_max: c_int,
+                topleft_off: usize,
+                dst: FFISafeRav1dPictureDataComponentOffset,
+            ) {
+                let dst = unsafe { FFISafe::from_with_offset(dst) };
+                let topleft = unsafe { reconstruct_topleft::<BD>(topleft, topleft_off) };
+                unsafe {
+                    $function::<BD>(dst, topleft, topleft_off, width as usize, height as usize)
+                };
+            }
+        };
+    }
+    smooth_erased!(ipred_smooth_v_neon_erased, ipred_smooth_v_neon);
+    smooth_erased!(ipred_smooth_h_neon_erased, ipred_smooth_h_neon);
+    smooth_erased!(ipred_smooth_neon_erased, ipred_smooth_neon);
 
     #[cfg(test)]
     mod tests {
@@ -3394,6 +3565,30 @@ mod neon_intrinsics {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn smooth_neon_matches_scalar_formula() {
+            let top = [17u16, 301, 777, 1023];
+            let weights = [0u8, 64, 127, 255];
+            let (bottom, left, right, vertical_weight) = (931i16, 511i16, 777i16, 93i16);
+            let mut got = [0u16; 4];
+            unsafe {
+                let top = vreinterpret_s16_u16(vld1_u16(top.as_ptr()));
+                let weights =
+                    vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(load4_u8(weights.as_ptr()))));
+                let values = smooth4_neon(top, bottom, left, right, vertical_weight, weights);
+                vst1_u16(got.as_mut_ptr(), vreinterpret_u16_s16(values));
+            }
+            let expected = core::array::from_fn(|i| {
+                ((i32::from(top[i]) * i32::from(vertical_weight)
+                    + i32::from(bottom) * (256 - i32::from(vertical_weight))
+                    + i32::from(left) * i32::from(weights[i])
+                    + i32::from(right) * (256 - i32::from(weights[i]))
+                    + 256)
+                    >> 9) as u16
+            });
+            assert_eq!(got, expected);
         }
     }
 }
@@ -5087,6 +5282,12 @@ impl Rav1dIntraPredDSPContext {
                 angular_ipred::Fn::new(neon_intrinsics::ipred_v_neon_erased::<BD>);
             self.intra_pred[PAETH_PRED as usize] =
                 angular_ipred::Fn::new(neon_intrinsics::ipred_paeth_neon_erased::<BD>);
+            self.intra_pred[SMOOTH_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_smooth_neon_erased::<BD>);
+            self.intra_pred[SMOOTH_H_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_smooth_h_neon_erased::<BD>);
+            self.intra_pred[SMOOTH_V_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_smooth_v_neon_erased::<BD>);
         }
         self
     }
