@@ -771,6 +771,74 @@ mod neon_intrinsics {
 
     #[target_feature(enable = "neon")]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn apply_uv_4<BD: BitDepth>(
+        src: [i32; 4],
+        luma0: [i32; 4],
+        luma1: [i32; 4],
+        scaling: &BD::Scaling,
+        grain: [i32; 4],
+        data: &Rav1dFilmGrainData,
+        uv: usize,
+        is_sx: bool,
+        bitdepth_min_8: u8,
+        min_value: i32,
+        max_value: i32,
+        bitdepth_max: i32,
+    ) -> [i32; 4] {
+        let src = unsafe { vld1q_s32(src.as_ptr()) };
+        let luma0 = unsafe { vld1q_s32(luma0.as_ptr()) };
+        let luma1 = unsafe { vld1q_s32(luma1.as_ptr()) };
+        let avg = if is_sx {
+            vshlq_s32(
+                vaddq_s32(vaddq_s32(luma0, luma1), vdupq_n_s32(1)),
+                vdupq_n_s32(-1),
+            )
+        } else {
+            luma0
+        };
+        let value = if data.chroma_scaling_from_luma {
+            avg
+        } else {
+            let combined = vaddq_s32(
+                vmulq_s32(avg, vdupq_n_s32(data.uv_luma_mult[uv] as i32)),
+                vmulq_s32(src, vdupq_n_s32(data.uv_mult[uv] as i32)),
+            );
+            vminq_s32(
+                vmaxq_s32(
+                    vaddq_s32(
+                        vshlq_s32(combined, vdupq_n_s32(-6)),
+                        vdupq_n_s32((data.uv_offset[uv] as i32) << bitdepth_min_8),
+                    ),
+                    vdupq_n_s32(0),
+                ),
+                vdupq_n_s32(bitdepth_max),
+            )
+        };
+        let mut values = [0; 4];
+        unsafe { vst1q_s32(values.as_mut_ptr(), value) };
+        let scale: [i32; 4] =
+            core::array::from_fn(|i| scaling.as_ref()[values[i] as usize].as_::<i32>());
+        let scale = unsafe { vld1q_s32(scale.as_ptr()) };
+        let grain = unsafe { vld1q_s32(grain.as_ptr()) };
+        let rounding = if data.scaling_shift == 0 {
+            0
+        } else {
+            1 << (data.scaling_shift - 1)
+        };
+        let noise = vshlq_s32(
+            vaddq_s32(vmulq_s32(scale, grain), vdupq_n_s32(rounding)),
+            vdupq_n_s32(-(data.scaling_shift as i32)),
+        );
+        let output = vminq_s32(
+            vmaxq_s32(vaddq_s32(src, noise), vdupq_n_s32(min_value)),
+            vdupq_n_s32(max_value),
+        );
+        unsafe { vst1q_s32(values.as_mut_ptr(), output) };
+        values
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     unsafe fn blend_grain_4(
         old: [i32; 4],
         current: [i32; 4],
@@ -1025,6 +1093,279 @@ mod neon_intrinsics {
         }
     }
 
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn fguv_32x32xn<BD: BitDepth, const IS_SX: bool, const IS_SY: bool>(
+        dst_row: Rav1dPictureDataComponentOffset,
+        src_row: Rav1dPictureDataComponentOffset,
+        data: &Rav1dFilmGrainData,
+        pw: usize,
+        scaling: &BD::Scaling,
+        grain_lut: &GrainLut<BD::Entry>,
+        bh: usize,
+        row_num: usize,
+        luma_row: Rav1dPictureDataComponentOffset,
+        is_uv: bool,
+        is_id: bool,
+        bd: BD,
+    ) {
+        let [uv, sx, sy] = [is_uv, IS_SX, IS_SY].map(|it| it as usize);
+        let rows = 1 + (data.overlap_flag && row_num > 0) as usize;
+        let bitdepth_min_8 = bd.bitdepth() - 8;
+        let grain_ctr = 128 << bitdepth_min_8;
+        let grain_min = -grain_ctr;
+        let grain_max = grain_ctr - 1;
+        let (min_value, max_value) = if data.clip_to_restricted_range {
+            (
+                16 << bitdepth_min_8,
+                (if is_id { 235 } else { 240 }) << bitdepth_min_8,
+            )
+        } else {
+            (0, bd.bitdepth_max().as_::<c_int>())
+        };
+        let mut seed = row_seed(rows, row_num, data);
+        let mut offsets = [[0; 2]; 2];
+        for bx in (0..pw).step_by(FG_BLOCK_SIZE >> sx) {
+            let bw = cmp::min(FG_BLOCK_SIZE >> sx, pw - bx);
+            if data.overlap_flag && bx != 0 {
+                for i in 0..rows {
+                    offsets[1][i] = offsets[0][i];
+                }
+            }
+            for i in 0..rows {
+                offsets[0][i] = get_random_number(8, &mut seed[i]);
+            }
+            let ystart = if data.overlap_flag && row_num != 0 {
+                cmp::min(2 >> sy, bh)
+            } else {
+                0
+            };
+            let xstart = if data.overlap_flag && bx != 0 {
+                cmp::min(2 >> sx, bw)
+            } else {
+                0
+            };
+            let apply = |y: usize, x: usize, count: usize, grain: [i32; 4]| {
+                let src = &*((src_row + y as isize * src_row.pixel_stride::<BD>() + bx + x)
+                    .slice::<BD>(count));
+                let dst = &mut *((dst_row + y as isize * dst_row.pixel_stride::<BD>() + bx + x)
+                    .slice_mut::<BD>(count));
+                let luma = &*((luma_row
+                    + (y << sy) as isize * luma_row.pixel_stride::<BD>()
+                    + ((bx + x) << sx))
+                    .slice::<BD>(count << sx));
+                let src = core::array::from_fn(|i| if i < count { src[i].as_::<i32>() } else { 0 });
+                let luma0 = core::array::from_fn(|i| {
+                    if i < count {
+                        luma[i << sx].as_::<i32>()
+                    } else {
+                        0
+                    }
+                });
+                let luma1 = core::array::from_fn(|i| {
+                    if i < count && sx != 0 {
+                        luma[(i << sx) + 1].as_::<i32>()
+                    } else {
+                        0
+                    }
+                });
+                let values = unsafe {
+                    apply_uv_4::<BD>(
+                        src,
+                        luma0,
+                        luma1,
+                        scaling,
+                        grain,
+                        data,
+                        uv,
+                        IS_SX,
+                        bitdepth_min_8,
+                        min_value,
+                        max_value,
+                        bd.bitdepth_max().as_::<i32>(),
+                    )
+                };
+                for (dst, value) in dst.iter_mut().zip(values) {
+                    *dst = value.as_();
+                }
+            };
+            for y in ystart..bh {
+                for x in (xstart..bw).step_by(4) {
+                    let count = cmp::min(4, bw - x);
+                    let grain = core::array::from_fn(|i| {
+                        if i < count {
+                            sample_lut::<BD>(
+                                grain_lut,
+                                &offsets,
+                                IS_SX,
+                                IS_SY,
+                                false,
+                                false,
+                                x + i,
+                                y,
+                            )
+                        } else {
+                            0
+                        }
+                    });
+                    apply(y, x, count, grain);
+                }
+                if xstart != 0 {
+                    let current = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, false, false, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let old = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, true, false, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let old_weight = core::array::from_fn(|i| {
+                        if i < xstart {
+                            [[27, 17], [23, 22]][sx][i]
+                        } else {
+                            0
+                        }
+                    });
+                    let current_weight = core::array::from_fn(|i| {
+                        if i < xstart {
+                            [[17, 27], [22, 23]][sx][i]
+                        } else {
+                            0
+                        }
+                    });
+                    let grain = unsafe {
+                        blend_grain_4(
+                            old,
+                            current,
+                            old_weight,
+                            current_weight,
+                            grain_min,
+                            grain_max,
+                        )
+                    };
+                    apply(y, 0, xstart, grain);
+                }
+            }
+            for y in 0..ystart {
+                let old_weight = [[27, 17], [23, 22]][sy][y];
+                let current_weight = [[17, 27], [22, 23]][sy][y];
+                for x in (xstart..bw).step_by(4) {
+                    let count = cmp::min(4, bw - x);
+                    let current = core::array::from_fn(|i| {
+                        if i < count {
+                            sample_lut::<BD>(
+                                grain_lut,
+                                &offsets,
+                                IS_SX,
+                                IS_SY,
+                                false,
+                                false,
+                                x + i,
+                                y,
+                            )
+                        } else {
+                            0
+                        }
+                    });
+                    let old = core::array::from_fn(|i| {
+                        if i < count {
+                            sample_lut::<BD>(
+                                grain_lut,
+                                &offsets,
+                                IS_SX,
+                                IS_SY,
+                                false,
+                                true,
+                                x + i,
+                                y,
+                            )
+                        } else {
+                            0
+                        }
+                    });
+                    let grain = unsafe {
+                        blend_grain_4(
+                            old,
+                            current,
+                            [old_weight; 4],
+                            [current_weight; 4],
+                            grain_min,
+                            grain_max,
+                        )
+                    };
+                    apply(y, x, count, grain);
+                }
+                if xstart != 0 {
+                    let current = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, false, false, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let left = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, true, false, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let top = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, false, true, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let top_left = core::array::from_fn(|i| {
+                        if i < xstart {
+                            sample_lut::<BD>(grain_lut, &offsets, IS_SX, IS_SY, true, true, i, y)
+                        } else {
+                            0
+                        }
+                    });
+                    let x_old = core::array::from_fn(|i| {
+                        if i < xstart {
+                            [[27, 17], [23, 22]][sx][i]
+                        } else {
+                            0
+                        }
+                    });
+                    let x_current = core::array::from_fn(|i| {
+                        if i < xstart {
+                            [[17, 27], [22, 23]][sx][i]
+                        } else {
+                            0
+                        }
+                    });
+                    let top = unsafe {
+                        blend_grain_4(top_left, top, x_old, x_current, grain_min, grain_max)
+                    };
+                    let current = unsafe {
+                        blend_grain_4(left, current, x_old, x_current, grain_min, grain_max)
+                    };
+                    let grain = unsafe {
+                        blend_grain_4(
+                            top,
+                            current,
+                            [old_weight; 4],
+                            [current_weight; 4],
+                            grain_min,
+                            grain_max,
+                        )
+                    };
+                    apply(y, 0, xstart, grain);
+                }
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// Must be called by [`generate_grain_y::Fn::call`] after NEON detection.
@@ -1109,6 +1450,59 @@ mod neon_intrinsics {
                 BD::from_c(bitdepth_max),
             )
         };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`fguv_32x32xn::Fn::call`] after NEON detection.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn fguv_32x32xn_erased<
+        BD: BitDepth,
+        const NM: usize,
+        const IS_SX: bool,
+        const IS_SY: bool,
+    >(
+        _dst_row_ptr: *mut DynPixel,
+        _src_row_ptr: *const DynPixel,
+        _stride: ptrdiff_t,
+        data: &Dav1dFilmGrainData,
+        pw: usize,
+        scaling: *const DynScaling,
+        grain_lut: *const GrainLut<DynEntry>,
+        bh: c_int,
+        row_num: c_int,
+        _luma_row_ptr: *const DynPixel,
+        _luma_stride: ptrdiff_t,
+        uv: c_int,
+        is_id: c_int,
+        bitdepth_max: c_int,
+        dst_row: FFISafeRav1dPictureDataComponentOffset,
+        src_row: FFISafeRav1dPictureDataComponentOffset,
+        luma_row: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let [dst_row, src_row, luma_row] =
+            [dst_row, src_row, luma_row].map(|row| unsafe { FFISafe::from_with_offset(row) });
+        let data = &data.clone().into();
+        let scaling = unsafe { &*scaling.cast() };
+        let grain_lut = unsafe { &*grain_lut.cast() };
+        unsafe {
+            fguv_32x32xn::<BD, IS_SX, IS_SY>(
+                dst_row,
+                src_row,
+                data,
+                pw,
+                scaling,
+                grain_lut,
+                bh as usize,
+                row_num as usize,
+                luma_row,
+                uv != 0,
+                is_id != 0,
+                BD::from_c(bitdepth_max),
+            )
+        };
+        let _ = NM;
     }
 }
 
@@ -2904,6 +3298,11 @@ impl Rav1dFilmGrainDSPContext {
                 I444 => generate_grain_uv::Fn::new(neon_intrinsics::generate_grain_uv_erased::<BD, 444, false, false>),
             });
             self.fgy_32x32xn = fgy_32x32xn::Fn::new(neon_intrinsics::fgy_32x32xn_erased::<BD>);
+            self.fguv_32x32xn = enum_map!(Rav1dPixelLayoutSubSampled => fguv_32x32xn::Fn; match key {
+                I420 => fguv_32x32xn::Fn::new(neon_intrinsics::fguv_32x32xn_erased::<BD, 420, true, true>),
+                I422 => fguv_32x32xn::Fn::new(neon_intrinsics::fguv_32x32xn_erased::<BD, 422, true, false>),
+                I444 => fguv_32x32xn::Fn::new(neon_intrinsics::fguv_32x32xn_erased::<BD, 444, false, false>),
+            });
         }
         self
     }
@@ -3078,6 +3477,73 @@ mod neon_tests {
             )
         };
         assert_eq!(neon.0, scalar.0);
+    }
+
+    #[test]
+    fn fguv_32x32xn_neon_matches_scalar_for_all_layouts() {
+        #[repr(align(64))]
+        struct Aligned([u8; 64 * 4]);
+        fn check<const SX: bool, const SY: bool>(pw: usize, bh: usize) {
+            let mut src = Aligned(core::array::from_fn(|i| (i * 29 % 256) as u8));
+            let mut luma = Aligned(core::array::from_fn(|i| (i * 17 % 256) as u8));
+            let mut scalar = Aligned([0; 64 * 4]);
+            let mut neon = Aligned([0; 64 * 4]);
+            let src_pic = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut src.0, 64);
+            let luma_pic = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut luma.0, 64);
+            let scalar_pic = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar.0, 64);
+            let neon_pic = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon.0, 64);
+            let data = Rav1dFilmGrainData {
+                seed: 0x2345,
+                scaling_shift: 8,
+                overlap_flag: true,
+                chroma_scaling_from_luma: false,
+                uv_mult: [19, -13],
+                uv_luma_mult: [37, 29],
+                uv_offset: [7, -5],
+                ..Default::default()
+            };
+            let scaling: [u8; 256] = core::array::from_fn(|i| (i % 97) as u8 + 1);
+            let lut: GrainLut<i8> = core::array::from_fn(|y| {
+                core::array::from_fn(|x| ((x as i32 * 13 + y as i32 * 5) % 255 - 127) as i8)
+            });
+            let bd = BitDepth8::new(());
+            fguv_32x32xn_rust(
+                scalar_pic.with_offset::<BitDepth8>(),
+                src_pic.with_offset::<BitDepth8>(),
+                &data,
+                pw,
+                &scaling,
+                &lut,
+                bh,
+                1,
+                luma_pic.with_offset::<BitDepth8>(),
+                true,
+                false,
+                SX,
+                SY,
+                bd,
+            );
+            unsafe {
+                neon_intrinsics::fguv_32x32xn::<BitDepth8, SX, SY>(
+                    neon_pic.with_offset::<BitDepth8>(),
+                    src_pic.with_offset::<BitDepth8>(),
+                    &data,
+                    pw,
+                    &scaling,
+                    &lut,
+                    bh,
+                    1,
+                    luma_pic.with_offset::<BitDepth8>(),
+                    true,
+                    false,
+                    bd,
+                )
+            };
+            assert_eq!(neon.0, scalar.0, "sx={SX}, sy={SY}");
+        }
+        check::<true, true>(32, 2);
+        check::<true, false>(32, 4);
+        check::<false, false>(64, 4);
     }
 }
 
