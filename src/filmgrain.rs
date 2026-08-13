@@ -513,6 +513,279 @@ fn sample_lut<BD: BitDepth>(
 
 #[cfg(all(
     feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+mod neon_intrinsics {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64 as neon_arch;
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm as neon_arch;
+
+    use neon_arch::{
+        vaddq_s32, vdup_n_s16, vdupq_n_s32, vgetq_lane_s32, vld1_s16, vmaxq_s32, vminq_s32,
+        vmull_s16, vqrdmulh_s16, vshlq_s32, vst1_s16, vst1q_s32,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn ar_dot_product(values: &[i16; 28], coefficients: &[i16; 28], len: usize) -> i32 {
+        let mut sum = vdupq_n_s32(0);
+        for offset in (0..len).step_by(4) {
+            let values: [i16; 4] = core::array::from_fn(|i| {
+                if offset + i < len {
+                    values[offset + i]
+                } else {
+                    0
+                }
+            });
+            let coefficients: [i16; 4] = core::array::from_fn(|i| {
+                if offset + i < len {
+                    coefficients[offset + i]
+                } else {
+                    0
+                }
+            });
+            sum = vaddq_s32(
+                sum,
+                vmull_s16(unsafe { vld1_s16(values.as_ptr()) }, unsafe {
+                    vld1_s16(coefficients.as_ptr())
+                }),
+            );
+        }
+        let mut lanes = [0; 4];
+        unsafe { vst1q_s32(lanes.as_mut_ptr(), sum) };
+        lanes.into_iter().sum()
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn scale_gaussian(gaussian: [i16; 4], shift: u8) -> [i16; 4] {
+        if shift == 0 {
+            return gaussian;
+        }
+        let scaled = vqrdmulh_s16(
+            unsafe { vld1_s16(gaussian.as_ptr()) },
+            vdup_n_s16(1i16 << (15 - shift)),
+        );
+        let mut output = [0; 4];
+        unsafe { vst1_s16(output.as_mut_ptr(), scaled) };
+        output
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn ar_output(sum: i32, current: i32, shift: u8, grain_min: i32, grain_max: i32) -> i32 {
+        let rounding = 1 << (shift - 1);
+        let shift = vdupq_n_s32(-(shift as i32));
+        let rounded = vshlq_s32(vaddq_s32(vdupq_n_s32(sum), vdupq_n_s32(rounding)), shift);
+        let output = vminq_s32(
+            vmaxq_s32(
+                vaddq_s32(vdupq_n_s32(current), rounded),
+                vdupq_n_s32(grain_min),
+            ),
+            vdupq_n_s32(grain_max),
+        );
+        vgetq_lane_s32::<0>(output)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn generate_grain_y<BD: BitDepth>(
+        buf: &mut GrainLut<BD::Entry>,
+        data: &Rav1dFilmGrainData,
+        bd: BD,
+    ) {
+        let bitdepth_min_8 = bd.bitdepth() - 8;
+        let mut seed = data.seed;
+        let shift = 4 - bitdepth_min_8 + data.grain_scale_shift;
+        let grain_ctr = 128 << bitdepth_min_8;
+        let grain_min = -grain_ctr;
+        let grain_max = grain_ctr - 1;
+        for row in &mut buf[..GRAIN_HEIGHT] {
+            for x in (0..GRAIN_WIDTH).step_by(4) {
+                let gaussian = core::array::from_fn(|i| {
+                    if x + i < GRAIN_WIDTH {
+                        dav1d_gaussian_sequence[get_random_number(11, &mut seed) as usize]
+                    } else {
+                        0
+                    }
+                });
+                let scaled = scale_gaussian(gaussian, shift);
+                for i in 0..cmp::min(4, GRAIN_WIDTH - x) {
+                    row[x + i] = scaled[i].as_();
+                }
+            }
+        }
+        let ar_lag = data.ar_coeff_lag as usize & 3;
+        for y in 0..GRAIN_HEIGHT - AR_PAD {
+            for x in 0..GRAIN_WIDTH - 2 * AR_PAD {
+                let mut values = [0i16; 28];
+                let mut coefficients = [0i16; 28];
+                let mut len = 0;
+                for (dy, row) in buf[y..][AR_PAD - ar_lag..=AR_PAD].iter().enumerate() {
+                    for (dx, &value) in row[x..][AR_PAD - ar_lag..=AR_PAD + ar_lag]
+                        .iter()
+                        .enumerate()
+                    {
+                        if dx == ar_lag && dy == ar_lag {
+                            break;
+                        }
+                        values[len] = value.as_::<i32>() as i16;
+                        coefficients[len] = data.ar_coeffs_y[len] as i16;
+                        len += 1;
+                    }
+                }
+                let sum = unsafe { ar_dot_product(&values, &coefficients, len) };
+                buf[y + AR_PAD][x + AR_PAD] = ar_output(
+                    sum,
+                    buf[y + AR_PAD][x + AR_PAD].as_(),
+                    data.ar_coeff_shift,
+                    grain_min,
+                    grain_max,
+                )
+                .as_();
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn generate_grain_uv<BD: BitDepth, const IS_SX: bool, const IS_SY: bool>(
+        buf: &mut GrainLut<BD::Entry>,
+        buf_y: &GrainLut<BD::Entry>,
+        data: &Rav1dFilmGrainData,
+        is_uv: bool,
+        bd: BD,
+    ) {
+        let [sx, sy] = [IS_SX, IS_SY].map(|it| it as usize);
+        let (height, width) = if IS_SY {
+            (
+                SUB_GRAIN_HEIGHT,
+                if IS_SX { SUB_GRAIN_WIDTH } else { GRAIN_WIDTH },
+            )
+        } else {
+            (
+                GRAIN_HEIGHT,
+                if IS_SX { SUB_GRAIN_WIDTH } else { GRAIN_WIDTH },
+            )
+        };
+        let bitdepth_min_8 = bd.bitdepth() - 8;
+        let mut seed = data.seed ^ if is_uv { 0x49d8 } else { 0xb524 };
+        let shift = 4 - bitdepth_min_8 + data.grain_scale_shift;
+        let grain_ctr = 128 << bitdepth_min_8;
+        let grain_min = -grain_ctr;
+        let grain_max = grain_ctr - 1;
+        for row in &mut buf[..height] {
+            for x in (0..width).step_by(4) {
+                let gaussian = core::array::from_fn(|i| {
+                    if x + i < width {
+                        dav1d_gaussian_sequence[get_random_number(11, &mut seed) as usize]
+                    } else {
+                        0
+                    }
+                });
+                let scaled = scale_gaussian(gaussian, shift);
+                for i in 0..cmp::min(4, width - x) {
+                    row[x + i] = scaled[i].as_();
+                }
+            }
+        }
+        let ar_lag = data.ar_coeff_lag as usize & 3;
+        let uv = is_uv as usize;
+        for y in 0..height - AR_PAD {
+            for x in 0..width - 2 * AR_PAD {
+                let mut values = [0i16; 28];
+                let mut coefficients = [0i16; 28];
+                let mut len = 0;
+                'rows: for (dy, row) in buf[y..][AR_PAD - ar_lag..=AR_PAD].iter().enumerate() {
+                    for (dx, &value) in row[x..][AR_PAD - ar_lag..=AR_PAD + ar_lag]
+                        .iter()
+                        .enumerate()
+                    {
+                        if dx == ar_lag && dy == ar_lag {
+                            let ly = (y << sy) + AR_PAD;
+                            let lx = (x << sx) + AR_PAD;
+                            let mut luma = 0;
+                            for iy in 0..=sy {
+                                for ix in 0..=sx {
+                                    luma += buf_y[ly + iy][lx + ix].as_::<i32>();
+                                }
+                            }
+                            values[len] = round2(luma, (sx + sy) as u8) as i16;
+                            coefficients[len] = data.ar_coeffs_uv[uv][len] as i16;
+                            len += 1;
+                            break 'rows;
+                        }
+                        values[len] = value.as_::<i32>() as i16;
+                        coefficients[len] = data.ar_coeffs_uv[uv][len] as i16;
+                        len += 1;
+                    }
+                }
+                let sum = unsafe { ar_dot_product(&values, &coefficients, len) };
+                buf[y + AR_PAD][x + AR_PAD] = ar_output(
+                    sum,
+                    buf[y + AR_PAD][x + AR_PAD].as_(),
+                    data.ar_coeff_shift,
+                    grain_min,
+                    grain_max,
+                )
+                .as_();
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`generate_grain_y::Fn::call`] after NEON detection.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn generate_grain_y_erased<BD: BitDepth>(
+        buf: *mut GrainLut<DynEntry>,
+        data: &Dav1dFilmGrainData,
+        bitdepth_max: c_int,
+    ) {
+        let buf = unsafe { &mut *buf.cast() };
+        let data = &data.clone().into();
+        unsafe { generate_grain_y(buf, data, BD::from_c(bitdepth_max)) };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`generate_grain_uv::Fn::call`] after NEON detection.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn generate_grain_uv_erased<
+        BD: BitDepth,
+        const NM: usize,
+        const IS_SX: bool,
+        const IS_SY: bool,
+    >(
+        buf: *mut GrainLut<DynEntry>,
+        buf_y: *const GrainLut<DynEntry>,
+        data: &Dav1dFilmGrainData,
+        uv: intptr_t,
+        bitdepth_max: c_int,
+    ) {
+        let buf = unsafe { &mut *buf.cast() };
+        let buf_y = unsafe { &*buf_y.cast() };
+        let data = &data.clone().into();
+        unsafe {
+            generate_grain_uv::<BD, IS_SX, IS_SY>(
+                buf,
+                buf_y,
+                data,
+                uv != 0,
+                BD::from_c(bitdepth_max),
+            )
+        };
+        let _ = NM;
+    }
+}
+
+#[cfg(all(
+    feature = "rust_simd",
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
 mod sse41 {
@@ -2288,6 +2561,24 @@ impl Rav1dFilmGrainDSPContext {
         self
     }
 
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    #[inline(always)]
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            self.generate_grain_y =
+                generate_grain_y::Fn::new(neon_intrinsics::generate_grain_y_erased::<BD>);
+            self.generate_grain_uv = enum_map!(Rav1dPixelLayoutSubSampled => generate_grain_uv::Fn; match key {
+                I420 => generate_grain_uv::Fn::new(neon_intrinsics::generate_grain_uv_erased::<BD, 420, true, true>),
+                I422 => generate_grain_uv::Fn::new(neon_intrinsics::generate_grain_uv_erased::<BD, 422, true, false>),
+                I444 => generate_grain_uv::Fn::new(neon_intrinsics::generate_grain_uv_erased::<BD, 444, false, false>),
+            });
+        }
+        self
+    }
+
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
@@ -2301,7 +2592,15 @@ impl Rav1dFilmGrainDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags);
+                let context = self.init_arm::<BD>(flags);
+                #[cfg(feature = "rust_simd")]
+                {
+                    return context.init_rust_simd_arm::<BD>(flags);
+                }
+                #[cfg(not(feature = "rust_simd"))]
+                {
+                    return context;
+                }
             }
         }
 
@@ -2314,6 +2613,15 @@ impl Rav1dFilmGrainDSPContext {
             return self.init_rust_simd_x86_64::<BD>(flags);
         }
 
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        {
+            return self.init_rust_simd_arm::<BD>(flags);
+        }
+
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
         {
             let _ = flags;
@@ -2323,6 +2631,76 @@ impl Rav1dFilmGrainDSPContext {
 
     pub const fn new<BD: BitDepth>(flags: CpuFlags) -> Self {
         Self::default::<BD>().init::<BD>(flags)
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+mod neon_tests {
+    use super::*;
+    use crate::include::common::bitdepth::BitDepth8;
+
+    #[test]
+    fn generate_grain_y_neon_matches_scalar_for_all_ar_lags() {
+        for ar_coeff_lag in 0..=3 {
+            let data = Rav1dFilmGrainData {
+                seed: 0x3456,
+                grain_scale_shift: 1,
+                ar_coeff_lag: ar_coeff_lag.into(),
+                ar_coeff_shift: 6,
+                ar_coeffs_y: core::array::from_fn(|i| (i as i8 % 11) - 5),
+                ..Default::default()
+            };
+            let mut scalar: GrainLut<i8> = [[0; GRAIN_WIDTH]; GRAIN_HEIGHT + 1];
+            let mut neon = scalar;
+            let bd = BitDepth8::new(());
+            generate_grain_y_rust(&mut scalar, &data, bd);
+            unsafe { neon_intrinsics::generate_grain_y(&mut neon, &data, bd) };
+            assert_eq!(neon, scalar, "ar_lag={ar_coeff_lag}");
+        }
+    }
+
+    #[test]
+    fn generate_grain_uv_neon_matches_scalar_for_all_layouts_and_ar_lags() {
+        fn check<const SX: bool, const SY: bool>(is_uv: bool, ar_coeff_lag: u8) {
+            let data = Rav1dFilmGrainData {
+                seed: 0x4567,
+                grain_scale_shift: 1,
+                ar_coeff_lag: ar_coeff_lag.into(),
+                ar_coeff_shift: 6,
+                ar_coeffs_uv: core::array::from_fn(|uv| {
+                    core::array::from_fn(|i| ((i * 3 + uv * 5) as i8 % 13) - 6)
+                }),
+                ..Default::default()
+            };
+            let buf_y: GrainLut<i8> = core::array::from_fn(|y| {
+                core::array::from_fn(|x| ((x as i32 * 7 + y as i32 * 11) % 255 - 127) as i8)
+            });
+            let mut scalar: GrainLut<i8> = [[0; GRAIN_WIDTH]; GRAIN_HEIGHT + 1];
+            let mut neon = scalar;
+            let bd = BitDepth8::new(());
+            generate_grain_uv_rust(&mut scalar, &buf_y, &data, is_uv, SX, SY, bd);
+            unsafe {
+                neon_intrinsics::generate_grain_uv::<BitDepth8, SX, SY>(
+                    &mut neon, &buf_y, &data, is_uv, bd,
+                )
+            };
+            assert_eq!(
+                neon, scalar,
+                "sx={SX}, sy={SY}, uv={is_uv}, ar_lag={ar_coeff_lag}"
+            );
+        }
+
+        for ar_coeff_lag in 0..=3 {
+            for is_uv in [false, true] {
+                check::<true, true>(is_uv, ar_coeff_lag);
+                check::<true, false>(is_uv, ar_coeff_lag);
+                check::<false, false>(is_uv, ar_coeff_lag);
+            }
+        }
     }
 }
 
