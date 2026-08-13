@@ -204,6 +204,7 @@ mod asm {
         ][..];
 
         let arm_generic = &["itx", "msac", "looprestoration_common"][..];
+        let arm64_generic = &["msac", "looprestoration_common"][..];
         let arm_dotprod = &["mc_dotprod"][..];
         let arm_sve_bpc16 = &["mc16_sve"][..];
         let arm_bpc8 = &[
@@ -219,6 +220,14 @@ mod asm {
             "filmgrain16",
             "ipred16",
             "itx16",
+            "loopfilter16",
+            "looprestoration16",
+            "mc16",
+        ][..];
+        let arm64_bpc16 = &[
+            "cdef16",
+            "filmgrain16",
+            "ipred16",
             "loopfilter16",
             "looprestoration16",
             "mc16",
@@ -251,14 +260,14 @@ mod asm {
             arm_bpc16,
         ][..];
         let arm64_all = &[
-            arm_generic,
+            arm64_generic,
             arm_dotprod,
             #[cfg(feature = "bitdepth_16")]
             arm_sve_bpc16,
             #[cfg(feature = "bitdepth_8")]
             arm_bpc8,
             #[cfg(feature = "bitdepth_16")]
-            arm_bpc16,
+            arm64_bpc16,
         ][..];
 
         let asm_file_names = match arch {
