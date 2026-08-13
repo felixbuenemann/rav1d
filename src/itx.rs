@@ -1210,6 +1210,62 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
+    unsafe fn dct8_neon(
+        [in0, in1, in2, in3, in4, in5, in6, in7]: [int32x4_t; 8],
+        min: int32x4_t,
+        max: int32x4_t,
+    ) -> [int32x4_t; 8] {
+        let round8 = vdupq_n_s32(128);
+        let round11 = vdupq_n_s32(1024);
+        let round12 = vdupq_n_s32(2048);
+        let clip = |value| vminq_s32(vmaxq_s32(value, min), max);
+        let scale8 = |value| vshrq_n_s32::<8>(vaddq_s32(vmulq_n_s32(value, 181), round8));
+        let mul_add12 = |a, a_mul, b, b_mul| {
+            vshrq_n_s32::<12>(vaddq_s32(
+                vaddq_s32(vmulq_n_s32(a, a_mul), vmulq_n_s32(b, b_mul)),
+                round12,
+            ))
+        };
+
+        let t0 = scale8(vaddq_s32(in0, in4));
+        let t1 = scale8(vsubq_s32(in0, in4));
+        let t2 = vsubq_s32(mul_add12(in2, 1567, in6, 312), in6);
+        let t3 = vaddq_s32(mul_add12(in2, -312, in6, 1567), in2);
+        let even0 = clip(vaddq_s32(t0, t3));
+        let even1 = clip(vaddq_s32(t1, t2));
+        let even2 = clip(vsubq_s32(t1, t2));
+        let even3 = clip(vsubq_s32(t0, t3));
+
+        let t4a = vsubq_s32(mul_add12(in1, 799, in7, 79), in7);
+        let t5a = vshrq_n_s32::<11>(vaddq_s32(
+            vsubq_s32(vmulq_n_s32(in5, 1703), vmulq_n_s32(in3, 1138)),
+            round11,
+        ));
+        let t6a = vshrq_n_s32::<11>(vaddq_s32(
+            vaddq_s32(vmulq_n_s32(in5, 1138), vmulq_n_s32(in3, 1703)),
+            round11,
+        ));
+        let t7a = vaddq_s32(mul_add12(in1, -79, in7, 799), in1);
+        let t4 = clip(vaddq_s32(t4a, t5a));
+        let t5 = clip(vsubq_s32(t4a, t5a));
+        let t7 = clip(vaddq_s32(t7a, t6a));
+        let t6 = clip(vsubq_s32(t7a, t6a));
+        let odd1 = scale8(vaddq_s32(t6, t5));
+        let odd2 = scale8(vsubq_s32(t6, t5));
+
+        [
+            clip(vaddq_s32(even0, t7)),
+            clip(vaddq_s32(even1, odd1)),
+            clip(vaddq_s32(even2, odd2)),
+            clip(vaddq_s32(even3, t4)),
+            clip(vsubq_s32(even3, t4)),
+            clip(vsubq_s32(even2, odd2)),
+            clip(vsubq_s32(even1, odd1)),
+            clip(vsubq_s32(even0, t7)),
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
     unsafe fn adst8_neon(
         [in0, in1, in2, in3, in4, in5, in6, in7]: [int32x4_t; 8],
         min: int32x4_t,
@@ -3668,6 +3724,45 @@ mod neon {
             );
             assert_eq!(scalar_pixels.0, neon_pixels.0);
             assert_eq!(scalar_coeff, neon_coeff);
+        }
+
+        #[test]
+        fn dct8_neon_matches_scalar_transform() {
+            let cases = [
+                [0, 1, -2, 3, -4, 5, -6, 7],
+                [-183, 297, -421, 569, -613, 761, -887, 997],
+                [2048, -3072, 4096, -5120, 6144, -7168, 8192, -9216],
+                [
+                    32_000, -32_000, 31_000, -31_000, 30_000, -30_000, 29_000, -29_000,
+                ],
+            ];
+            let values = unsafe {
+                core::array::from_fn(|i| {
+                    let lanes = [cases[0][i], cases[1][i], cases[2][i], cases[3][i]];
+                    vld1q_s32(lanes.as_ptr())
+                })
+            };
+            let min = unsafe { vdupq_n_s32(i16::MIN as i32) };
+            let max = unsafe { vdupq_n_s32(i16::MAX as i32) };
+            let values = unsafe { dct8_neon(values, min, max) };
+            let mut actual = [[0i32; 8]; 4];
+            for (i, value) in values.into_iter().enumerate() {
+                let mut lanes = [0i32; 4];
+                // SAFETY: `lanes` has exactly four writable i32 lanes.
+                unsafe { vst1q_s32(lanes.as_mut_ptr(), value) };
+                for (actual, lane) in actual.iter_mut().zip(lanes) {
+                    actual[i] = lane;
+                }
+            }
+            for (actual, mut expected) in actual.into_iter().zip(cases) {
+                rav1d_inv_dct8_1d_c(
+                    &mut expected,
+                    1.try_into().unwrap(),
+                    i16::MIN as i32,
+                    i16::MAX as i32,
+                );
+                assert_eq!(actual, expected);
+            }
         }
 
         #[test]
