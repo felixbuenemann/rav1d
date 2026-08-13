@@ -332,7 +332,6 @@ tables
 filter 8, 8
 filter 4, 8
 
-find_dir 8
 
 .macro load_px_8 d11, d12, d21, d22, w
 .if \w == 8

@@ -225,5 +225,3 @@ tables
 
 filter 8, 16
 filter 4, 16
-
-find_dir 16

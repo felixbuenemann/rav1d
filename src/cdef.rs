@@ -1082,6 +1082,411 @@ mod sse2 {
     }
 }
 
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod neon_intrinsics {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::{
+        int16x4_t, int16x8_t, int32x2_t, int32x4_t, vabdq_u16, vadd_s16, vaddq_s16, vaddq_s32,
+        vcltq_s16, vcombine_s16, vdup_n_s16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
+        vextq_s16, vget_high_s16, vget_high_s32, vget_lane_s16, vget_lane_s32, vget_low_s16,
+        vget_low_s32, vget_low_u16, vld1_lane_u32, vld1_s16, vld1_u16, vld1_u8, vld1q_s16,
+        vld1q_u16, vmaxq_s16, vminq_s16, vminq_u16, vmlaq_s16, vmlaq_s32, vmovl_s16, vmovl_u8,
+        vmull_s16, vmulq_s32, vnegq_s16, vpadd_s16, vpadd_s32, vqmovun_s16, vqsubq_u16,
+        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpret_u32_u8, vreinterpret_u8_u32,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrev64_s16, vsetq_lane_s16, vshlq_u16,
+        vshrq_n_s16, vst1_lane_u32, vst1_s16, vst1_u16, vst1_u8, vst1q_s16, vst1q_u16, vsubq_s16,
+    };
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm::{
+        int16x4_t, int16x8_t, int32x2_t, int32x4_t, vabdq_u16, vadd_s16, vaddq_s16, vaddq_s32,
+        vcltq_s16, vcombine_s16, vdup_n_s16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16,
+        vextq_s16, vget_high_s16, vget_high_s32, vget_lane_s16, vget_lane_s32, vget_low_s16,
+        vget_low_s32, vget_low_u16, vld1_lane_u32, vld1_s16, vld1_u16, vld1_u8, vld1q_s16,
+        vld1q_u16, vmaxq_s16, vminq_s16, vminq_u16, vmlaq_s16, vmlaq_s32, vmovl_s16, vmovl_u8,
+        vmull_s16, vmulq_s32, vnegq_s16, vpadd_s16, vpadd_s32, vqmovun_s16, vqsubq_u16,
+        vreinterpret_s16_u16, vreinterpret_u16_s16, vreinterpret_u32_u8, vreinterpret_u8_u32,
+        vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrev64_s16, vsetq_lane_s16, vshlq_u16,
+        vshrq_n_s16, vst1_lane_u32, vst1_s16, vst1_u16, vst1_u8, vst1q_s16, vst1q_u16, vsubq_s16,
+    };
+
+    use super::*;
+    use crate::include::common::bitdepth::BPC;
+
+    const DIV_TABLE: [i16; 8] = [840, 420, 280, 210, 168, 140, 120, 105];
+    const ALT_FACT: [i16; 12] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0];
+
+    /// This is the `addv` reduction used by the assembly after it has formed a
+    /// vector of four 32-bit products.
+    #[inline]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn addv_s32(value: int32x4_t) -> i32 {
+        let pair: int32x2_t = vpadd_s32(vget_low_s32(value), vget_high_s32(value));
+        vget_lane_s32::<0>(vpadd_s32(pair, pair))
+    }
+
+    /// Translate the assembly's `cost_alt` macro one-for-one.
+    #[inline]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cost_alt_neon(
+        sum0: int16x8_t,
+        sum1: int16x4_t,
+        sum2: int16x8_t,
+        sum3: int16x4_t,
+        factor0: int32x4_t,
+        factor1: int32x4_t,
+        factor2: int32x4_t,
+    ) -> [i32; 2] {
+        let sum0_lo = vmull_s16(vget_low_s16(sum0), vget_low_s16(sum0));
+        let sum0_hi = vmull_s16(vget_high_s16(sum0), vget_high_s16(sum0));
+        let sum1_lo = vmull_s16(sum1, sum1);
+        let sum2_lo = vmull_s16(vget_low_s16(sum2), vget_low_s16(sum2));
+        let sum2_hi = vmull_s16(vget_high_s16(sum2), vget_high_s16(sum2));
+        let sum3_lo = vmull_s16(sum3, sum3);
+
+        let first = vmlaq_s32(
+            vmlaq_s32(vmulq_s32(sum0_lo, factor0), sum0_hi, factor1),
+            sum1_lo,
+            factor2,
+        );
+        let second = vmlaq_s32(
+            vmlaq_s32(vmulq_s32(sum2_lo, factor0), sum2_hi, factor1),
+            sum3_lo,
+            factor2,
+        );
+        [addv_s32(first), addv_s32(second)]
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn cdef_find_dir_neon<BD: BitDepth>(
+        img: Rav1dPictureDataComponentOffset,
+        variance: &mut c_uint,
+        bd: BD,
+    ) -> c_int {
+        // Direct translation of `find_dir` in arm/*/cdef_tmpl.S.  In
+        // particular, the diagonal and alternate partial sums stay in NEON
+        // registers; they are not materialized and recomputed in scalar Rust.
+        let center = vdupq_n_s16(128);
+        let shift = vdupq_n_s16(-((bd.bitdepth() - 8) as i16));
+        let zero = vdupq_n_s16(0);
+        let zero_low = vdup_n_s16(0);
+        let mut src = img.as_ptr::<BD>();
+        let stride = img.pixel_stride::<BD>();
+
+        macro_rules! load_row {
+            () => {{
+                let values = if matches!(BD::BPC, BPC::BPC8) {
+                    vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.cast())))
+                } else {
+                    vreinterpretq_s16_u16(vshlq_u16(vld1q_u16(src.cast()), shift))
+                };
+                src = src.offset(stride);
+                vsubq_s16(values, center)
+            }};
+            (last) => {{
+                let values = if matches!(BD::BPC, BPC::BPC8) {
+                    vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.cast())))
+                } else {
+                    vreinterpretq_s16_u16(vshlq_u16(vld1q_u16(src.cast()), shift))
+                };
+                vsubq_s16(values, center)
+            }};
+        }
+
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+        unsafe fn reverse_8(value: int16x8_t) -> int16x8_t {
+            vcombine_s16(
+                vrev64_s16(vget_high_s16(value)),
+                vrev64_s16(vget_low_s16(value)),
+            )
+        }
+
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+        unsafe fn horizontal_sum(value: int16x8_t) -> i16 {
+            let pair = vpadd_s16(vget_low_s16(value), vget_high_s16(value));
+            let pair = vpadd_s16(pair, pair);
+            vget_lane_s16::<0>(pair) + vget_lane_s16::<1>(pair)
+        }
+
+        let row0 = load_row!();
+        let row0_rev = reverse_8(row0);
+        let row0_pairs = vcombine_s16(vpadd_s16(vget_low_s16(row0), vget_high_s16(row0)), zero_low);
+        let row0_pairs_rev = vcombine_s16(vrev64_s16(vget_low_s16(row0_pairs)), zero_low);
+
+        let mut sum_diag0_lo = row0;
+        let mut sum_diag0_hi = zero;
+        let mut sum_diag1_lo = row0_rev;
+        let mut sum_diag1_hi = zero;
+        let mut sum_hv0 = vsetq_lane_s16::<0>(horizontal_sum(row0), zero);
+        let mut sum_hv1 = row0;
+        let mut sum_alt0_lo = row0_pairs;
+        let mut sum_alt0_hi = zero_low;
+        let mut sum_alt1_lo = row0_pairs_rev;
+        let mut sum_alt1_hi = zero_low;
+        let mut sum_alt2_lo = zero;
+        let mut sum_alt2_hi = zero_low;
+        let mut sum_alt3_lo = row0;
+        let mut sum_alt3_hi = zero_low;
+
+        macro_rules! add_row {
+            ($row:expr, $lane:literal, $shift_lanes:literal) => {{
+                let row = $row;
+                let row_rev = reverse_8(row);
+                let pairs =
+                    vcombine_s16(vpadd_s16(vget_low_s16(row), vget_high_s16(row)), zero_low);
+                let pairs_rev = vcombine_s16(vrev64_s16(vget_low_s16(pairs)), zero_low);
+
+                sum_hv0 = vsetq_lane_s16::<$lane>(horizontal_sum(row), sum_hv0);
+                sum_hv1 = vaddq_s16(sum_hv1, row);
+
+                sum_diag0_lo = vaddq_s16(sum_diag0_lo, vextq_s16::<$shift_lanes>(zero, row));
+                sum_diag0_hi = vaddq_s16(sum_diag0_hi, vextq_s16::<$shift_lanes>(row, zero));
+                sum_diag1_lo = vaddq_s16(sum_diag1_lo, vextq_s16::<$shift_lanes>(zero, row_rev));
+                sum_diag1_hi = vaddq_s16(sum_diag1_hi, vextq_s16::<$shift_lanes>(row_rev, zero));
+
+                sum_alt0_lo = vaddq_s16(sum_alt0_lo, vextq_s16::<$shift_lanes>(zero, pairs));
+                sum_alt0_hi = vadd_s16(
+                    sum_alt0_hi,
+                    vget_low_s16(vextq_s16::<$shift_lanes>(pairs, zero)),
+                );
+                sum_alt1_lo = vaddq_s16(sum_alt1_lo, vextq_s16::<$shift_lanes>(zero, pairs_rev));
+                sum_alt1_hi = vadd_s16(
+                    sum_alt1_hi,
+                    vget_low_s16(vextq_s16::<$shift_lanes>(pairs_rev, zero)),
+                );
+
+                row
+            }};
+        }
+
+        macro_rules! add_alt {
+            ($sum_lo:ident, $sum_hi:ident, $row:expr, $shift_lanes:literal) => {{
+                $sum_lo = vaddq_s16($sum_lo, vextq_s16::<$shift_lanes>(zero, $row));
+                $sum_hi = vadd_s16($sum_hi, vget_low_s16(vextq_s16::<$shift_lanes>($row, zero)));
+            }};
+        }
+
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row0, 5);
+
+        let row1 = add_row!(load_row!(), 1, 7);
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row1, 5);
+        sum_alt3_lo = vaddq_s16(sum_alt3_lo, row1);
+
+        let row2 = add_row!(load_row!(), 2, 6);
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row2, 6);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row2, 7);
+
+        let row3 = add_row!(load_row!(), 3, 5);
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row3, 6);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row3, 7);
+
+        let row4 = add_row!(load_row!(), 4, 4);
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row4, 7);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row4, 6);
+
+        let row5 = add_row!(load_row!(), 5, 3);
+        add_alt!(sum_alt2_lo, sum_alt2_hi, row5, 7);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row5, 6);
+
+        let row6 = add_row!(load_row!(), 6, 2);
+        sum_alt2_lo = vaddq_s16(sum_alt2_lo, row6);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row6, 5);
+
+        let row7 = add_row!(load_row!(last), 7, 1);
+        sum_alt2_lo = vaddq_s16(sum_alt2_lo, row7);
+        add_alt!(sum_alt3_lo, sum_alt3_hi, row7, 5);
+
+        let div_table_lo = vmovl_s16(vget_low_s16(vld1q_s16(DIV_TABLE.as_ptr())));
+        let div_table_hi = vmovl_s16(vget_high_s16(vld1q_s16(DIV_TABLE.as_ptr())));
+        let alt_factor0 = vmovl_s16(vget_low_s16(vld1q_s16(ALT_FACT.as_ptr())));
+        let alt_factor1 = vmovl_s16(vget_high_s16(vld1q_s16(ALT_FACT.as_ptr())));
+        let alt_factor2 = vmovl_s16(vget_low_s16(vld1q_s16(ALT_FACT.as_ptr().add(8))));
+
+        // `rev64; ext #10` rotates the upper diagonal halves into the line
+        // length order consumed by `div_table`, exactly as in cdef_tmpl.S.
+        let diag0_hi_rev64 = vcombine_s16(
+            vrev64_s16(vget_low_s16(sum_diag0_hi)),
+            vrev64_s16(vget_high_s16(sum_diag0_hi)),
+        );
+        let diag1_hi_rev64 = vcombine_s16(
+            vrev64_s16(vget_low_s16(sum_diag1_hi)),
+            vrev64_s16(vget_high_s16(sum_diag1_hi)),
+        );
+        sum_diag0_hi = vextq_s16::<5>(diag0_hi_rev64, diag0_hi_rev64);
+        sum_diag1_hi = vextq_s16::<5>(diag1_hi_rev64, diag1_hi_rev64);
+
+        let diag0_lo = vaddq_s32(
+            vmull_s16(vget_low_s16(sum_diag0_lo), vget_low_s16(sum_diag0_lo)),
+            vmull_s16(vget_low_s16(sum_diag0_hi), vget_low_s16(sum_diag0_hi)),
+        );
+        let diag0_hi = vaddq_s32(
+            vmull_s16(vget_high_s16(sum_diag0_lo), vget_high_s16(sum_diag0_lo)),
+            vmull_s16(vget_high_s16(sum_diag0_hi), vget_high_s16(sum_diag0_hi)),
+        );
+        let diag1_lo = vaddq_s32(
+            vmull_s16(vget_low_s16(sum_diag1_lo), vget_low_s16(sum_diag1_lo)),
+            vmull_s16(vget_low_s16(sum_diag1_hi), vget_low_s16(sum_diag1_hi)),
+        );
+        let diag1_hi = vaddq_s32(
+            vmull_s16(vget_high_s16(sum_diag1_lo), vget_high_s16(sum_diag1_lo)),
+            vmull_s16(vget_high_s16(sum_diag1_hi), vget_high_s16(sum_diag1_hi)),
+        );
+
+        let cost0 = addv_s32(vmlaq_s32(
+            vmulq_s32(diag0_lo, div_table_lo),
+            diag0_hi,
+            div_table_hi,
+        ));
+        let cost4 = addv_s32(vmlaq_s32(
+            vmulq_s32(diag1_lo, div_table_lo),
+            diag1_hi,
+            div_table_hi,
+        ));
+        let cost2 = addv_s32(vmulq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(sum_hv0), vget_low_s16(sum_hv0)),
+                vmull_s16(vget_high_s16(sum_hv0), vget_high_s16(sum_hv0)),
+            ),
+            vdupq_n_s32(105),
+        ));
+        let cost6 = addv_s32(vmulq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(sum_hv1), vget_low_s16(sum_hv1)),
+                vmull_s16(vget_high_s16(sum_hv1), vget_high_s16(sum_hv1)),
+            ),
+            vdupq_n_s32(105),
+        ));
+        let [cost1, cost3] = cost_alt_neon(
+            sum_alt0_lo,
+            sum_alt0_hi,
+            sum_alt1_lo,
+            sum_alt1_hi,
+            alt_factor0,
+            alt_factor1,
+            alt_factor2,
+        );
+        let [cost5, cost7] = cost_alt_neon(
+            sum_alt2_lo,
+            sum_alt2_hi,
+            sum_alt3_lo,
+            sum_alt3_hi,
+            alt_factor0,
+            alt_factor1,
+            alt_factor2,
+        );
+
+        let costs = [cost0, cost1, cost2, cost3, cost4, cost5, cost6, cost7];
+
+        let mut best_dir = 0usize;
+        let mut best_cost = costs[0];
+        macro_rules! find_best {
+            ($dir:literal) => {
+                if costs[$dir] > best_cost {
+                    best_dir = $dir;
+                    best_cost = costs[$dir];
+                }
+            };
+        }
+        find_best!(1);
+        find_best!(2);
+        find_best!(3);
+        find_best!(4);
+        find_best!(5);
+        find_best!(6);
+        find_best!(7);
+
+        *variance = ((best_cost - costs[best_dir ^ 4]) >> 10) as c_uint;
+        best_dir as c_int
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`cdef_dir::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn cdef_find_dir_neon_erased<BD: BitDepth>(
+        _img_ptr: *const DynPixel,
+        _stride: ptrdiff_t,
+        variance: &mut c_uint,
+        bitdepth_max: c_int,
+        img: FFISafeRav1dPictureDataComponentOffset,
+    ) -> c_int {
+        let img = unsafe { FFISafe::from_with_offset(img) };
+        cdef_find_dir_neon(img, variance, BD::from_c(bitdepth_max))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        const STRIDE: usize = 16;
+
+        #[repr(align(64))]
+        struct Aligned8([u8; STRIDE * 8]);
+
+        #[repr(align(64))]
+        struct Aligned16([u16; STRIDE * 8]);
+
+        #[test]
+        fn find_dir_neon_matches_scalar_8bpc() {
+            for seed in 0..32u32 {
+                let mut pixels = Aligned8([0; STRIDE * 8]);
+                for y in 0..8 {
+                    for x in 0..8 {
+                        pixels.0[y * STRIDE + x] =
+                            ((seed * 23 + y as u32 * 41 + x as u32 * 17) & 0xff) as u8;
+                    }
+                }
+                let picture =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, STRIDE);
+                let img = picture.with_offset::<BitDepth8>();
+                let mut scalar_variance = 0;
+                let mut neon_variance = 0;
+                let bd = BitDepth8::new(());
+                let scalar = super::super::cdef_find_dir_rust(img, &mut scalar_variance, bd);
+                let neon = unsafe { cdef_find_dir_neon(img, &mut neon_variance, bd) };
+                assert_eq!(neon, scalar, "seed={seed}: direction");
+                assert_eq!(neon_variance, scalar_variance, "seed={seed}: variance");
+            }
+        }
+
+        #[test]
+        fn find_dir_neon_matches_scalar_16bpc() {
+            for seed in 0..32u32 {
+                let mut pixels = Aligned16([0; STRIDE * 8]);
+                for y in 0..8 {
+                    for x in 0..8 {
+                        pixels.0[y * STRIDE + x] =
+                            ((seed * 163 + y as u32 * 239 + x as u32 * 97) & 0x3ff) as u16;
+                    }
+                }
+                let picture =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+                let img = picture.with_offset::<BitDepth16>();
+                let mut scalar_variance = 0;
+                let mut neon_variance = 0;
+                let bd = BitDepth16::new(1023);
+                let scalar = super::super::cdef_find_dir_rust(img, &mut scalar_variance, bd);
+                let neon = unsafe { cdef_find_dir_neon(img, &mut neon_variance, bd) };
+                assert_eq!(neon, scalar, "seed={seed}: direction");
+                assert_eq!(neon_variance, scalar_variance, "seed={seed}: variance");
+            }
+        }
+    }
+}
+
 #[deny(unsafe_op_in_unsafe_fn)]
 #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
 mod neon {
@@ -1263,11 +1668,22 @@ impl Rav1dCdefDSPContext {
             return self;
         }
 
-        self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_find_dir, neon);
         self.fb[0] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 8, 8, 16, { 12 * 16 + 8 }>);
         self.fb[1] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 8, 8, { 12 * 8 + 8 }>);
         self.fb[2] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 4, 8, { 12 * 8 + 8 }>);
 
+        self
+    }
+
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    #[inline(always)]
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            self.dir = cdef_dir::Fn::new(neon_intrinsics::cdef_find_dir_neon_erased::<BD>);
+        }
         self
     }
 
@@ -1307,7 +1723,15 @@ impl Rav1dCdefDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm::<BD>(flags);
+                let context = self.init_arm::<BD>(flags);
+                #[cfg(feature = "rust_simd")]
+                {
+                    return context.init_rust_simd_arm::<BD>(flags);
+                }
+                #[cfg(not(feature = "rust_simd"))]
+                {
+                    return context;
+                }
             }
         }
 
@@ -1317,6 +1741,13 @@ impl Rav1dCdefDSPContext {
             any(target_arch = "x86", target_arch = "x86_64")
         ))]
         return self.init_rust_simd_x86_64::<BD>(flags);
+
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        return self.init_rust_simd_arm::<BD>(flags);
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
         {
