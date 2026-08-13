@@ -189,9 +189,6 @@ mod asm {
             "cdef16_avx512",
             "filmgrain16_avx2",
             "filmgrain16_avx512",
-            // TODO(kkysen) avx2 should only be in x86_64,
-            // but a const used in sse is defined in avx2 (a bug).
-            // "ipred16_avx2",
             "ipred16_avx512",
             "itx16_avx2",
             "itx16_avx512",
