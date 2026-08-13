@@ -7615,6 +7615,130 @@ mod neon {
     ///
     /// Must be called by [`itxfm::Fn::call`].
     #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_64_neon_erased<
+        const W: usize,
+        const H: usize,
+        BD: BitDepth,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let bd = BD::from_c(bitdepth_max);
+        let (row_clip_min, col_clip_min) = if BD::BITDEPTH == 8 {
+            (i16::MIN as i32, i16::MIN as i32)
+        } else {
+            ((!bitdepth_max) << 7, (!bitdepth_max) << 5)
+        };
+        let row_min = vdupq_n_s32(row_clip_min);
+        let row_max = vdupq_n_s32(!row_clip_min);
+        let col_min = vdupq_n_s32(col_clip_min);
+        let col_max = vdupq_n_s32(!col_clip_min);
+        let active_width = W.min(32);
+        let active_height = H.min(32);
+        let scale_rect = matches!((W, H), (32, 64) | (64, 32));
+        let round = vdupq_n_s32(if scale_rect { 1 } else { 2 });
+        let mut tmp = [[0i32; 64]; 64];
+
+        macro_rules! transform_rows {
+            ($n:literal, $transform:expr) => {{
+                for batch in 0..H / 4 {
+                    let values: [int32x4_t; $n] = core::array::from_fn(|x| unsafe {
+                        let lanes: [i32; 4] = core::array::from_fn(|lane| {
+                            let y = batch * 4 + lane;
+                            if x < active_width && y < active_height {
+                                coeff[y + x * active_height].as_::<i32>()
+                            } else {
+                                0
+                            }
+                        });
+                        vld1q_s32(lanes.as_ptr())
+                    });
+                    let values = if scale_rect {
+                        values.map(|value| {
+                            vshrq_n_s32::<8>(vaddq_s32(vmulq_n_s32(value, 181), vdupq_n_s32(128)))
+                        })
+                    } else {
+                        values
+                    };
+                    let values = $transform(values, row_min, row_max).map(|value| {
+                        let value = if scale_rect {
+                            vshrq_n_s32::<1>(vaddq_s32(value, round))
+                        } else {
+                            vshrq_n_s32::<2>(vaddq_s32(value, round))
+                        };
+                        vminq_s32(vmaxq_s32(value, col_min), col_max)
+                    });
+                    for (x, value) in values.into_iter().enumerate() {
+                        let mut lanes = [0i32; 4];
+                        unsafe { vst1q_s32(lanes.as_mut_ptr(), value) };
+                        for (lane, value) in lanes.into_iter().enumerate() {
+                            tmp[batch * 4 + lane][x] = value;
+                        }
+                    }
+                }
+            }};
+        }
+
+        match W {
+            16 => transform_rows!(16, |values, min, max| unsafe {
+                dct16_neon::<false>(values, min, max)
+            }),
+            32 => transform_rows!(32, |values, min, max| unsafe {
+                dct32_neon::<false>(values, min, max)
+            }),
+            64 => transform_rows!(64, |values, min, max| unsafe {
+                dct64_neon(values, min, max)
+            }),
+            _ => unreachable!(),
+        }
+        coeff.fill(0.into());
+
+        macro_rules! transform_columns {
+            ($n:literal, $transform:expr) => {{
+                for block in 0..W / 4 {
+                    let values: [int32x4_t; $n] = core::array::from_fn(|y| unsafe {
+                        vld1q_s32(tmp[y][block * 4..].as_ptr())
+                    });
+                    let values = $transform(values, col_min, col_max);
+                    for (y, value) in values.into_iter().enumerate() {
+                        let mut output = [0i32; 4];
+                        unsafe { vst1q_s32(output.as_mut_ptr(), value) };
+                        let row = dst + (y as isize * dst.pixel_stride::<BD>());
+                        let row = &mut *row.slice_mut::<BD>(W);
+                        for (dst, value) in row[block * 4..][..4].iter_mut().zip(output) {
+                            *dst = bd.iclip_pixel((*dst).as_::<i32>() + (value + 8 >> 4));
+                        }
+                    }
+                }
+            }};
+        }
+
+        match H {
+            16 => transform_columns!(16, |values, min, max| unsafe {
+                dct16_neon::<false>(values, min, max)
+            }),
+            32 => transform_columns!(32, |values, min, max| unsafe {
+                dct32_neon::<false>(values, min, max)
+            }),
+            64 => transform_columns!(64, |values, min, max| unsafe {
+                dct64_neon(values, min, max)
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
     pub(super) unsafe extern "C" fn inv_txfm_add_dct_dct_32x32_neon_erased<BD: BitDepth>(
         _dst_ptr: *mut DynPixel,
         _stride: isize,
@@ -10725,6 +10849,88 @@ mod neon {
                 );
             }
             assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn dct64_neon_2d_paths_match_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned([u8; 4096]);
+
+            macro_rules! check {
+                ($w:literal, $h:literal, $len:literal) => {{
+                    let mut scalar_pixels = Aligned(core::array::from_fn(|i| 64 + (i % 128) as u8));
+                    let mut neon_pixels = Aligned(scalar_pixels.0);
+                    let scalar_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, $w);
+                    let neon_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, $w);
+                    let coeff: [i16; $len] = core::array::from_fn(|i| (i as i32 % 13 - 6) as i16);
+                    let mut scalar_coeff = coeff;
+                    let mut neon_coeff = coeff;
+                    let bd = BitDepth8::new(());
+                    inv_txfm_add_rust::<$w, $h, DCT_DCT, BitDepth8>(
+                        scalar_dst.with_offset::<BitDepth8>(),
+                        &mut scalar_coeff,
+                        1,
+                        bd,
+                    );
+                    itxfm::Fn::new(inv_txfm_add_dct_dct_64_neon_erased::<$w, $h, BitDepth8>)
+                                                        .call::<BitDepth8>(
+                                                            neon_dst.with_offset::<BitDepth8>(),
+                                                            &mut neon_coeff,
+                                                            1,
+                                                            bd,
+                                                        );
+                    assert_eq!(neon_pixels.0, scalar_pixels.0, "{}x{}", $w, $h);
+                    assert_eq!(neon_coeff, scalar_coeff, "{}x{}", $w, $h);
+                }};
+            }
+
+            check!(16, 64, 512);
+            check!(32, 64, 1024);
+            check!(64, 16, 512);
+            check!(64, 32, 1024);
+            check!(64, 64, 1024);
+
+            #[repr(align(64))]
+            struct Aligned16([u16; 4096]);
+
+            macro_rules! check16 {
+                ($w:literal, $h:literal, $len:literal) => {{
+                    let mut scalar_pixels =
+                        Aligned16(core::array::from_fn(|i| 768 + (i % 128) as u16));
+                    let mut neon_pixels = Aligned16(scalar_pixels.0);
+                    let scalar_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, $w);
+                    let neon_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, $w);
+                    let coeff: [i32; $len] = core::array::from_fn(|i| i as i32 * 131 - 61_440);
+                    let mut scalar_coeff = coeff;
+                    let mut neon_coeff = coeff;
+                    let bd = BitDepth16::new(1023);
+                    inv_txfm_add_rust::<$w, $h, DCT_DCT, BitDepth16>(
+                        scalar_dst.with_offset::<BitDepth16>(),
+                        &mut scalar_coeff,
+                        1,
+                        bd,
+                    );
+                    itxfm::Fn::new(inv_txfm_add_dct_dct_64_neon_erased::<$w, $h, BitDepth16>)
+                        .call::<BitDepth16>(
+                        neon_dst.with_offset::<BitDepth16>(),
+                        &mut neon_coeff,
+                        1,
+                        bd,
+                    );
+                    assert_eq!(neon_pixels.0, scalar_pixels.0, "{}x{} 10-bit", $w, $h);
+                    assert_eq!(neon_coeff, scalar_coeff, "{}x{} 10-bit", $w, $h);
+                }};
+            }
+
+            check16!(16, 64, 512);
+            check16!(32, 64, 1024);
+            check16!(64, 16, 512);
+            check16!(64, 32, 1024);
+            check16!(64, 64, 1024);
         }
 
         #[test]
