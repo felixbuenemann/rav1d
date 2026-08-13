@@ -17279,22 +17279,28 @@ impl Rav1dMCDSPContext {
             Bilinear => bd_fn!(mct::decl_fn, BD, prep_bilin, neon),
         });
 
-        self.avg = bd_fn!(avg::decl_fn, BD, avg, neon);
-        self.w_avg = bd_fn!(w_avg::decl_fn, BD, w_avg, neon);
-        self.mask = bd_fn!(mask::decl_fn, BD, mask, neon);
-        self.blend = bd_fn!(blend::decl_fn, BD, blend, neon);
-        self.blend_h = bd_fn!(blend_dir::decl_fn, BD, blend_h, neon);
-        self.blend_v = bd_fn!(blend_dir::decl_fn, BD, blend_v, neon);
+        #[cfg(target_arch = "arm")]
+        {
+            self.avg = bd_fn!(avg::decl_fn, BD, avg, neon);
+            self.w_avg = bd_fn!(w_avg::decl_fn, BD, w_avg, neon);
+            self.mask = bd_fn!(mask::decl_fn, BD, mask, neon);
+            self.blend = bd_fn!(blend::decl_fn, BD, blend, neon);
+            self.blend_h = bd_fn!(blend_dir::decl_fn, BD, blend_h, neon);
+            self.blend_v = bd_fn!(blend_dir::decl_fn, BD, blend_v, neon);
 
-        self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
-            I420 => bd_fn!(w_mask::decl_fn, BD, w_mask_420, neon),
-            I422 => bd_fn!(w_mask::decl_fn, BD, w_mask_422, neon),
-            I444 => bd_fn!(w_mask::decl_fn, BD, w_mask_444, neon),
-        });
+            self.w_mask = enum_map!(Rav1dPixelLayoutSubSampled => w_mask::Fn; match key {
+                I420 => bd_fn!(w_mask::decl_fn, BD, w_mask_420, neon),
+                I422 => bd_fn!(w_mask::decl_fn, BD, w_mask_422, neon),
+                I444 => bd_fn!(w_mask::decl_fn, BD, w_mask_444, neon),
+            });
+        }
 
         self.warp8x8 = bd_fn!(warp8x8::decl_fn, BD, warp_affine_8x8, neon);
         self.warp8x8t = bd_fn!(warp8x8t::decl_fn, BD, warp_affine_8x8t, neon);
-        self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, neon);
+        #[cfg(target_arch = "arm")]
+        {
+            self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, neon);
+        }
 
         #[cfg(all(target_arch = "aarch64", feature = "asm_arm64_dotprod"))]
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::DOTPROD) {
