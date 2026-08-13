@@ -12949,6 +12949,268 @@ mod neon {
         };
     }
 
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn scaled_bilin_coords_16bpc_neon(
+        w: usize,
+        mx: usize,
+        dx: usize,
+        offsets: &mut [u32; MID_STRIDE],
+        fractions: &mut [i16; MID_STRIDE],
+    ) {
+        assert!(matches!(w, 4 | 8 | 16 | 32 | 64 | 128));
+        let mut lanes = vdupq_n_u32(0);
+        lanes = vsetq_lane_u32::<1>(1, lanes);
+        lanes = vsetq_lane_u32::<2>(2, lanes);
+        lanes = vsetq_lane_u32::<3>(3, lanes);
+        let mut coord = vaddq_u32(vdupq_n_u32(mx as u32), vmulq_n_u32(lanes, dx as u32));
+        let coord_step = vdupq_n_u32((dx * 4) as u32);
+        for x in (0..w).step_by(4) {
+            unsafe { vst1q_u32(offsets.as_mut_ptr().add(x), vshrq_n_u32::<10>(coord)) };
+            let fraction = vmovn_u32(vshrq_n_u32::<6>(vandq_u32(
+                coord,
+                vdupq_n_u32(0x3ff),
+            )));
+            unsafe { vst1_u16(fractions.as_mut_ptr().add(x).cast(), fraction) };
+            coord = vaddq_u32(coord, coord_step);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn scaled_bilin_h_16bpc_block(
+        src: *const u16,
+        offsets: &[u32; MID_STRIDE],
+        fractions: &[i16; MID_STRIDE],
+        x: usize,
+        ib: u8,
+    ) -> int16x4_t {
+        let mut a = vdup_n_u16(0);
+        let mut b = vdup_n_u16(0);
+        a = unsafe { vld1_lane_u16::<0>(src.add(offsets[x] as usize), a) };
+        b = unsafe { vld1_lane_u16::<0>(src.add(offsets[x] as usize + 1), b) };
+        a = unsafe { vld1_lane_u16::<1>(src.add(offsets[x + 1] as usize), a) };
+        b = unsafe { vld1_lane_u16::<1>(src.add(offsets[x + 1] as usize + 1), b) };
+        a = unsafe { vld1_lane_u16::<2>(src.add(offsets[x + 2] as usize), a) };
+        b = unsafe { vld1_lane_u16::<2>(src.add(offsets[x + 2] as usize + 1), b) };
+        a = unsafe { vld1_lane_u16::<3>(src.add(offsets[x + 3] as usize), a) };
+        b = unsafe { vld1_lane_u16::<3>(src.add(offsets[x + 3] as usize + 1), b) };
+        let a = vreinterpretq_s32_u32(vmovl_u16(a));
+        let b = vreinterpretq_s32_u32(vmovl_u16(b));
+        let fraction = vmovl_s16(unsafe { vld1_s16(fractions.as_ptr().add(x)) });
+        let sum = vaddq_s32(vshlq_n_s32::<4>(a), vmulq_s32(fraction, vsubq_s32(b, a)));
+        match ib {
+            4 => vqmovn_s32(sum),
+            2 => vqmovn_s32(vshrq_n_s32::<2>(vaddq_s32(sum, vdupq_n_s32(2)))),
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn put_bilin_scaled_16bpc_neon_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+        bitdepth_max: u16,
+    ) {
+        assert!(
+            matches!(w, 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && mx < 1024
+                && my < 1024
+        );
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
+        assert!(tmp_h <= 257);
+        let mut offsets = [0u32; MID_STRIDE];
+        let mut fractions = [0i16; MID_STRIDE];
+        unsafe { scaled_bilin_coords_16bpc_neon(w, mx, dx, &mut offsets, &mut fractions) };
+        let mut row = 0;
+        for y in 0..h {
+            let dst_row = unsafe {
+                dst.cast::<u8>()
+                    .offset(y as isize * dst_stride)
+                    .cast::<u16>()
+            };
+            let src_top = unsafe {
+                src.cast::<u8>()
+                    .offset(row as isize * src_stride)
+                    .cast::<u16>()
+            };
+            let src_bottom = unsafe { src_top.cast::<u8>().offset(src_stride).cast::<u16>() };
+            for x in (0..w).step_by(4) {
+                let top = unsafe { scaled_bilin_h_16bpc_block(src_top, &offsets, &fractions, x, ib) };
+                let bottom = unsafe { scaled_bilin_h_16bpc_block(src_bottom, &offsets, &fractions, x, ib) };
+                let sum = unsafe {
+                    bilin_v_sum_16bpc_neon(
+                        top,
+                        bottom,
+                        (my >> 6) as i16,
+                    )
+                };
+                let value = match ib {
+                    4 => vshrq_n_s32::<8>(vaddq_s32(sum, vdupq_n_s32(128))),
+                    2 => vshrq_n_s32::<6>(vaddq_s32(sum, vdupq_n_s32(32))),
+                    _ => unreachable!(),
+                };
+                unsafe { vst1_u16(dst_row.add(x), vqmovun_s32(value)) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 1023;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn put_bilin_scaled_16bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(
+            w > 0
+                && h > 0
+                && mx >= 0
+                && my >= 0
+                && dx > 0
+                && dy > 0
+                && matches!(bitdepth_max, 1023 | 4095)
+        );
+        unsafe {
+            put_bilin_scaled_16bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn prep_bilin_scaled_16bpc_neon_inner(
+        tmp: *mut i16,
+        src: *const u16,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: usize,
+        mut my: usize,
+        dx: usize,
+        dy: usize,
+        bitdepth_max: u16,
+    ) {
+        assert!(
+            matches!(w, 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && mx < 1024
+                && my < 1024
+        );
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let tmp_h = ((h - 1) * dy + my >> 10) + 2;
+        assert!(tmp_h <= 257);
+        let mut offsets = [0u32; MID_STRIDE];
+        let mut fractions = [0i16; MID_STRIDE];
+        unsafe { scaled_bilin_coords_16bpc_neon(w, mx, dx, &mut offsets, &mut fractions) };
+        let mut row = 0;
+        let bias = vdup_n_s16(8192);
+        for y in 0..h {
+            let tmp_row = unsafe { tmp.add(y * w) };
+            let src_top = unsafe {
+                src.cast::<u8>()
+                    .offset(row as isize * src_stride)
+                    .cast::<u16>()
+            };
+            let src_bottom = unsafe { src_top.cast::<u8>().offset(src_stride).cast::<u16>() };
+            for x in (0..w).step_by(4) {
+                let top = unsafe { scaled_bilin_h_16bpc_block(src_top, &offsets, &fractions, x, ib) };
+                let bottom = unsafe { scaled_bilin_h_16bpc_block(src_bottom, &offsets, &fractions, x, ib) };
+                let sum = unsafe {
+                    bilin_v_sum_16bpc_neon(
+                        top,
+                        bottom,
+                        (my >> 6) as i16,
+                    )
+                };
+                let value = vshrq_n_s32::<4>(vaddq_s32(sum, vdupq_n_s32(8)));
+                unsafe { vst1_s16(tmp_row.add(x), vsub_s16(vqmovn_s32(value), bias)) };
+            }
+            my += dy;
+            row += my >> 10;
+            my &= 1023;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn prep_bilin_scaled_16bpc_neon(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        dx: i32,
+        dy: i32,
+        bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(
+            w > 0
+                && h > 0
+                && mx >= 0
+                && my >= 0
+                && dx > 0
+                && dy > 0
+                && matches!(bitdepth_max, 1023 | 4095)
+        );
+        unsafe {
+            prep_bilin_scaled_16bpc_neon_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as usize,
+                my as usize,
+                dx as usize,
+                dy as usize,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
     /// Direct translation of the width-specialized `avg_8bpc_neon` assembly
     /// routine in `arm/64/mc.S`. The original kernel has no scalar tail: its
     /// width dispatch packs four, eight, sixteen, thirty-two, sixty-four, or
@@ -17077,6 +17339,89 @@ mod neon_tests {
         assert_eq!(got_dst, expected_dst);
         assert_eq!(got_tmp, expected_tmp);
     }
+
+    #[test]
+    fn scaled_bilin_16bpc_neon_matches_scalar_formula() {
+        const W: usize = 16;
+        const H: usize = 8;
+        const STRIDE: usize = 64;
+        const MX: usize = 341;
+        const MY: usize = 527;
+        const DX: usize = 723;
+        const DY: usize = 901;
+        let tmp_h = ((H - 1) * DY + MY >> 10) + 2;
+        for bitdepth_max in [1023u16, 4095] {
+            let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+            let src = (0..STRIDE * tmp_h)
+                .map(|i| ((i * 997 + 113) as u16) & bitdepth_max)
+                .collect::<Vec<_>>();
+            let mut mid = [[0i16; MID_STRIDE]; 257];
+            for y in 0..tmp_h {
+                let (mut imx, mut offset) = (MX, 0);
+                for x in 0..W {
+                    let a = i32::from(src[y * STRIDE + offset]);
+                    let b = i32::from(src[y * STRIDE + offset + 1]);
+                    let sum = 16 * a + ((imx >> 6) as i32) * (b - a);
+                    mid[y][x] = if ib == 4 { sum } else { (sum + 2) >> 2 } as i16;
+                    imx += DX;
+                    offset += imx >> 10;
+                    imx &= 1023;
+                }
+            }
+            let mut expected_dst = vec![0xa5a5; STRIDE * H];
+            let mut expected_tmp = vec![0xa5a5u16 as i16; W * H];
+            let (mut my, mut row) = (MY, 0);
+            for y in 0..H {
+                let fraction = (my >> 6) as i32;
+                for x in 0..W {
+                    let a = i32::from(mid[row][x]);
+                    let b = i32::from(mid[row + 1][x]);
+                    let sum = 16 * a + fraction * (b - a);
+                    expected_dst[y * STRIDE + x] = if ib == 4 {
+                        ((sum + 128) >> 8) as u16
+                    } else {
+                        ((sum + 32) >> 6) as u16
+                    };
+                    expected_tmp[y * W + x] = ((sum + 8) >> 4) as i16 - 8192;
+                }
+                my += DY;
+                row += my >> 10;
+                my &= 1023;
+            }
+            let mut got_dst = vec![0xa5a5; STRIDE * H];
+            let mut got_tmp = vec![0xa5a5u16 as i16; W * H];
+            // SAFETY: source dimensions cover all scaled source rows and positions.
+            unsafe {
+                neon::put_bilin_scaled_16bpc_neon_inner(
+                    got_dst.as_mut_ptr(),
+                    (STRIDE * size_of::<u16>()) as isize,
+                    src.as_ptr(),
+                    (STRIDE * size_of::<u16>()) as isize,
+                    W,
+                    H,
+                    MX,
+                    MY,
+                    DX,
+                    DY,
+                    bitdepth_max,
+                );
+                neon::prep_bilin_scaled_16bpc_neon_inner(
+                    got_tmp.as_mut_ptr(),
+                    src.as_ptr(),
+                    (STRIDE * size_of::<u16>()) as isize,
+                    W,
+                    H,
+                    MX,
+                    MY,
+                    DX,
+                    DY,
+                    bitdepth_max,
+                );
+            }
+            assert_eq!(got_dst, expected_dst, "bdmax={bitdepth_max}");
+            assert_eq!(got_tmp, expected_tmp, "bdmax={bitdepth_max}");
+        }
+    }
 }
 
 fn w_avg_rust<BD: BitDepth>(
@@ -18837,6 +19182,14 @@ impl Rav1dMCDSPContext {
             self.mct = self.mct.with_index(
                 Filter2d::Bilinear as usize,
                 mct::Fn::new(neon::prep_bilin_16bpc_neon),
+            );
+            self.mc_scaled = self.mc_scaled.with_index(
+                Filter2d::Bilinear as usize,
+                mc_scaled::Fn::new(neon::put_bilin_scaled_16bpc_neon),
+            );
+            self.mct_scaled = self.mct_scaled.with_index(
+                Filter2d::Bilinear as usize,
+                mct_scaled::Fn::new(neon::prep_bilin_scaled_16bpc_neon),
             );
             self.avg = avg::Fn::new(neon::avg_16bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_16bpc_neon);
