@@ -204,7 +204,6 @@ mod asm {
         ][..];
 
         let arm_generic = &["itx", "msac", "looprestoration_common"][..];
-        let arm64_generic = &["refmvs"][..];
         let arm_dotprod = &["mc_dotprod"][..];
         let arm_sve_bpc16 = &["mc16_sve"][..];
         let arm_bpc8 = &[
@@ -253,7 +252,6 @@ mod asm {
         ][..];
         let arm64_all = &[
             arm_generic,
-            arm64_generic,
             arm_dotprod,
             #[cfg(feature = "bitdepth_16")]
             arm_sve_bpc16,

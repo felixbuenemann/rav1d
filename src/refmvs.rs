@@ -1748,9 +1748,10 @@ fn splat_mv_rust<'a>(rr: impl Iterator<Item = &'a mut [RefMvsBlock]>, rmv: &Alig
 mod sse2 {
     use std::ptr;
 
+    use super::{cmp, AsmRefMvsFrame, Mv};
     use super::{
-        cmp, Align16, AlignedVec64, AsmRefMvsFrame, DisjointMut, DisjointMutArcSlice, FFISafe, Mv,
-        RefMvsBlock, RefMvsTemporalBlock,
+        Align16, AlignedVec64, DisjointMut, DisjointMutArcSlice, FFISafe, RefMvsBlock,
+        RefMvsTemporalBlock,
     };
     use crate::x86_intrinsics::{
         __m128i, _mm_add_epi32, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi16, _mm_cmpgt_epi8,
@@ -2298,9 +2299,10 @@ mod sse2 {
 mod neon {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::{
-        uint8x16_t, vabsq_s16, vextq_u16, vextq_u8, vget_low_u8, vgetq_lane_u16, vgetq_lane_u32,
-        vgetq_lane_u8, vld1q_u8, vorrq_u16, vqtbl1q_u8, vreinterpretq_s16_u8,
-        vreinterpretq_u16_s16, vreinterpretq_u32_u8, vshrq_n_u16, vst1_u8, vst1q_u8,
+        uint8x16_t, vabsq_s16, vaddq_s32, vdupq_n_s32, vextq_u16, vextq_u8, vget_low_u8,
+        vgetq_lane_s32, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u8, vld1q_u8, vmaxq_s32,
+        vminq_s32, vmulq_n_s32, vorrq_u16, vqtbl1q_u8, vreinterpretq_s16_u8, vreinterpretq_u16_s16,
+        vreinterpretq_u32_u8, vsetq_lane_s32, vshrq_n_s32, vshrq_n_u16, vst1_u8, vst1q_u8,
     };
     #[cfg(target_arch = "arm")]
     use std::arch::arm::{
@@ -2311,6 +2313,8 @@ mod neon {
     };
     use std::ptr;
 
+    #[cfg(target_arch = "aarch64")]
+    use super::{cmp, AsmRefMvsFrame, Mv};
     use super::{
         Align16, AlignedVec64, DisjointMut, DisjointMutArcSlice, FFISafe, RefMvsBlock,
         RefMvsTemporalBlock,
@@ -2365,6 +2369,31 @@ mod neon {
                 x += 1;
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn mv_projection_neon(mv: Mv, num: i32, den: i32) -> [i32; 2] {
+        const DIV_MULT: [i32; 32] = [
+            0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
+            1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+        ];
+        debug_assert!((1..32).contains(&den));
+        debug_assert!((-31..32).contains(&num));
+        let values = vsetq_lane_s32::<1>(
+            mv.x as i32,
+            vsetq_lane_s32::<0>(mv.y as i32, vdupq_n_s32(0)),
+        );
+        let product = vmulq_n_s32(values, num * DIV_MULT[den as usize]);
+        let rounded = vshrq_n_s32::<14>(vaddq_s32(
+            vaddq_s32(product, vshrq_n_s32::<31>(product)),
+            vdupq_n_s32(8192),
+        ));
+        let clipped = vminq_s32(
+            vmaxq_s32(rounded, vdupq_n_s32(-16_383)),
+            vdupq_n_s32(16_383),
+        );
+        [vgetq_lane_s32::<0>(clipped), vgetq_lane_s32::<1>(clipped)]
     }
 
     #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
@@ -2448,6 +2477,142 @@ mod neon {
             }
             dst = unsafe { dst.add(5) };
             remaining -= 1;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn fill_invalid_temporal_blocks_neon(dst: *mut u8, count: usize) {
+        const INVALID: [u8; 16] = [
+            0, 0x80, 0, 0x80, 0, 0, 0x80, 0, 0x80, 0, 0, 0x80, 0, 0x80, 0, 0,
+        ];
+        let pattern = unsafe { vld1q_u8(INVALID.as_ptr()) };
+        unsafe { write_temporal_blocks_neon(dst, pattern, count) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn temporal_mv_pattern_neon(mv: Mv, r#ref: i8) -> uint8x16_t {
+        let [y0, y1] = mv.y.to_le_bytes();
+        let [x0, x1] = mv.x.to_le_bytes();
+        let pattern = [y0, y1, x0, x1, r#ref as u8];
+        let bytes: [u8; 16] = core::array::from_fn(|index| pattern[index % pattern.len()]);
+        unsafe { vld1q_u8(bytes.as_ptr()) }
+    }
+
+    /// # Safety
+    ///
+    /// Implements the `load_tmvs` raw-pointer memory contract.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn load_tmvs_neon(
+        rf: &AsmRefMvsFrame,
+        mut tile_row_idx: i32,
+        col_start8: i32,
+        col_end8: i32,
+        row_start8: i32,
+        mut row_end8: i32,
+        rp_proj: *const FFISafe<DisjointMut<AlignedVec64<RefMvsTemporalBlock>>>,
+        rp_ref: *const FFISafe<[Option<DisjointMutArcSlice<RefMvsTemporalBlock>>; 7]>,
+    ) {
+        let rp_proj = unsafe { FFISafe::get(rp_proj) };
+        let rp_ref = unsafe { FFISafe::get(rp_ref) };
+        if rf.n_tile_threads == 1 {
+            tile_row_idx = 0;
+        }
+        row_end8 = cmp::min(row_end8, rf.ih8);
+        let col_start8i = cmp::max(col_start8 - 8, 0);
+        let col_end8i = cmp::min(col_end8 + 8, rf.iw8);
+        let stride = rf.rp_stride as usize;
+        let rp_proj_offset = 16 * stride * tile_row_idx as usize;
+        for y in row_start8..row_end8 {
+            let offset = rp_proj_offset + (y & 15) as usize * stride;
+            let dst = rp_proj
+                .index_mut(offset + col_start8 as usize..offset + col_end8 as usize)
+                .as_mut_ptr()
+                .cast::<u8>();
+            unsafe { fill_invalid_temporal_blocks_neon(dst, (col_end8 - col_start8) as usize) };
+        }
+        for n in 0..rf.n_mfmvs {
+            let ref2cur = rf.mfmv_ref2cur[n as usize];
+            if ref2cur == i32::MIN {
+                continue;
+            }
+            let r#ref = rf.mfmv_ref[n as usize];
+            let ref_sign = r#ref as i32 - 4;
+            let r = &*rp_ref[r#ref as usize].as_ref().unwrap().inner;
+            for y in row_start8..row_end8 {
+                let y_sb_align = y & !7;
+                let y_proj_start = cmp::max(y_sb_align, row_start8);
+                let y_proj_end = cmp::min(y_sb_align + 8, row_end8);
+                let mut x = col_start8i;
+                while x < col_end8i {
+                    let mut rbi = y as usize * stride + x as usize;
+                    let mut rb = *r.index(rbi);
+                    if rb.r#ref == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    let ref2ref = rf.mfmv_ref2ref[n as usize][(rb.r#ref - 1) as usize];
+                    if ref2ref == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    let rb_mv = rb.mv.into_aligned();
+                    let [dy, dx] = unsafe { mv_projection_neon(rb_mv, ref2cur, ref2ref) };
+                    let apply = |value: i32| {
+                        let magnitude = cmp::min(value.abs() >> 6, 255);
+                        if value ^ ref_sign < 0 {
+                            -magnitude
+                        } else {
+                            magnitude
+                        }
+                    };
+                    let mut pos_x = x + apply(dx);
+                    let pos_y = y + apply(dy);
+                    if pos_y >= y_proj_start && pos_y < y_proj_end {
+                        let pos = (pos_y & 15) as usize * stride;
+                        loop {
+                            let x_sb_align = x & !7;
+                            if pos_x >= cmp::max(x_sb_align - 8, col_start8)
+                                && pos_x < cmp::min(x_sb_align + 16, col_end8)
+                            {
+                                let mut dst_guard = rp_proj.index_mut(
+                                    rp_proj_offset + (pos as isize + pos_x as isize) as usize,
+                                );
+                                let dst = ptr::from_mut(&mut *dst_guard).cast::<u8>();
+                                let pattern =
+                                    unsafe { temporal_mv_pattern_neon(rb_mv, ref2ref as i8) };
+                                unsafe { write_temporal_blocks_neon(dst, pattern, 1) };
+                            }
+                            x += 1;
+                            if x >= col_end8i {
+                                break;
+                            }
+                            let previous = rb;
+                            rbi += 1;
+                            rb = *r.index(rbi);
+                            if rb != previous {
+                                break;
+                            }
+                            pos_x += 1;
+                        }
+                    } else {
+                        loop {
+                            x += 1;
+                            if x >= col_end8i {
+                                break;
+                            }
+                            let previous = rb;
+                            rbi += 1;
+                            rb = *r.index(rbi);
+                            if rb != previous {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2542,6 +2707,33 @@ mod neon {
 
         #[cfg(target_arch = "aarch64")]
         #[test]
+        fn mv_projection_neon_matches_scalar_oracle() {
+            for y in [-4095, -2048, -1, 0, 1, 2048, 4095] {
+                for x in [-4095, -2048, -1, 0, 1, 2048, 4095] {
+                    let mv = Mv { y, x };
+                    for num in -31..32 {
+                        for den in 1..32 {
+                            let got = unsafe { mv_projection_neon(mv, num, den) };
+                            let expected = super::super::mv_projection(mv, num, den);
+                            assert_eq!(got, [expected.y as i32, expected.x as i32]);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[test]
+        fn fill_invalid_temporal_blocks_neon_matches_layout() {
+            for count in [1, 2, 3, 4, 8, 16] {
+                let mut actual = vec![0xa5; count * 5];
+                unsafe { fill_invalid_temporal_blocks_neon(actual.as_mut_ptr(), count) };
+                assert_eq!(actual, [0, 0x80, 0, 0x80, 0].repeat(count));
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[test]
         fn save_tmvs_neon_selects_and_repeats_temporal_blocks() {
             fn candidate(mv0: Mv, ref0: i8, mv1: Mv, ref1: i8) -> Align16<RefMvsBlock> {
                 Align16(RefMvsBlock {
@@ -2628,22 +2820,11 @@ impl Rav1dRefmvsDSPContext {
         if flags.contains(CpuFlags::NEON) {
             self.splat_mv = splat_mv::Fn::new(neon::splat_mv_neon);
             self.save_tmvs = save_tmvs::Fn::new(neon::save_tmvs_neon);
+            #[cfg(target_arch = "aarch64")]
+            {
+                self.load_tmvs = load_tmvs::Fn::new(neon::load_tmvs_neon);
+            }
         }
-        self
-    }
-
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-    #[inline(always)]
-    const fn init_arm(mut self, flags: CpuFlags) -> Self {
-        if !flags.contains(CpuFlags::NEON) {
-            return self;
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.load_tmvs = load_tmvs::decl_fn!(fn dav1d_load_tmvs_neon);
-        }
-
         self
     }
 
@@ -2665,7 +2846,7 @@ impl Rav1dRefmvsDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                let context = self.init_arm(flags);
+                let context = self;
                 #[cfg(feature = "rust_simd")]
                 {
                     return context.init_rust_simd_arm(flags);
