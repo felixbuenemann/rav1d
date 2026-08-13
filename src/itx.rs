@@ -2395,10 +2395,111 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct8_sse41(input, col_min, col_max) };
+            let output = unsafe { dct8_sse2(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct4x16_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        coeff: &mut [BD::Coef],
+        bitdepth_max: i32,
+        bd: BD,
+    ) {
+        let row_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 7
+        };
+        let row_max = !row_min;
+        let col_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 5
+        };
+        let col_max = !col_min;
+        let rows: [[i32; 4]; 16] =
+            core::array::from_fn(|y| core::array::from_fn(|x| coeff[y + x * 16].as_::<i32>()));
+        let rows = unsafe { rows.map(|row| _mm_loadu_si128(row.as_ptr().cast())) };
+        let rows = rows.map(|row| unsafe { dct4_sse2(row, row_min, row_max) });
+        let rows = rows.map(|row| unsafe {
+            clip_range_i32_sse2(
+                _mm_srai_epi32::<1>(_mm_add_epi32(row, _mm_set1_epi32(1))),
+                col_min,
+                col_max,
+            )
+        });
+        coeff[..64].fill(0.into());
+        let max = bd.bitdepth_max().as_::<i32>();
+        for (y, value) in unsafe { dct16_sse2::<false>(rows, col_min, col_max) }
+            .into_iter()
+            .enumerate()
+        {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct16x4_sse2<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        coeff: &mut [BD::Coef],
+        bitdepth_max: i32,
+        bd: BD,
+    ) {
+        let row_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 7
+        };
+        let row_max = !row_min;
+        let col_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 5
+        };
+        let col_max = !col_min;
+        let mut tmp = [[0i32; 16]; 4];
+        let input: [__m128i; 16] = core::array::from_fn(|x| unsafe {
+            let lanes: [i32; 4] = core::array::from_fn(|lane| coeff[lane + x * 4].as_::<i32>());
+            _mm_loadu_si128(lanes.as_ptr().cast())
+        });
+        let output = unsafe { dct16_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
+            clip_range_i32_sse2(
+                _mm_srai_epi32::<1>(_mm_add_epi32(value, _mm_set1_epi32(1))),
+                col_min,
+                col_max,
+            )
+        });
+        for (x, value) in output.into_iter().enumerate() {
+            let mut lanes = [0i32; 4];
+            unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), value) };
+            for (lane, value) in lanes.into_iter().enumerate() {
+                tmp[lane][x] = value;
+            }
+        }
+        coeff[..64].fill(0.into());
+        let max = bd.bitdepth_max().as_::<i32>();
+        for x_base in (0..16).step_by(4) {
+            let columns: [__m128i; 4] = core::array::from_fn(|x| unsafe {
+                let lanes: [i32; 4] = core::array::from_fn(|y| tmp[y][x_base + x]);
+                dct4_sse2(_mm_loadu_si128(lanes.as_ptr().cast()), col_min, col_max)
+            });
+            let values = columns.map(|column| {
+                let mut lanes = [0; 4];
+                unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), column) };
+                lanes
+            });
+            for y in 0..4 {
+                let lanes: [i32; 4] = core::array::from_fn(|x| values[x][y]);
+                let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
+                unsafe {
+                    add_pixels_4_sse2::<BD>(row, _mm_loadu_si128(lanes.as_ptr().cast()), true, max)
+                };
             }
         }
     }
@@ -2454,7 +2555,7 @@ mod sse2 {
             });
             let output = match SECOND {
                 0 => input.map(|value| unsafe { identity_1d_sse2::<32>(value) }),
-                3 => unsafe { dct32_sse41::<false>(input, col_min, col_max) },
+                3 => unsafe { dct32_sse2::<false>(input, col_min, col_max) },
                 _ => unreachable!(),
             };
             for (y, value) in output.into_iter().enumerate() {
@@ -2492,7 +2593,7 @@ mod sse2 {
             });
             let output = match FIRST {
                 0 => input.map(|value| unsafe { identity_1d_sse2::<32>(value) }),
-                3 => unsafe { dct32_sse41::<false>(input, row_min, row_max) },
+                3 => unsafe { dct32_sse2::<false>(input, row_min, row_max) },
                 _ => unreachable!(),
             }
             .map(|value| unsafe {
@@ -2527,8 +2628,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct8x32_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct8x32_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2553,7 +2654,7 @@ mod sse2 {
                     core::array::from_fn(|lane| coeff[batch * 4 + lane + x * 32].as_::<i32>());
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct8_sse41(input, row_min, row_max) }.map(|value| unsafe {
+            let output = unsafe { dct8_sse2(input, row_min, row_max) }.map(|value| unsafe {
                 clip_range_i32_sse2(
                     _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                     col_min,
@@ -2575,7 +2676,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct32_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct32_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -2583,8 +2684,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct32x8_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct32x8_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2610,7 +2711,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct32_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct32_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                         col_min,
@@ -2632,7 +2733,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct8_sse41(input, col_min, col_max) };
+            let output = unsafe { dct8_sse2(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -2640,8 +2741,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct16x32_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct16x32_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2668,7 +2769,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct16_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct16_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<1>(_mm_add_epi32(value, _mm_set1_epi32(1))),
                         col_min,
@@ -2690,7 +2791,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct32_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct32_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -2698,8 +2799,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct32x16_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct32x16_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2726,7 +2827,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct32_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct32_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<1>(_mm_add_epi32(value, _mm_set1_epi32(1))),
                         col_min,
@@ -2748,7 +2849,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct16_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct16_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -2808,7 +2909,7 @@ mod sse2 {
             });
             let output = match SECOND {
                 0 => input.map(|value| unsafe { identity_1d_sse2::<32>(value) }),
-                3 => unsafe { dct32_sse41::<false>(input, col_min, col_max) },
+                3 => unsafe { dct32_sse2::<false>(input, col_min, col_max) },
                 _ => unreachable!(),
             };
             for (y, value) in output.into_iter().enumerate() {
@@ -2847,7 +2948,7 @@ mod sse2 {
             });
             let output = match FIRST {
                 0 => input.map(|value| unsafe { identity_1d_sse2::<32>(value) }),
-                3 => unsafe { dct32_sse41::<false>(input, row_min, row_max) },
+                3 => unsafe { dct32_sse2::<false>(input, row_min, row_max) },
                 _ => unreachable!(),
             }
             .map(|value| unsafe {
@@ -2882,8 +2983,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct64x16_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct64x16_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2915,7 +3016,7 @@ mod sse2 {
                 });
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, row_min, row_max) }.map(|value| unsafe {
+            let output = unsafe { dct64_sse2(input, row_min, row_max) }.map(|value| unsafe {
                 clip_range_i32_sse2(
                     _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                     col_min,
@@ -2937,7 +3038,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct16_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct16_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -2945,8 +3046,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct16x64_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct16x64_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -2973,7 +3074,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct16_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct16_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                         col_min,
@@ -2995,7 +3096,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, col_min, col_max) };
+            let output = unsafe { dct64_sse2(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3003,8 +3104,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct64x32_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct64x32_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -3034,7 +3135,7 @@ mod sse2 {
                 });
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, row_min, row_max) }.map(|value| unsafe {
+            let output = unsafe { dct64_sse2(input, row_min, row_max) }.map(|value| unsafe {
                 clip_range_i32_sse2(
                     _mm_srai_epi32::<1>(_mm_add_epi32(value, _mm_set1_epi32(1))),
                     col_min,
@@ -3056,7 +3157,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct32_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct32_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3064,8 +3165,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct32x64_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct32x64_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -3092,7 +3193,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct32_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct32_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<1>(_mm_add_epi32(value, _mm_set1_epi32(1))),
                         col_min,
@@ -3114,7 +3215,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, col_min, col_max) };
+            let output = unsafe { dct64_sse2(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3122,8 +3223,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct64x64_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct64x64_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -3153,7 +3254,7 @@ mod sse2 {
                 });
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, row_min, row_max) }.map(|value| unsafe {
+            let output = unsafe { dct64_sse2(input, row_min, row_max) }.map(|value| unsafe {
                 clip_range_i32_sse2(
                     _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                     col_min,
@@ -3175,7 +3276,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct64_sse41(input, col_min, col_max) };
+            let output = unsafe { dct64_sse2(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3183,8 +3284,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct16x16_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct16x16_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -3210,7 +3311,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct16_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct16_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                         col_min,
@@ -3232,7 +3333,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct16_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct16_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3299,8 +3400,8 @@ mod sse2 {
         }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    unsafe fn inv_txfm_add_dct32x32_sse41<BD: BitDepth>(
+    #[target_feature(enable = "sse2")]
+    unsafe fn inv_txfm_add_dct32x32_sse2<BD: BitDepth>(
         dst: Rav1dPictureDataComponentOffset,
         coeff: &mut [BD::Coef],
         bitdepth_max: i32,
@@ -3326,7 +3427,7 @@ mod sse2 {
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
             let output =
-                unsafe { dct32_sse41::<false>(input, row_min, row_max) }.map(|value| unsafe {
+                unsafe { dct32_sse2::<false>(input, row_min, row_max) }.map(|value| unsafe {
                     clip_range_i32_sse2(
                         _mm_srai_epi32::<2>(_mm_add_epi32(value, _mm_set1_epi32(2))),
                         col_min,
@@ -3348,7 +3449,7 @@ mod sse2 {
                 let values: [i32; 4] = core::array::from_fn(|lane| tmp[y][x_base + lane]);
                 unsafe { _mm_loadu_si128(values.as_ptr().cast()) }
             });
-            let output = unsafe { dct32_sse41::<false>(input, col_min, col_max) };
+            let output = unsafe { dct32_sse2::<false>(input, col_min, col_max) };
             for (y, value) in output.into_iter().enumerate() {
                 let row = dst + (y as isize * dst.pixel_stride::<BD>() + x_base as isize);
                 unsafe { add_pixels_4_sse2::<BD>(row, value, true, max) };
@@ -3605,11 +3706,66 @@ mod sse2 {
             unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
         let bd = BD::from_c(bitdepth_max);
         if eob >= 1 {
-            if (W, H) == (4, 4) {
-                unsafe { inv_txfm_add_dct4x4_sse2(dst, &mut coeff[..16], bitdepth_max, bd) };
-                return;
+            match (W, H) {
+                (4, 4) => unsafe {
+                    inv_txfm_add_dct4x4_sse2(dst, &mut coeff[..16], bitdepth_max, bd)
+                },
+                (4, 8) => unsafe {
+                    inv_txfm_add_dct4x8_sse2(dst, &mut coeff[..32], bitdepth_max, bd)
+                },
+                (8, 4) => unsafe {
+                    inv_txfm_add_dct8x4_sse2(dst, &mut coeff[..32], bitdepth_max, bd)
+                },
+                (4, 16) => unsafe {
+                    inv_txfm_add_dct4x16_sse2(dst, &mut coeff[..64], bitdepth_max, bd)
+                },
+                (16, 4) => unsafe {
+                    inv_txfm_add_dct16x4_sse2(dst, &mut coeff[..64], bitdepth_max, bd)
+                },
+                (8, 8) => unsafe {
+                    inv_txfm_add_dct8x8_sse2(dst, &mut coeff[..64], bitdepth_max, bd)
+                },
+                (8, 16) => unsafe {
+                    inv_txfm_add_dct8x16_sse2(dst, &mut coeff[..128], bitdepth_max, bd)
+                },
+                (16, 8) => unsafe {
+                    inv_txfm_add_dct16x8_sse2(dst, &mut coeff[..128], bitdepth_max, bd)
+                },
+                (16, 16) => unsafe {
+                    inv_txfm_add_dct16x16_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
+                },
+                (8, 32) => unsafe {
+                    inv_txfm_add_dct8x32_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
+                },
+                (32, 8) => unsafe {
+                    inv_txfm_add_dct32x8_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
+                },
+                (16, 32) => unsafe {
+                    inv_txfm_add_dct16x32_sse2(dst, &mut coeff[..512], bitdepth_max, bd)
+                },
+                (32, 16) => unsafe {
+                    inv_txfm_add_dct32x16_sse2(dst, &mut coeff[..512], bitdepth_max, bd)
+                },
+                (32, 32) => unsafe {
+                    inv_txfm_add_dct32x32_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
+                },
+                (64, 16) => unsafe {
+                    inv_txfm_add_dct64x16_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
+                },
+                (16, 64) => unsafe {
+                    inv_txfm_add_dct16x64_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
+                },
+                (64, 32) => unsafe {
+                    inv_txfm_add_dct64x32_sse2(dst, &mut coeff[..2048], bitdepth_max, bd)
+                },
+                (32, 64) => unsafe {
+                    inv_txfm_add_dct32x64_sse2(dst, &mut coeff[..2048], bitdepth_max, bd)
+                },
+                (64, 64) => unsafe {
+                    inv_txfm_add_dct64x64_sse2(dst, &mut coeff[..4096], bitdepth_max, bd)
+                },
+                _ => unreachable!("unsupported AV1 DCT-DCT transform size"),
             }
-            inv_txfm_add_rust::<W, H, DCT_DCT, BD>(dst, coeff, eob, bd);
             return;
         }
 
@@ -3712,43 +3868,43 @@ mod sse2 {
             (8, 4) => unsafe { inv_txfm_add_dct8x4_sse41(dst, &mut coeff[..32], bitdepth_max, bd) },
             (8, 8) => unsafe { inv_txfm_add_dct8x8_sse41(dst, &mut coeff[..64], bitdepth_max, bd) },
             (8, 16) => unsafe {
-                inv_txfm_add_dct8x16_sse41(dst, &mut coeff[..128], bitdepth_max, bd)
+                inv_txfm_add_dct8x16_sse2(dst, &mut coeff[..128], bitdepth_max, bd)
             },
             (16, 8) => unsafe {
-                inv_txfm_add_dct16x8_sse41(dst, &mut coeff[..128], bitdepth_max, bd)
+                inv_txfm_add_dct16x8_sse2(dst, &mut coeff[..128], bitdepth_max, bd)
             },
             (8, 32) => unsafe {
-                inv_txfm_add_dct8x32_sse41(dst, &mut coeff[..256], bitdepth_max, bd)
+                inv_txfm_add_dct8x32_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
             },
             (32, 8) => unsafe {
-                inv_txfm_add_dct32x8_sse41(dst, &mut coeff[..256], bitdepth_max, bd)
+                inv_txfm_add_dct32x8_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
             },
             (16, 32) => unsafe {
-                inv_txfm_add_dct16x32_sse41(dst, &mut coeff[..512], bitdepth_max, bd)
+                inv_txfm_add_dct16x32_sse2(dst, &mut coeff[..512], bitdepth_max, bd)
             },
             (32, 16) => unsafe {
-                inv_txfm_add_dct32x16_sse41(dst, &mut coeff[..512], bitdepth_max, bd)
+                inv_txfm_add_dct32x16_sse2(dst, &mut coeff[..512], bitdepth_max, bd)
             },
             (16, 16) => unsafe {
-                inv_txfm_add_dct16x16_sse41(dst, &mut coeff[..256], bitdepth_max, bd)
+                inv_txfm_add_dct16x16_sse2(dst, &mut coeff[..256], bitdepth_max, bd)
             },
             (32, 32) => unsafe {
-                inv_txfm_add_dct32x32_sse41(dst, &mut coeff[..1024], bitdepth_max, bd)
+                inv_txfm_add_dct32x32_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
             },
             (64, 16) => unsafe {
-                inv_txfm_add_dct64x16_sse41(dst, &mut coeff[..1024], bitdepth_max, bd)
+                inv_txfm_add_dct64x16_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
             },
             (16, 64) => unsafe {
-                inv_txfm_add_dct16x64_sse41(dst, &mut coeff[..1024], bitdepth_max, bd)
+                inv_txfm_add_dct16x64_sse2(dst, &mut coeff[..1024], bitdepth_max, bd)
             },
             (64, 32) => unsafe {
-                inv_txfm_add_dct64x32_sse41(dst, &mut coeff[..2048], bitdepth_max, bd)
+                inv_txfm_add_dct64x32_sse2(dst, &mut coeff[..2048], bitdepth_max, bd)
             },
             (32, 64) => unsafe {
-                inv_txfm_add_dct32x64_sse41(dst, &mut coeff[..2048], bitdepth_max, bd)
+                inv_txfm_add_dct32x64_sse2(dst, &mut coeff[..2048], bitdepth_max, bd)
             },
             (64, 64) => unsafe {
-                inv_txfm_add_dct64x64_sse41(dst, &mut coeff[..4096], bitdepth_max, bd)
+                inv_txfm_add_dct64x64_sse2(dst, &mut coeff[..4096], bitdepth_max, bd)
             },
             _ => unreachable!(),
         }
@@ -4548,8 +4704,117 @@ mod sse2 {
         }
 
         #[test]
+        fn dct_dct_sse2_paths_match_scalar_transform() {
+            #[repr(align(64))]
+            struct Aligned8([u8; 4096]);
+            #[repr(align(64))]
+            struct Aligned16([u16; 4096]);
+
+            macro_rules! check8 {
+                ($w:literal, $h:literal) => {{
+                    let mut scalar_pixels =
+                        Box::new(Aligned8(core::array::from_fn(|i| 80 + (i % 64) as u8)));
+                    let mut simd_pixels = Box::new(Aligned8(scalar_pixels.0));
+                    let scalar =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, $w);
+                    let simd =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut simd_pixels.0, $w);
+                    let coeff: Box<[i16; 4096]> =
+                        Box::new(core::array::from_fn(|i| (i as i32 * 23 - 2_933) as i16));
+                    let mut scalar_coeff = coeff.clone();
+                    let mut simd_coeff = coeff;
+                    let bd = BitDepth8::new(());
+                    inv_txfm_add_rust::<$w, $h, DCT_DCT, BitDepth8>(
+                        scalar.with_offset::<BitDepth8>(),
+                        &mut *scalar_coeff,
+                        3,
+                        bd,
+                    );
+                    itxfm::Fn::new(inv_txfm_add_dct_dct_sse2_erased::<$w, $h, BitDepth8>)
+                        .call::<BitDepth8>(
+                            simd.with_offset::<BitDepth8>(),
+                            &mut *simd_coeff,
+                            3,
+                            bd,
+                        );
+                    assert_eq!(simd_pixels.0, scalar_pixels.0, "{}x{} 8-bit", $w, $h);
+                    assert_eq!(simd_coeff, scalar_coeff, "{}x{} 8-bit", $w, $h);
+                }};
+            }
+
+            macro_rules! check16 {
+                ($w:literal, $h:literal) => {{
+                    let mut scalar_pixels =
+                        Box::new(Aligned16(core::array::from_fn(|i| 400 + (i % 128) as u16)));
+                    let mut simd_pixels = Box::new(Aligned16(scalar_pixels.0));
+                    let scalar =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, $w);
+                    let simd =
+                        Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut simd_pixels.0, $w);
+                    let coeff: Box<[i32; 4096]> =
+                        Box::new(core::array::from_fn(|i| i as i32 * 149 - 18_901));
+                    let mut scalar_coeff = coeff.clone();
+                    let mut simd_coeff = coeff;
+                    let bd = BitDepth16::new(1023);
+                    inv_txfm_add_rust::<$w, $h, DCT_DCT, BitDepth16>(
+                        scalar.with_offset::<BitDepth16>(),
+                        &mut *scalar_coeff,
+                        3,
+                        bd,
+                    );
+                    itxfm::Fn::new(inv_txfm_add_dct_dct_sse2_erased::<$w, $h, BitDepth16>)
+                                                        .call::<BitDepth16>(
+                                                            simd.with_offset::<BitDepth16>(),
+                                                            &mut *simd_coeff,
+                                                            3,
+                                                            bd,
+                                                        );
+                    assert_eq!(simd_pixels.0, scalar_pixels.0, "{}x{} 10-bit", $w, $h);
+                    assert_eq!(simd_coeff, scalar_coeff, "{}x{} 10-bit", $w, $h);
+                }};
+            }
+
+            check8!(4, 8);
+            check8!(8, 4);
+            check8!(4, 16);
+            check8!(16, 4);
+            check8!(8, 8);
+            check8!(8, 16);
+            check8!(16, 8);
+            check8!(16, 16);
+            check8!(8, 32);
+            check8!(32, 8);
+            check8!(16, 32);
+            check8!(32, 16);
+            check8!(32, 32);
+            check8!(64, 16);
+            check8!(16, 64);
+            check8!(64, 32);
+            check8!(32, 64);
+            check8!(64, 64);
+            check16!(4, 8);
+            check16!(8, 4);
+            check16!(4, 16);
+            check16!(16, 4);
+            check16!(8, 8);
+            check16!(8, 16);
+            check16!(16, 8);
+            check16!(16, 16);
+            check16!(8, 32);
+            check16!(32, 8);
+            check16!(16, 32);
+            check16!(32, 16);
+            check16!(32, 32);
+            check16!(64, 16);
+            check16!(16, 64);
+            check16!(64, 32);
+            check16!(32, 64);
+            check16!(64, 64);
+        }
+
+        #[test]
         fn dct4x8_and_dct8x4_sse41_match_scalar_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             #[repr(align(64))]
@@ -4736,7 +5001,7 @@ mod sse2 {
         }
 
         #[test]
-        fn dct32_sse41_matches_scalar_1d_transform() {
+        fn dct32_sse2_matches_scalar_1d_transform() {
             if !is_x86_feature_detected!("sse4.1") {
                 return;
             }
@@ -4747,7 +5012,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct32_sse41::<false>(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct32_sse2::<false>(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 32]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4769,7 +5034,7 @@ mod sse2 {
         }
 
         #[test]
-        fn dct16_sse41_matches_scalar_1d_transform() {
+        fn dct16_sse2_matches_scalar_1d_transform() {
             if !is_x86_feature_detected!("sse4.1") {
                 return;
             }
@@ -4780,7 +5045,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) }
             });
-            let output = unsafe { dct16_sse41::<false>(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct16_sse2::<false>(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 16]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4802,8 +5067,8 @@ mod sse2 {
         }
 
         #[test]
-        fn dct8_tx64_sse41_matches_scalar_1d_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+        fn dct8_tx64_sse2_matches_scalar_1d_transform() {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             fn scalar(mut c: [i32; 8]) -> [i32; 8] {
@@ -4846,7 +5111,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 _mm_loadu_si128(lanes.as_ptr().cast())
             });
-            let output = unsafe { dct8_tx64_sse41(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct8_tx64_sse2(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 8]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4859,8 +5124,8 @@ mod sse2 {
         }
 
         #[test]
-        fn dct16_tx64_sse41_matches_reduced_dct64_scalar_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+        fn dct16_tx64_sse2_matches_reduced_dct64_scalar_transform() {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             let inputs: [[i32; 16]; 4] = core::array::from_fn(|lane| {
@@ -4870,7 +5135,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 _mm_loadu_si128(lanes.as_ptr().cast())
             });
-            let output = unsafe { dct16_sse41::<true>(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct16_sse2::<true>(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 16]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4896,8 +5161,8 @@ mod sse2 {
         }
 
         #[test]
-        fn dct32_tx64_sse41_matches_reduced_dct64_scalar_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+        fn dct32_tx64_sse2_matches_reduced_dct64_scalar_transform() {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             let inputs: [[i32; 32]; 4] = core::array::from_fn(|lane| {
@@ -4907,7 +5172,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 _mm_loadu_si128(lanes.as_ptr().cast())
             });
-            let output = unsafe { dct32_sse41::<true>(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct32_sse2::<true>(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 32]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4933,8 +5198,8 @@ mod sse2 {
         }
 
         #[test]
-        fn dct64_sse41_matches_scalar_1d_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+        fn dct64_sse2_matches_scalar_1d_transform() {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             let inputs: [[i32; 64]; 4] = core::array::from_fn(|lane| {
@@ -4944,7 +5209,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][i]);
                 _mm_loadu_si128(lanes.as_ptr().cast())
             });
-            let output = unsafe { dct64_sse41(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct64_sse2(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 64]; 4];
             for (i, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
@@ -4967,7 +5232,7 @@ mod sse2 {
 
         #[test]
         fn adst16_sse41_matches_scalar_1d_transform() {
-            if !is_x86_feature_detected!("sse4.1") {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             let inputs: [[i32; 16]; 4] = core::array::from_fn(|lane| {
@@ -5703,8 +5968,8 @@ mod sse2 {
         }
 
         #[test]
-        fn dct64_sse41_matches_scalar_with_64x16_coefficient_limit() {
-            if !is_x86_feature_detected!("sse4.1") {
+        fn dct64_sse2_matches_scalar_with_64x16_coefficient_limit() {
+            if !is_x86_feature_detected!("sse2") {
                 return;
             }
             let inputs: [[i32; 64]; 4] = core::array::from_fn(|lane| {
@@ -5720,7 +5985,7 @@ mod sse2 {
                 let lanes: [i32; 4] = core::array::from_fn(|lane| inputs[lane][x]);
                 _mm_loadu_si128(lanes.as_ptr().cast())
             });
-            let output = unsafe { dct64_sse41(values, i16::MIN as i32, !i16::MIN as i32) };
+            let output = unsafe { dct64_sse2(values, i16::MIN as i32, !i16::MIN as i32) };
             let mut actual = [[0i32; 64]; 4];
             for (x, value) in output.into_iter().enumerate() {
                 let mut lanes = [0i32; 4];
