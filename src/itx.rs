@@ -18,14 +18,12 @@ use crate::include::common::intops::iclip;
 use crate::include::dav1d::picture::{
     FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
 };
-#[cfg(not(all(feature = "asm", target_feature = "neon")))]
-use crate::itx_1d::rav1d_inv_wht4_1d_c;
 use crate::itx_1d::{
     rav1d_inv_adst16_1d_c, rav1d_inv_adst4_1d_c, rav1d_inv_adst8_1d_c, rav1d_inv_dct16_1d_c,
     rav1d_inv_dct32_1d_c, rav1d_inv_dct4_1d_c, rav1d_inv_dct64_1d_c, rav1d_inv_dct8_1d_c,
     rav1d_inv_flipadst16_1d_c, rav1d_inv_flipadst4_1d_c, rav1d_inv_flipadst8_1d_c,
     rav1d_inv_identity16_1d_c, rav1d_inv_identity32_1d_c, rav1d_inv_identity4_1d_c,
-    rav1d_inv_identity8_1d_c,
+    rav1d_inv_identity8_1d_c, rav1d_inv_wht4_1d_c,
 };
 use crate::levels::{
     TxfmSize, TxfmType, ADST_ADST, ADST_DCT, ADST_FLIPADST, DCT_ADST, DCT_DCT, DCT_FLIPADST,
@@ -190,7 +188,6 @@ fn inv_txfm_add_rust<const W: usize, const H: usize, const TYPE: TxfmType, BD: B
         V_ADST => (Adst, Identity),
         V_FLIPADST => (FlipAdst, Identity),
 
-        #[cfg(not(all(feature = "asm", target_feature = "neon")))]
         WHT_WHT if (W, H) == (4, 4) => return inv_txfm_add_wht_wht_4x4_rust(dst, coeff, bd),
 
         _ => unreachable!(),
@@ -293,7 +290,6 @@ pub struct Rav1dInvTxfmDSPContext {
     pub itxfm_add: [[itxfm::Fn; N_TX_TYPES_PLUS_LL]; TxfmSize::COUNT],
 }
 
-#[cfg(not(all(feature = "asm", target_feature = "neon")))]
 fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
     coeff: &mut [BD::Coef],
@@ -14134,6 +14130,85 @@ mod neon {
     }
 }
 
+#[cfg(all(feature = "rust_simd", target_arch = "arm"))]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod neon_arm {
+    use std::arch::arm::{
+        int32x4_t, vaddq_s32, vcombine_s32, vdupq_n_s32, vget_high_s32, vget_low_s32,
+        vgetq_lane_s32, vld1q_s32, vsetq_lane_s32, vshrq_n_s32, vst1q_s32, vsubq_s32, vtrnq_s32,
+    };
+
+    use super::*;
+
+    #[target_feature(enable = "neon,v7")]
+    unsafe fn wht4_neon(values: int32x4_t) -> int32x4_t {
+        let in0 = vdupq_n_s32(vgetq_lane_s32::<0>(values));
+        let in1 = vdupq_n_s32(vgetq_lane_s32::<1>(values));
+        let in2 = vdupq_n_s32(vgetq_lane_s32::<2>(values));
+        let in3 = vdupq_n_s32(vgetq_lane_s32::<3>(values));
+        let t0 = vaddq_s32(in0, in1);
+        let t2 = vsubq_s32(in2, in3);
+        let t4 = vshrq_n_s32::<1>(vsubq_s32(t0, t2));
+        let t3 = vsubq_s32(t4, in3);
+        let t1 = vsubq_s32(t4, in1);
+        let mut out = vsetq_lane_s32::<0>(vgetq_lane_s32::<0>(vsubq_s32(t0, t3)), values);
+        out = vsetq_lane_s32::<1>(vgetq_lane_s32::<0>(t3), out);
+        out = vsetq_lane_s32::<2>(vgetq_lane_s32::<0>(t1), out);
+        vsetq_lane_s32::<3>(vgetq_lane_s32::<0>(vaddq_s32(t2, t1)), out)
+    }
+
+    #[target_feature(enable = "neon,v7")]
+    unsafe fn transpose_4x4_neon(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
+        let ab = vtrnq_s32(rows[0], rows[1]);
+        let cd = vtrnq_s32(rows[2], rows[3]);
+        [
+            vcombine_s32(vget_low_s32(ab.0), vget_low_s32(cd.0)),
+            vcombine_s32(vget_low_s32(ab.1), vget_low_s32(cd.1)),
+            vcombine_s32(vget_high_s32(ab.0), vget_high_s32(cd.0)),
+            vcombine_s32(vget_high_s32(ab.1), vget_high_s32(cd.1)),
+        ]
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon,v7")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_wht_wht_4x4_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let coeff = &mut coeff[..16];
+        let bd = BD::from_c(bitdepth_max);
+        let rows: [[i32; 4]; 4] =
+            core::array::from_fn(|y| core::array::from_fn(|x| coeff[y + x * 4].as_::<i32>() >> 2));
+        let rows = unsafe { rows.map(|row| vld1q_s32(row.as_ptr())) };
+        let rows = rows.map(|row| unsafe { wht4_neon(row) });
+        let rows = unsafe { transpose_4x4_neon(rows) };
+        let rows = rows.map(|row| unsafe { wht4_neon(row) });
+        let rows = unsafe { transpose_4x4_neon(rows) };
+        let mut values = [[0i32; 4]; 4];
+        for (row, values) in rows.into_iter().zip(&mut values) {
+            unsafe { vst1q_s32(values.as_mut_ptr(), row) };
+        }
+        coeff.fill(0.into());
+        for (y, values) in values.into_iter().enumerate() {
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(4);
+            for (dst, value) in row.iter_mut().zip(values) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + value);
+            }
+        }
+    }
+}
+
 #[cfg(all(
     feature = "asm",
     not(any(target_arch = "riscv64", target_arch = "riscv32"))
@@ -14509,12 +14584,10 @@ impl Rav1dInvTxfmDSPContext {
 
     #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
     #[inline(always)]
-    const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags, bpc: u8) -> Self {
+    const fn init_arm<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         if !flags.contains(CpuFlags::NEON) {
             return self;
         }
-
-        assign_itx_fn!(self, BD, 4, 4, wht_wht, WHT_WHT, neon);
 
         if BD::BITDEPTH == 16 && bpc != 10 {
             return self;
@@ -14546,6 +14619,18 @@ impl Rav1dInvTxfmDSPContext {
         }
 
         assign::<BD>(self)
+    }
+
+    #[cfg(all(feature = "rust_simd", target_arch = "arm"))]
+    #[inline(always)]
+    const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            let tx = TxfmSize::S4x4 as usize;
+            self.itxfm_add[tx][WHT_WHT as usize] =
+                itxfm::Fn::new(neon_arm::inv_txfm_add_wht_wht_4x4_neon_erased::<BD>);
+        }
+
+        self
     }
 
     #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
@@ -15153,18 +15238,32 @@ impl Rav1dInvTxfmDSPContext {
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
                 let context = self.init_arm::<BD>(flags, bpc);
+                #[cfg(all(feature = "rust_simd", target_arch = "arm"))]
+                {
+                    return context.init_rust_simd_arm::<BD>(flags);
+                }
                 #[cfg(all(feature = "rust_simd", target_arch = "aarch64"))]
                 {
                     return context.init_rust_simd_aarch64::<BD>(flags);
                 }
-                #[allow(unreachable_code)] // Unreachable when Rust SIMD is enabled on AArch64.
-                return context;
+                #[cfg(not(all(
+                    feature = "rust_simd",
+                    any(target_arch = "arm", target_arch = "aarch64")
+                )))]
+                {
+                    return context;
+                }
             }
         }
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "aarch64"))]
         {
             return self.init_rust_simd_aarch64::<BD>(flags);
+        }
+
+        #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "arm"))]
+        {
+            return self.init_rust_simd_arm::<BD>(flags);
         }
 
         #[cfg(all(not(feature = "asm"), feature = "rust_simd", target_arch = "x86_64"))]

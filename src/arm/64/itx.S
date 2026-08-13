@@ -596,34 +596,6 @@ endfunc
 .endr
 .endm
 
-function inv_txfm_add_wht_wht_4x4_8bpc_neon, export=1
-        mov             x15, x30
-        movi            v31.8h,  #0
-        ld1             {v16.4h,v17.4h,v18.4h,v19.4h}, [x2]
-        st1             {v31.8h}, [x2], #16
-
-        sshr            v16.4h,  v16.4h,  #2
-        sshr            v17.4h,  v17.4h,  #2
-        sshr            v18.4h,  v18.4h,  #2
-        sshr            v19.4h,  v19.4h,  #2
-
-        iwht4
-
-        st1             {v31.8h}, [x2], #16
-        transpose_4x4h  v16, v17, v18, v19, v20, v21, v22, v23
-
-        iwht4
-
-        ld1             {v0.s}[0], [x0], x1
-        ld1             {v0.s}[1], [x0], x1
-        ins             v16.d[1], v17.d[0]
-        ins             v18.d[1], v19.d[0]
-        ld1             {v1.s}[0], [x0], x1
-        ld1             {v1.s}[1], [x0], x1
-
-        b               L(itx_4x4_end)
-endfunc
-
 function inv_txfm_add_4x4_neon
         movi            v31.8h,  #0
         ld1             {v16.4h,v17.4h,v18.4h,v19.4h}, [x2]

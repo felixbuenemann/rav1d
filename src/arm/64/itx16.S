@@ -481,37 +481,6 @@ function inv_identity_4s_x4_neon
         ret
 endfunc
 
-function inv_txfm_add_wht_wht_4x4_16bpc_neon, export=1
-        mov             x15, x30
-        movi            v30.4s,  #0
-        movi            v31.4s,  #0
-        ld1             {v16.4s,v17.4s,v18.4s,v19.4s}, [x2]
-        st1             {v30.4s, v31.4s}, [x2], #32
-
-        sshr            v16.4s,  v16.4s,  #2
-        sshr            v17.4s,  v17.4s,  #2
-        sshr            v18.4s,  v18.4s,  #2
-        sshr            v19.4s,  v19.4s,  #2
-
-        iwht4
-
-        st1             {v30.4s, v31.4s}, [x2], #32
-        transpose_4x4s  v16, v17, v18, v19, v20, v21, v22, v23
-
-        iwht4
-
-        ld1             {v0.d}[0], [x0], x1
-        sqxtn           v16.4h,  v16.4s
-        ld1             {v0.d}[1], [x0], x1
-        sqxtn2          v16.8h,  v17.4s
-        ld1             {v1.d}[0], [x0], x1
-        sqxtn           v18.4h,  v18.4s
-        ld1             {v1.d}[1], [x0], x1
-        sqxtn2          v18.8h,  v19.4s
-
-        b               L(itx_4x4_end)
-endfunc
-
 // HBD inv_txfm_add_4x4_neon deviates from the common pattern with registers
 // x0-x4  external parameters
 // x5     function pointer to first transform

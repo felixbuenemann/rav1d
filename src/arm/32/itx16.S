@@ -540,38 +540,6 @@ function inv_identity_4s_x4_neon
         bx              lr
 endfunc
 
-function inv_txfm_add_wht_wht_4x4_16bpc_neon, export=1
-        push            {r4-r5,lr}
-        vpush           {q4-q5}
-        vmov.i16        q14, #0
-        vmov.i16        q15, #0
-        vld1.32         {q8,  q9},  [r2, :128]
-        vst1.32         {q14, q15}, [r2, :128]!
-        vshr.s32        q8,  q8,  #2
-        vld1.32         {q10, q11}, [r2, :128]
-        vshr.s32        q9,  q9,  #2
-        vshr.s32        q10, q10, #2
-        vshr.s32        q11, q11, #2
-
-        iwht4
-
-        vst1.32         {q14, q15}, [r2, :128]
-        transpose_4x4s  q8,  q9,  q10, q11, d16, d17, d18, d19, d20, d21, d22, d23
-
-        iwht4
-
-        vld1.16         {d0}, [r0, :64], r1
-        vqmovn.s32      d16, q8
-        vld1.16         {d1}, [r0, :64], r1
-        vqmovn.s32      d17, q9
-        vld1.16         {d2}, [r0, :64], r1
-        vqmovn.s32      d18, q10
-        vld1.16         {d3}, [r0, :64], r1
-        vqmovn.s32      d19, q11
-
-        b               L(itx_4x4_end)
-endfunc
-
 function inv_txfm_add_4x4_neon
         vmov.i16        q14, #0
         vmov.i16        q15, #0
