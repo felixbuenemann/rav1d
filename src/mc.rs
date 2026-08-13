@@ -11888,9 +11888,9 @@ mod neon {
     use neon_arch::{vpaddq_u16, vtrn1q_u64, vtrn2q_u64};
 
     use super::{
-        dav1d_obmc_masks, get_filter, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
-        Filter2d, Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, MID_STRIDE,
-        SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN, SEG_MASK_LEN,
+        dav1d_mc_warp_filter, dav1d_obmc_masks, get_filter, DynPixel, FFISafe,
+        FFISafeRav1dPictureDataComponentOffset, Filter2d, Rav1dPictureDataComponent, COMPINTER_LEN,
+        EMU_EDGE_LEN, MID_STRIDE, SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
 
     /// Direct translation of the AArch64 `avg` macro: load two vectors from
@@ -14072,6 +14072,296 @@ mod neon {
                 dy as usize,
                 bitdepth_max as u16,
                 filter,
+            )
+        };
+    }
+
+    #[inline]
+    fn warp_filter(phase: i32) -> &'static [i8; 8] {
+        &dav1d_mc_warp_filter[(64 + ((phase + 512) >> 10)) as usize]
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn dot_8_warp_mid_neon(mid: &[[i16; 8]], x: usize, filter: &[i8; 8]) -> i32 {
+        let samples = [
+            mid[0][x], mid[1][x], mid[2][x], mid[3][x], mid[4][x], mid[5][x], mid[6][x], mid[7][x],
+        ];
+        unsafe { dot_8_i16_neon(vld1q_s16(samples.as_ptr()), filter) }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn warp_8bpc_mid_neon(
+        mid: &mut [[i16; 8]; 15],
+        src: *const u8,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+    ) {
+        for y in 0..15 {
+            let src_row = unsafe { src.offset((y as isize - 3) * src_stride) };
+            let row_mx = mx + y as i32 * i32::from(abcd[1]);
+            for x in 0..8 {
+                let filter = warp_filter(row_mx + x as i32 * i32::from(abcd[0]));
+                mid[y][x] = ((unsafe { dot_8_u8_neon(src_row.offset(x as isize - 3), filter) } + 4)
+                    >> 3) as i16;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn warp_affine_8x8_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+    ) {
+        let mut mid = [[0i16; 8]; 15];
+        unsafe { warp_8bpc_mid_neon(&mut mid, src, src_stride, abcd, mx) };
+        for y in 0..8 {
+            let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                let value = (unsafe { dot_8_warp_mid_neon(&mid[y..], x, filter) } + 1024) >> 11;
+                unsafe { dst_row.add(x).write(value.clamp(0, 255) as u8) };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn warp_affine_8x8_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        unsafe {
+            warp_affine_8x8_8bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                abcd,
+                mx,
+                my,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn warp_affine_8x8t_8bpc_neon_inner(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const u8,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+    ) {
+        let mut mid = [[0i16; 8]; 15];
+        unsafe { warp_8bpc_mid_neon(&mut mid, src, src_stride, abcd, mx) };
+        for y in 0..8 {
+            let tmp_row = unsafe { tmp.add(y * tmp_stride) };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                let value = (unsafe { dot_8_warp_mid_neon(&mid[y..], x, filter) } + 64) >> 7;
+                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn warp_affine_8x8t_8bpc_neon(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        tmp_len: usize,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(tmp_len >= tmp_stride * 8);
+        unsafe {
+            warp_affine_8x8t_8bpc_neon_inner(tmp, tmp_stride, src.cast(), src_stride, abcd, mx, my)
+        };
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn warp_16bpc_mid_neon(
+        mid: &mut [[i16; 8]; 15],
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        bitdepth_max: u16,
+    ) {
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        for y in 0..15 {
+            let src_row = unsafe {
+                src.cast::<u8>()
+                    .offset((y as isize - 3) * src_stride)
+                    .cast::<u16>()
+            };
+            let row_mx = mx + y as i32 * i32::from(abcd[1]);
+            for x in 0..8 {
+                let filter = warp_filter(row_mx + x as i32 * i32::from(abcd[0]));
+                let value = unsafe { dot_8_u16_neon(src_row.offset(x as isize - 3), filter) };
+                mid[y][x] = match ib {
+                    4 => ((value + 4) >> 3) as i16,
+                    2 => ((value + 16) >> 5) as i16,
+                    _ => unreachable!(),
+                };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn warp_affine_8x8_16bpc_neon_inner(
+        dst: *mut u16,
+        dst_stride: isize,
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: u16,
+    ) {
+        let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+        let mut mid = [[0i16; 8]; 15];
+        unsafe { warp_16bpc_mid_neon(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        for y in 0..8 {
+            let dst_row = unsafe {
+                dst.cast::<u8>()
+                    .offset(y as isize * dst_stride)
+                    .cast::<u16>()
+            };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                let value = unsafe { dot_8_warp_mid_neon(&mid[y..], x, filter) };
+                let value = match ib {
+                    4 => (value + 1024) >> 11,
+                    2 => (value + 256) >> 9,
+                    _ => unreachable!(),
+                };
+                unsafe {
+                    dst_row
+                        .add(x)
+                        .write(value.clamp(0, i32::from(bitdepth_max)) as u16)
+                };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn warp_affine_8x8_16bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        unsafe {
+            warp_affine_8x8_16bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                abcd,
+                mx,
+                my,
+                bitdepth_max as u16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn warp_affine_8x8t_16bpc_neon_inner(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const u16,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: u16,
+    ) {
+        let mut mid = [[0i16; 8]; 15];
+        unsafe { warp_16bpc_mid_neon(&mut mid, src, src_stride, abcd, mx, bitdepth_max) };
+        for y in 0..8 {
+            let tmp_row = unsafe { tmp.add(y * tmp_stride) };
+            let row_my = my + y as i32 * i32::from(abcd[3]);
+            for x in 0..8 {
+                let filter = warp_filter(row_my + x as i32 * i32::from(abcd[2]));
+                let value = (unsafe { dot_8_warp_mid_neon(&mid[y..], x, filter) } + 64) >> 7;
+                unsafe { tmp_row.add(x).write(value as i16 - 8192) };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn warp_affine_8x8t_16bpc_neon(
+        tmp: *mut i16,
+        tmp_stride: usize,
+        src: *const DynPixel,
+        src_stride: isize,
+        abcd: &[i16; 4],
+        mx: i32,
+        my: i32,
+        bitdepth_max: c_int,
+        tmp_len: usize,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(matches!(bitdepth_max, 1023 | 4095));
+        assert!(tmp_len >= tmp_stride * 8);
+        unsafe {
+            warp_affine_8x8t_16bpc_neon_inner(
+                tmp,
+                tmp_stride,
+                src.cast(),
+                src_stride,
+                abcd,
+                mx,
+                my,
+                bitdepth_max as u16,
             )
         };
     }
@@ -18851,6 +19141,145 @@ mod neon_tests {
             assert_eq!(got_tmp, expected_tmp, "bdmax={bitdepth_max}");
         }
     }
+
+    #[test]
+    fn warp_8bpc_neon_matches_scalar_formula() {
+        const SRC_STRIDE: usize = 32;
+        const DST_STRIDE: usize = 12;
+        const TMP_STRIDE: usize = 11;
+        const ABCD: [i16; 4] = [99, -57, 73, 51];
+        let src = (0..SRC_STRIDE * 15)
+            .map(|i| ((i * 53 + 37) & 255) as u8)
+            .collect::<Vec<_>>();
+        let mut mid = [[0i16; 8]; 15];
+        for y in 0..15 {
+            let row_mx = y as i32 * i32::from(ABCD[1]);
+            for x in 0..8 {
+                let filter = &dav1d_mc_warp_filter
+                    [(64 + ((row_mx + x as i32 * i32::from(ABCD[0]) + 512) >> 10)) as usize];
+                let sum = (0..8)
+                    .map(|tap| i32::from(src[y * SRC_STRIDE + x + tap]) * i32::from(filter[tap]))
+                    .sum::<i32>();
+                mid[y][x] = ((sum + 4) >> 3) as i16;
+            }
+        }
+        let mut expected_dst = vec![0xa5; DST_STRIDE * 8];
+        let mut expected_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+        for y in 0..8 {
+            let row_my = y as i32 * i32::from(ABCD[3]);
+            for x in 0..8 {
+                let filter = &dav1d_mc_warp_filter
+                    [(64 + ((row_my + x as i32 * i32::from(ABCD[2]) + 512) >> 10)) as usize];
+                let sum = (0..8)
+                    .map(|tap| i32::from(mid[y + tap][x]) * i32::from(filter[tap]))
+                    .sum::<i32>();
+                expected_dst[y * DST_STRIDE + x] = ((sum + 1024) >> 11).clamp(0, 255) as u8;
+                expected_tmp[y * TMP_STRIDE + x] = ((sum + 64) >> 7) as i16 - 8192;
+            }
+        }
+        let mut got_dst = vec![0xa5; DST_STRIDE * 8];
+        let mut got_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+        // SAFETY: the source has 3-pixel padding on all sides of the 8x8 warp block.
+        unsafe {
+            neon::warp_affine_8x8_8bpc_neon_inner(
+                got_dst.as_mut_ptr(),
+                DST_STRIDE as isize,
+                src.as_ptr().add(3 * SRC_STRIDE + 3),
+                SRC_STRIDE as isize,
+                &ABCD,
+                0,
+                0,
+            );
+            neon::warp_affine_8x8t_8bpc_neon_inner(
+                got_tmp.as_mut_ptr(),
+                TMP_STRIDE,
+                src.as_ptr().add(3 * SRC_STRIDE + 3),
+                SRC_STRIDE as isize,
+                &ABCD,
+                0,
+                0,
+            );
+        }
+        assert_eq!(got_dst, expected_dst);
+        assert_eq!(got_tmp, expected_tmp);
+    }
+
+    #[test]
+    fn warp_16bpc_neon_matches_scalar_formula() {
+        const SRC_STRIDE: usize = 32;
+        const DST_STRIDE: usize = 12;
+        const TMP_STRIDE: usize = 11;
+        const ABCD: [i16; 4] = [99, -57, 73, 51];
+        for bitdepth_max in [1023u16, 4095] {
+            let ib = if bitdepth_max == 1023 { 4 } else { 2 };
+            let src = (0..SRC_STRIDE * 15)
+                .map(|i| ((i * 997 + 113) as u16) & bitdepth_max)
+                .collect::<Vec<_>>();
+            let mut mid = [[0i16; 8]; 15];
+            for y in 0..15 {
+                let row_mx = y as i32 * i32::from(ABCD[1]);
+                for x in 0..8 {
+                    let filter = &dav1d_mc_warp_filter
+                        [(64 + ((row_mx + x as i32 * i32::from(ABCD[0]) + 512) >> 10)) as usize];
+                    let sum = (0..8)
+                        .map(|tap| {
+                            i32::from(src[y * SRC_STRIDE + x + tap]) * i32::from(filter[tap])
+                        })
+                        .sum::<i32>();
+                    mid[y][x] = match ib {
+                        4 => ((sum + 4) >> 3) as i16,
+                        2 => ((sum + 16) >> 5) as i16,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+            let mut expected_dst = vec![0xa5a5; DST_STRIDE * 8];
+            let mut expected_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+            for y in 0..8 {
+                let row_my = y as i32 * i32::from(ABCD[3]);
+                for x in 0..8 {
+                    let filter = &dav1d_mc_warp_filter
+                        [(64 + ((row_my + x as i32 * i32::from(ABCD[2]) + 512) >> 10)) as usize];
+                    let sum = (0..8)
+                        .map(|tap| i32::from(mid[y + tap][x]) * i32::from(filter[tap]))
+                        .sum::<i32>();
+                    expected_dst[y * DST_STRIDE + x] = match ib {
+                        4 => ((sum + 1024) >> 11).clamp(0, i32::from(bitdepth_max)) as u16,
+                        2 => ((sum + 256) >> 9).clamp(0, i32::from(bitdepth_max)) as u16,
+                        _ => unreachable!(),
+                    };
+                    expected_tmp[y * TMP_STRIDE + x] = ((sum + 64) >> 7) as i16 - 8192;
+                }
+            }
+            let mut got_dst = vec![0xa5a5; DST_STRIDE * 8];
+            let mut got_tmp = vec![0xa5a5u16 as i16; TMP_STRIDE * 8];
+            // SAFETY: the source has 3-pixel padding on all sides of the 8x8 warp block.
+            unsafe {
+                neon::warp_affine_8x8_16bpc_neon_inner(
+                    got_dst.as_mut_ptr(),
+                    (DST_STRIDE * size_of::<u16>()) as isize,
+                    src.as_ptr().add(3 * SRC_STRIDE + 3),
+                    (SRC_STRIDE * size_of::<u16>()) as isize,
+                    &ABCD,
+                    0,
+                    0,
+                    bitdepth_max,
+                );
+                neon::warp_affine_8x8t_16bpc_neon_inner(
+                    got_tmp.as_mut_ptr(),
+                    TMP_STRIDE,
+                    src.as_ptr().add(3 * SRC_STRIDE + 3),
+                    (SRC_STRIDE * size_of::<u16>()) as isize,
+                    &ABCD,
+                    0,
+                    0,
+                    bitdepth_max,
+                );
+            }
+            assert_eq!(got_dst, expected_dst, "bdmax={bitdepth_max}");
+            assert_eq!(got_tmp, expected_tmp, "bdmax={bitdepth_max}");
+        }
+    }
 }
 
 fn w_avg_rust<BD: BitDepth>(
@@ -20680,6 +21109,8 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::SmoothRegular8Tap as usize }>), Smooth8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::Smooth8Tap as usize }>), SmoothSharp8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::SmoothSharp8Tap as usize }>),
                 SharpRegular8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::SharpRegular8Tap as usize }>), SharpSmooth8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::SharpSmooth8Tap as usize }>), Sharp8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_8bpc_neon::<{ Filter2d::Sharp8Tap as usize }>), Bilinear => mct_scaled::Fn::new(neon::prep_bilin_scaled_8bpc_neon),
             });
+            self.warp8x8 = warp8x8::Fn::new(neon::warp_affine_8x8_8bpc_neon);
+            self.warp8x8t = warp8x8t::Fn::new(neon::warp_affine_8x8t_8bpc_neon);
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(neon::put_bilin_8bpc_neon),
@@ -20730,6 +21161,8 @@ impl Rav1dMCDSPContext {
                 SmoothRegular8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::SmoothRegular8Tap as usize }>), Smooth8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::Smooth8Tap as usize }>), SmoothSharp8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::SmoothSharp8Tap as usize }>),
                 SharpRegular8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::SharpRegular8Tap as usize }>), SharpSmooth8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::SharpSmooth8Tap as usize }>), Sharp8Tap => mct_scaled::Fn::new(neon::prep_8tap_scaled_16bpc_neon::<{ Filter2d::Sharp8Tap as usize }>), Bilinear => mct_scaled::Fn::new(neon::prep_bilin_scaled_16bpc_neon),
             });
+            self.warp8x8 = warp8x8::Fn::new(neon::warp_affine_8x8_16bpc_neon);
+            self.warp8x8t = warp8x8t::Fn::new(neon::warp_affine_8x8t_16bpc_neon);
             self.mc = self.mc.with_index(
                 Filter2d::Bilinear as usize,
                 mc::Fn::new(neon::put_bilin_16bpc_neon),
