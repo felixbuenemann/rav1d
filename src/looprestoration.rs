@@ -2053,6 +2053,38 @@ mod neon_intrinsics {
 
     #[target_feature(enable = "neon")]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn apply_weighted_2<BD: BitDepth>(
+        p: Rav1dPictureDataComponentOffset,
+        filtered0: &[BD::Coef; 64 * 384],
+        filtered1: &[BD::Coef; 64 * 384],
+        w: usize,
+        h: usize,
+        weight0: i16,
+        weight1: i16,
+        bd: BD,
+    ) {
+        for y in 0..h {
+            for x in (0..w).step_by(4) {
+                let dst = p + (y as isize * p.pixel_stride::<BD>() + x as isize);
+                let original = unsafe { load_pixels_4::<BD>(dst.as_ptr::<BD>()) };
+                let filtered0 = unsafe { load_coef_4::<BD>(filtered0, y * 384 + x) };
+                let filtered1 = unsafe { load_coef_4::<BD>(filtered1, y * 384 + x) };
+                let delta = vshrq_n_s32::<11>(vaddq_s32(
+                    vaddq_s32(
+                        vmulq_n_s32(filtered0, weight0 as i32),
+                        vmulq_n_s32(filtered1, weight1 as i32),
+                    ),
+                    vdupq_n_s32(1 << 10),
+                ));
+                unsafe {
+                    store_pixels_4::<BD>(dst.as_mut_ptr::<BD>(), vaddq_s32(original, delta), bd)
+                };
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
     fn sgr_3x3<BD: BitDepth>(
         p: Rav1dPictureDataComponentOffset,
         left: &[LeftPixelRow<BD::Pixel>],
@@ -2091,6 +2123,29 @@ mod neon_intrinsics {
         let sgr = params.sgr();
         selfguided_filter_5x5(&mut filtered, &tmp, w, h, sgr.s0, bd);
         apply_weighted_1(p, &filtered, w, h, sgr.w0, bd);
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    fn sgr_mix<BD: BitDepth>(
+        p: Rav1dPictureDataComponentOffset,
+        left: &[LeftPixelRow<BD::Pixel>],
+        lpf: &DisjointMut<AlignedVec64<u8>>,
+        lpf_off: isize,
+        w: usize,
+        h: usize,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bd: BD,
+    ) {
+        let mut tmp = [0.as_(); (64 + 3 + 3) * REST_UNIT_STRIDE];
+        let mut filtered0 = [0.as_(); 64 * 384];
+        let mut filtered1 = [0.as_(); 64 * 384];
+        padding::<BD>(&mut tmp, p, left, lpf, lpf_off, w, h, edges);
+        let sgr = params.sgr();
+        selfguided_filter_5x5(&mut filtered0, &tmp, w, h, sgr.s0, bd);
+        selfguided_filter_3x3(&mut filtered1, &tmp, w, h, sgr.s1, bd);
+        apply_weighted_2(p, &filtered0, &filtered1, w, h, sgr.w0, sgr.w1, bd);
     }
 
     /// # Safety
@@ -2148,6 +2203,38 @@ mod neon_intrinsics {
         let lpf_off = reconstruct_lpf_offset::<BD>(lpf, lpf_ptr.cast());
         let left = unsafe { slice::from_raw_parts(left.cast(), h as usize) };
         sgr_5x5(
+            p,
+            left,
+            lpf,
+            lpf_off,
+            w as usize,
+            h as usize,
+            params,
+            edges,
+            BD::from_c(bitdepth_max),
+        );
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn sgr_mix_erased<BD: BitDepth>(
+        _p_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        left: *const LeftPixelRow<DynPixel>,
+        lpf_ptr: *const DynPixel,
+        w: c_int,
+        h: c_int,
+        params: &LooprestorationParams,
+        edges: LrEdgeFlags,
+        bitdepth_max: c_int,
+        p: FFISafeRav1dPictureDataComponentOffset,
+        lpf: *const FFISafe<DisjointMut<AlignedVec64<u8>>>,
+    ) {
+        let p = unsafe { FFISafe::from_with_offset(p) };
+        let lpf = unsafe { FFISafe::get(lpf) };
+        let lpf_off = reconstruct_lpf_offset::<BD>(lpf, lpf_ptr.cast());
+        let left = unsafe { slice::from_raw_parts(left.cast(), h as usize) };
+        sgr_mix(
             p,
             left,
             lpf,
@@ -2419,6 +2506,94 @@ mod neon_intrinsics {
             );
             unsafe {
                 sgr_5x5(
+                    neon.with_offset::<BitDepth16>(),
+                    &left,
+                    &neon_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                )
+            };
+            assert_eq!(neon_pixels.0, scalar_pixels.0, "10-bit");
+        }
+
+        #[test]
+        fn sgr_mix_neon_matches_scalar_without_external_edges() {
+            const W: usize = 8;
+            const H: usize = 8;
+            let mut params = LooprestorationParams::default();
+            *params.sgr_mut() = LooprestorationParamsSgr {
+                s0: 140,
+                s1: 323,
+                w0: 56,
+                w1: 47,
+            };
+            let mut scalar_lpf = AlignedVec64::new();
+            scalar_lpf.resize(1, 0);
+            let mut neon_lpf = AlignedVec64::new();
+            neon_lpf.resize(1, 0);
+            let scalar_lpf = DisjointMut::new(scalar_lpf);
+            let neon_lpf = DisjointMut::new(neon_lpf);
+
+            #[repr(align(64))]
+            struct Aligned8([u8; W * H]);
+            let mut scalar_pixels = Aligned8(core::array::from_fn(|i| 32 + (i % 192) as u8));
+            let mut neon_pixels = Aligned8(scalar_pixels.0);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut scalar_pixels.0, W);
+            let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut neon_pixels.0, W);
+            let left = [[0u8; 4]; H];
+            let bd = BitDepth8::new(());
+            sgr_mix_rust(
+                scalar.with_offset::<BitDepth8>(),
+                &left,
+                &scalar_lpf,
+                0,
+                W,
+                H,
+                &params,
+                LrEdgeFlags::empty(),
+                bd,
+            );
+            unsafe {
+                sgr_mix(
+                    neon.with_offset::<BitDepth8>(),
+                    &left,
+                    &neon_lpf,
+                    0,
+                    W,
+                    H,
+                    &params,
+                    LrEdgeFlags::empty(),
+                    bd,
+                )
+            };
+            assert_eq!(neon_pixels.0, scalar_pixels.0, "8-bit");
+
+            #[repr(align(64))]
+            struct Aligned16([u16; W * H]);
+            let mut scalar_pixels =
+                Aligned16(core::array::from_fn(|i| ((i * 977 + 128) & 1023) as u16));
+            let mut neon_pixels = Aligned16(scalar_pixels.0);
+            let scalar = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut scalar_pixels.0, W);
+            let neon = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut neon_pixels.0, W);
+            let left = [[0u16; 4]; H];
+            let bd = BitDepth16::new(1023);
+            sgr_mix_rust(
+                scalar.with_offset::<BitDepth16>(),
+                &left,
+                &scalar_lpf,
+                0,
+                W,
+                H,
+                &params,
+                LrEdgeFlags::empty(),
+                bd,
+            );
+            unsafe {
+                sgr_mix(
                     neon.with_offset::<BitDepth16>(),
                     &left,
                     &neon_lpf,
@@ -5462,6 +5637,8 @@ impl Rav1dLoopRestorationDSPContext {
                     loop_restoration_filter::Fn::new(neon_intrinsics::sgr_5x5_erased::<BD>);
                 self.sgr[1] =
                     loop_restoration_filter::Fn::new(neon_intrinsics::sgr_3x3_erased::<BD>);
+                self.sgr[2] =
+                    loop_restoration_filter::Fn::new(neon_intrinsics::sgr_mix_erased::<BD>);
             }
         }
         self
