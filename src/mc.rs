@@ -11861,30 +11861,32 @@ mod neon {
         vget_high_u8, vget_lane_u32, vget_low_s16, vget_low_s8, vget_low_u16, vget_low_u8,
         vld1_dup_u16, vld1_dup_u32, vld1_dup_u8, vld1_lane_u16, vld1_lane_u32, vld1_s16,
         vld1_u16, vld1_u8, vld1q_dup_u8, vld1q_dup_u16, vld1q_s16, vld1q_u16, vld1q_u8,
-        vld2_dup_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16, vmlal_n_s16, vmlal_s16,
-        vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_s8, vmovl_u16, vmovl_u8, vmovn_s32,
-        vmovn_u16, vmull_n_s16, vmull_s16, vmull_u16, vmull_u8, vmulq_s32, vmulq_u8,
-        vneg_s8, vnegq_s16, vnegq_s8, vqaddq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16,
-        vqmovn_u32, vqmovun_s16, vqmovun_s32, vqrdmulh_s16, vqrdmulhq_s16, vqrshrun_n_s16,
-        vqsubq_s16, vreinterpret_s16_u16, vreinterpret_s8_u8, vreinterpret_u16_s16,
-        vreinterpret_u16_u32, vreinterpret_u16_u8, vreinterpret_u32_u16, vreinterpret_u32_u8,
-        vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
-        vreinterpretq_s8_u8, vreinterpretq_u16_s16, vreinterpretq_u16_u64,
-        vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16, vrshlq_s32, vrshrn_n_u16,
-        vshl_n_s16, vshll_n_u8, vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16,
-        vshrq_n_s32, vshrq_n_u16, vshrq_n_u32, vst1_lane_u16, vst1_lane_u32, vst1_lane_u8,
-        vst1_u16, vst1_u8, vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16,
-        vsub_u16, vsub_u8, vsubq_s16, vsubq_u16, vsubq_u8, vsubl_s16, vhsub_u8, vzip_u8,
+        vld2_dup_u8, vext_u8, vextq_u8, vmaxq_s16, vmin_u16, vminq_s16, vminq_u16,
+        vmlal_n_s16, vmlal_s16, vmlal_u16, vmlal_u8, vmlaq_s32, vmovl_s16, vmovl_s8,
+        vmovl_u16, vmovl_u8, vmovn_s32, vmovn_u16, vmull_n_s16, vmull_s16, vmull_u16,
+        vmull_u8, vmulq_n_s16, vmulq_s32, vmulq_u16, vmulq_u8, vneg_s8, vnegq_s16,
+        vnegq_s8, vqaddq_s16, vqdmulhq_s16, vqmovn_s32, vqmovn_u16, vqmovn_u32,
+        vqmovun_s16, vqmovun_s32, vqrdmulh_s16, vqrdmulhq_s16, vqrshrn_n_u16,
+        vqrshrun_n_s16, vqsubq_s16, vqsubq_u16, vreinterpret_s16_u16, vreinterpret_s8_u8,
+        vreinterpret_u16_s16, vreinterpret_u16_u32, vreinterpret_u16_u8, vreinterpret_u32_u16,
+        vreinterpret_u32_u8, vreinterpret_u8_u16, vreinterpret_u8_u32, vreinterpretq_s16_u16,
+        vreinterpretq_s32_u32, vreinterpretq_s8_u8, vreinterpretq_u16_s16,
+        vreinterpretq_u16_u64, vreinterpretq_u32_u8, vreinterpretq_u64_s16, vrshlq_s16,
+        vrshlq_s32, vrshrn_n_u16, vrshrq_n_u16, vshl_n_s16, vshll_n_u8, vshlq_n_s16,
+        vshlq_n_u16, vshlq_s16, vshrq_n_s16, vshrq_n_s32, vshrq_n_u16, vshrq_n_u32,
+        vst1_lane_u16, vst1_lane_u32, vst1_lane_u8, vst1_s16, vst1_u16, vst1_u8,
+        vst1q_lane_u32, vst1q_s16, vst1q_u16, vst1q_u8, vsub_s16, vsub_u16, vsub_u8,
+        vsubq_s16, vsubq_u16, vsubq_u8, vsubl_s16, vhsub_u8, vzip_u8,
     };
-    #[cfg(target_arch = "aarch64")]
-    use neon_arch::{vpaddq_u16, vtrn1q_u64, vtrn2q_u64};
     #[cfg(target_arch = "arm")]
     use neon_arch::{vadd_u16, vpadd_u16};
+    #[cfg(target_arch = "aarch64")]
+    use neon_arch::{vpaddq_u16, vtrn1q_u64, vtrn2q_u64};
 
     use super::{
         dav1d_obmc_masks, DynPixel, FFISafe, FFISafeRav1dPictureDataComponentOffset,
-        Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, SCRATCH_INTER_INTRA_BUF_LEN,
-        SCRATCH_LAP_LEN, SEG_MASK_LEN,
+        Rav1dPictureDataComponent, COMPINTER_LEN, EMU_EDGE_LEN, MID_STRIDE,
+        SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN, SEG_MASK_LEN,
     };
 
     /// Direct translation of the AArch64 `avg` macro: load two vectors from
@@ -11901,6 +11903,403 @@ mod neon {
             vqrshrun_n_s16::<5>(vaddq_s16(tmp1_lo, tmp2_lo)),
             vqrshrun_n_s16::<5>(vaddq_s16(tmp1_hi, tmp2_hi)),
         )
+    }
+
+    /// The bilinear assembly has no general tail loop: it dispatches to the
+    /// 2/4/8/16-wide schedules below.  Keep the same fixed shapes so that an
+    /// asm-backed width can never silently enter scalar Rust.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_8bpc_block(src: *const u8, w: usize, x: usize) -> (uint8x8_t, uint8x8_t) {
+        match w {
+            // Matches the 32-bit replicated load used by the 2-wide assembly
+            // path; lanes 0 and 1 hold the two valid pixels.
+            2 => (
+                vreinterpret_u8_u32(unsafe { vld1_dup_u32(src.cast()) }),
+                vdup_n_u8(0),
+            ),
+            // The 4-wide path deliberately loads a d register, including the
+            // padding bytes used by the original NEON implementation.
+            4 => (unsafe { vld1_u8(src) }, vdup_n_u8(0)),
+            8 => {
+                let pixels = unsafe { vld1q_u8(src) };
+                (vget_low_u8(pixels), vget_high_u8(pixels))
+            }
+            16..=128 => {
+                let pixels = unsafe { vld1q_u8(src.add(x)) };
+                (vget_low_u8(pixels), vget_high_u8(pixels))
+            }
+            _ => unreachable!("bilinear MC widths are assembly-dispatched"),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_h_8bpc_block(
+        src: *const u8,
+        w: usize,
+        x: usize,
+        x0: uint8x8_t,
+        x1: uint8x8_t,
+    ) -> (uint16x8_t, uint16x8_t) {
+        let (lo, hi) = unsafe { bilin_8bpc_block(src, w, x) };
+        let (next_lo, next_hi) = match w {
+            2 | 4 => (vext_u8::<1>(lo, lo), vdup_n_u8(0)),
+            8 => (vext_u8::<1>(lo, hi), vdup_n_u8(0)),
+            16..=128 => {
+                // This is the d-register look-ahead used by the 16-wide loop:
+                // it reads exactly the eight padded bytes after the block.
+                let tail = unsafe { vld1_u8(src.add(x + 16)) };
+                (vext_u8::<1>(lo, hi), vext_u8::<1>(hi, tail))
+            }
+            _ => unreachable!(),
+        };
+        (
+            vmlal_u8(vmull_u8(lo, x0), next_lo, x1),
+            vmlal_u8(vmull_u8(hi, x0), next_hi, x1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_v_8bpc_block(
+        top: uint8x8_t,
+        bottom: uint8x8_t,
+        y0: uint8x8_t,
+        y1: uint8x8_t,
+    ) -> uint16x8_t {
+        vmlal_u8(vmull_u8(top, y0), bottom, y1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_hv_8bpc_block(
+        top: uint16x8_t,
+        bottom: uint16x8_t,
+        y0: uint16x8_t,
+        y1: uint16x8_t,
+    ) -> uint16x8_t {
+        vaddq_u16(vmulq_u16(top, y0), vmulq_u16(bottom, y1))
+    }
+
+    // Shared by the scaled-bilinear port below.  Retain its original vector
+    // arithmetic while the scaled path is audited in its own owning commit.
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn bilin_v_8bpc_neon(
+        top: int16x4_t,
+        bottom: int16x4_t,
+        my: i16,
+        shift: u32,
+        round: i32,
+    ) -> int16x4_t {
+        let sum = vmlal_n_s16(vmull_n_s16(top, 16 - my), bottom, my);
+        let sum = vaddq_s32(sum, vdupq_n_s32(round));
+        let shifted = match shift {
+            0 => sum,
+            4 => vshrq_n_s32::<4>(sum),
+            8 => vshrq_n_s32::<8>(sum),
+            _ => unreachable!(),
+        };
+        vqmovn_s32(shifted)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn store_bilin_8bpc_neon(dst: *mut u8, values: int16x4_t) {
+        let pixels = vqmovun_s16(vcombine_s16(values, vdup_n_s16(0)));
+        unsafe {
+            dst.cast::<u32>()
+                .write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(pixels)))
+        };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn store_bilin_put_8bpc_neon(dst: *mut u8, w: usize, lo: uint8x8_t, hi: uint8x8_t) {
+        match w {
+            2 => unsafe { vst1_lane_u16::<0>(dst.cast(), vreinterpret_u16_u8(lo)) },
+            4 => unsafe { vst1_lane_u32::<0>(dst.cast(), vreinterpret_u32_u8(lo)) },
+            8 => unsafe { vst1_u8(dst, lo) },
+            16..=128 => unsafe {
+                vst1_u8(dst, lo);
+                vst1_u8(dst.add(8), hi);
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    unsafe fn store_bilin_prep_8bpc_neon(dst: *mut i16, w: usize, lo: uint16x8_t, hi: uint16x8_t) {
+        match w {
+            2 => unsafe { vst1_lane_u32::<0>(dst.cast(), vreinterpret_u32_u16(vget_low_u16(lo))) },
+            4 => unsafe { vst1_s16(dst, vreinterpret_s16_u16(vget_low_u16(lo))) },
+            8 => unsafe { vst1q_s16(dst, vreinterpretq_s16_u16(lo)) },
+            16..=128 => unsafe {
+                vst1q_s16(dst, vreinterpretq_s16_u16(lo));
+                vst1q_s16(dst.add(8), vreinterpretq_s16_u16(hi));
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn put_bilin_8bpc_neon_inner(
+        dst: *mut u8,
+        dst_stride: isize,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+    ) {
+        assert!(
+            matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && h % 2 == 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+        );
+        let step = if w < 16 { w } else { 16 };
+
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                let dst_row = unsafe { dst.offset(y as isize * dst_stride) };
+                let src_row = unsafe { src.offset(y as isize * src_stride) };
+                for x in (0..w).step_by(step) {
+                    let (lo, hi) = unsafe { bilin_8bpc_block(src_row, w, x) };
+                    unsafe { store_bilin_put_8bpc_neon(dst_row.add(x), w, lo, hi) };
+                }
+            }
+            return;
+        }
+
+        let x0 = vdup_n_u8((16 - mx) as u8);
+        let x1 = vdup_n_u8(mx as u8);
+        let y0 = vdup_n_u8((16 - my) as u8);
+        let y1 = vdup_n_u8(my as u8);
+        let y0_wide = vdupq_n_u16(u16::from((16 - my) as u8));
+        let y1_wide = vdupq_n_u16(u16::from(my as u8));
+
+        for y in (0..h).step_by(2) {
+            let dst0 = unsafe { dst.offset(y as isize * dst_stride) };
+            let dst1 = unsafe { dst0.offset(dst_stride) };
+            let src0 = unsafe { src.offset(y as isize * src_stride) };
+            let src1 = unsafe { src0.offset(src_stride) };
+            let src2 = unsafe { src1.offset(src_stride) };
+            for x in (0..w).step_by(step) {
+                let (out0_lo, out0_hi, out1_lo, out1_hi) = if my == 0 {
+                    let (top_lo, top_hi) = unsafe { bilin_h_8bpc_block(src0, w, x, x0, x1) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_h_8bpc_block(src1, w, x, x0, x1) };
+                    (
+                        vqrshrn_n_u16::<4>(top_lo),
+                        vqrshrn_n_u16::<4>(top_hi),
+                        vqrshrn_n_u16::<4>(bottom_lo),
+                        vqrshrn_n_u16::<4>(bottom_hi),
+                    )
+                } else if mx == 0 {
+                    let (top_lo, top_hi) = unsafe { bilin_8bpc_block(src0, w, x) };
+                    let (mid_lo, mid_hi) = unsafe { bilin_8bpc_block(src1, w, x) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_8bpc_block(src2, w, x) };
+                    (
+                        vqrshrn_n_u16::<4>(unsafe { bilin_v_8bpc_block(top_lo, mid_lo, y0, y1) }),
+                        vqrshrn_n_u16::<4>(unsafe { bilin_v_8bpc_block(top_hi, mid_hi, y0, y1) }),
+                        vqrshrn_n_u16::<4>(unsafe {
+                            bilin_v_8bpc_block(mid_lo, bottom_lo, y0, y1)
+                        }),
+                        vqrshrn_n_u16::<4>(unsafe {
+                            bilin_v_8bpc_block(mid_hi, bottom_hi, y0, y1)
+                        }),
+                    )
+                } else {
+                    let (top_lo, top_hi) = unsafe { bilin_h_8bpc_block(src0, w, x, x0, x1) };
+                    let (mid_lo, mid_hi) = unsafe { bilin_h_8bpc_block(src1, w, x, x0, x1) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_h_8bpc_block(src2, w, x, x0, x1) };
+                    (
+                        vqrshrn_n_u16::<8>(unsafe {
+                            bilin_hv_8bpc_block(top_lo, mid_lo, y0_wide, y1_wide)
+                        }),
+                        vqrshrn_n_u16::<8>(unsafe {
+                            bilin_hv_8bpc_block(top_hi, mid_hi, y0_wide, y1_wide)
+                        }),
+                        vqrshrn_n_u16::<8>(unsafe {
+                            bilin_hv_8bpc_block(mid_lo, bottom_lo, y0_wide, y1_wide)
+                        }),
+                        vqrshrn_n_u16::<8>(unsafe {
+                            bilin_hv_8bpc_block(mid_hi, bottom_hi, y0_wide, y1_wide)
+                        }),
+                    )
+                };
+                unsafe {
+                    store_bilin_put_8bpc_neon(dst0.add(x), w, out0_lo, out0_hi);
+                    store_bilin_put_8bpc_neon(dst1.add(x), w, out1_lo, out1_hi);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn put_bilin_8bpc_neon(
+        dst: *mut DynPixel,
+        dst_stride: isize,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _dst: FFISafeRav1dPictureDataComponentOffset,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        unsafe {
+            put_bilin_8bpc_neon_inner(
+                dst.cast(),
+                dst_stride,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe fn prep_bilin_8bpc_neon_inner(
+        tmp: *mut i16,
+        src: *const u8,
+        src_stride: isize,
+        w: usize,
+        h: usize,
+        mx: i16,
+        my: i16,
+    ) {
+        assert!(
+            matches!(w, 2 | 4 | 8 | 16 | 32 | 64 | 128)
+                && h <= 128
+                && h % 2 == 0
+                && (0..16).contains(&mx)
+                && (0..16).contains(&my)
+        );
+        let step = if w < 16 { w } else { 16 };
+
+        if mx == 0 && my == 0 {
+            for y in 0..h {
+                let src_row = unsafe { src.offset(y as isize * src_stride) };
+                let tmp_row = unsafe { tmp.add(y * w) };
+                for x in (0..w).step_by(step) {
+                    let (lo, hi) = unsafe { bilin_8bpc_block(src_row, w, x) };
+                    unsafe {
+                        store_bilin_prep_8bpc_neon(
+                            tmp_row.add(x),
+                            w,
+                            vshlq_n_u16::<4>(vmovl_u8(lo)),
+                            vshlq_n_u16::<4>(vmovl_u8(hi)),
+                        )
+                    };
+                }
+            }
+            return;
+        }
+
+        let x0 = vdup_n_u8((16 - mx) as u8);
+        let x1 = vdup_n_u8(mx as u8);
+        let y0 = vdup_n_u8((16 - my) as u8);
+        let y1 = vdup_n_u8(my as u8);
+        let y0_wide = vdupq_n_u16(u16::from((16 - my) as u8));
+        let y1_wide = vdupq_n_u16(u16::from(my as u8));
+
+        for y in (0..h).step_by(2) {
+            let tmp0 = unsafe { tmp.add(y * w) };
+            let tmp1 = unsafe { tmp0.add(w) };
+            let src0 = unsafe { src.offset(y as isize * src_stride) };
+            let src1 = unsafe { src0.offset(src_stride) };
+            let src2 = unsafe { src1.offset(src_stride) };
+            for x in (0..w).step_by(step) {
+                let (out0_lo, out0_hi, out1_lo, out1_hi) = if my == 0 {
+                    let (top_lo, top_hi) = unsafe { bilin_h_8bpc_block(src0, w, x, x0, x1) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_h_8bpc_block(src1, w, x, x0, x1) };
+                    (top_lo, top_hi, bottom_lo, bottom_hi)
+                } else if mx == 0 {
+                    let (top_lo, top_hi) = unsafe { bilin_8bpc_block(src0, w, x) };
+                    let (mid_lo, mid_hi) = unsafe { bilin_8bpc_block(src1, w, x) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_8bpc_block(src2, w, x) };
+                    (
+                        unsafe { bilin_v_8bpc_block(top_lo, mid_lo, y0, y1) },
+                        unsafe { bilin_v_8bpc_block(top_hi, mid_hi, y0, y1) },
+                        unsafe { bilin_v_8bpc_block(mid_lo, bottom_lo, y0, y1) },
+                        unsafe { bilin_v_8bpc_block(mid_hi, bottom_hi, y0, y1) },
+                    )
+                } else {
+                    let (top_lo, top_hi) = unsafe { bilin_h_8bpc_block(src0, w, x, x0, x1) };
+                    let (mid_lo, mid_hi) = unsafe { bilin_h_8bpc_block(src1, w, x, x0, x1) };
+                    let (bottom_lo, bottom_hi) = unsafe { bilin_h_8bpc_block(src2, w, x, x0, x1) };
+                    (
+                        vrshrq_n_u16::<4>(unsafe {
+                            bilin_hv_8bpc_block(top_lo, mid_lo, y0_wide, y1_wide)
+                        }),
+                        vrshrq_n_u16::<4>(unsafe {
+                            bilin_hv_8bpc_block(top_hi, mid_hi, y0_wide, y1_wide)
+                        }),
+                        vrshrq_n_u16::<4>(unsafe {
+                            bilin_hv_8bpc_block(mid_lo, bottom_lo, y0_wide, y1_wide)
+                        }),
+                        vrshrq_n_u16::<4>(unsafe {
+                            bilin_hv_8bpc_block(mid_hi, bottom_hi, y0_wide, y1_wide)
+                        }),
+                    )
+                };
+                unsafe {
+                    store_bilin_prep_8bpc_neon(tmp0.add(x), w, out0_lo, out0_hi);
+                    store_bilin_prep_8bpc_neon(tmp1.add(x), w, out1_lo, out1_hi);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "v7"))]
+    pub(super) unsafe extern "C" fn prep_bilin_8bpc_neon(
+        tmp: *mut i16,
+        src: *const DynPixel,
+        src_stride: isize,
+        w: i32,
+        h: i32,
+        mx: i32,
+        my: i32,
+        _bitdepth_max: c_int,
+        _src: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        assert!(w > 0 && h > 0 && (0..16).contains(&mx) && (0..16).contains(&my));
+        unsafe {
+            prep_bilin_8bpc_neon_inner(
+                tmp,
+                src.cast(),
+                src_stride,
+                w as usize,
+                h as usize,
+                mx as i16,
+                my as i16,
+            )
+        };
     }
 
     /// Direct translation of the width-specialized `avg_8bpc_neon` assembly
@@ -15798,6 +16197,73 @@ mod neon_tests {
             }
         }
     }
+
+    #[test]
+    fn bilin_8bpc_neon_matches_scalar_formula() {
+        const H: usize = 8;
+        const SRC_STRIDE: usize = 160;
+        const DST_STRIDE: usize = 192;
+        let src = (0..SRC_STRIDE * (H + 1))
+            .map(|i| ((i * 73 + 19) & 255) as u8)
+            .collect::<Vec<_>>();
+
+        for w in [2, 4, 8, 16, 32, 64, 128] {
+            for (mx, my) in [(0, 0), (7, 0), (0, 5), (7, 5)] {
+                let mut got_dst = vec![0xa5; DST_STRIDE * H];
+                let mut expected_dst = got_dst.clone();
+                let mut got_tmp = vec![0xa5a5u16 as i16; w * H];
+                let mut expected_tmp = got_tmp.clone();
+                for y in 0..H {
+                    for x in 0..w {
+                        let a = i32::from(src[y * SRC_STRIDE + x]);
+                        let b = i32::from(src[y * SRC_STRIDE + x + 1]);
+                        let below = i32::from(src[(y + 1) * SRC_STRIDE + x]);
+                        let below_right = i32::from(src[(y + 1) * SRC_STRIDE + x + 1]);
+                        let h0 = 16 * a + mx * (b - a);
+                        let h1 = 16 * below + mx * (below_right - below);
+                        let (put, prep) = match (mx, my) {
+                            (0, 0) => (a, a << 4),
+                            (_, 0) => ((h0 + 8) >> 4, h0),
+                            (0, _) => (
+                                (16 * a + my * (below - a) + 8) >> 4,
+                                16 * a + my * (below - a),
+                            ),
+                            _ => (
+                                (16 * h0 + my * (h1 - h0) + 128) >> 8,
+                                (16 * h0 + my * (h1 - h0) + 8) >> 4,
+                            ),
+                        };
+                        expected_dst[y * DST_STRIDE + x] = put as u8;
+                        expected_tmp[y * w + x] = prep as i16;
+                    }
+                }
+                // SAFETY: source has the one extra row and column required by bilinear MC.
+                unsafe {
+                    neon::put_bilin_8bpc_neon_inner(
+                        got_dst.as_mut_ptr(),
+                        DST_STRIDE as isize,
+                        src.as_ptr(),
+                        SRC_STRIDE as isize,
+                        w,
+                        H,
+                        mx as i16,
+                        my as i16,
+                    );
+                    neon::prep_bilin_8bpc_neon_inner(
+                        got_tmp.as_mut_ptr(),
+                        src.as_ptr(),
+                        SRC_STRIDE as isize,
+                        w,
+                        H,
+                        mx as i16,
+                        my as i16,
+                    );
+                }
+                assert_eq!(got_dst, expected_dst, "w={w}, mx={mx}, my={my}");
+                assert_eq!(got_tmp, expected_tmp, "w={w}, mx={mx}, my={my}");
+            }
+        }
+    }
 }
 
 fn w_avg_rust<BD: BitDepth>(
@@ -17521,6 +17987,14 @@ impl Rav1dMCDSPContext {
     #[inline(always)]
     const fn init_rust_simd_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if BD::BITDEPTH == 8 && flags.contains(CpuFlags::NEON) {
+            self.mc = self.mc.with_index(
+                Filter2d::Bilinear as usize,
+                mc::Fn::new(neon::put_bilin_8bpc_neon),
+            );
+            self.mct = self.mct.with_index(
+                Filter2d::Bilinear as usize,
+                mct::Fn::new(neon::prep_bilin_8bpc_neon),
+            );
             self.avg = avg::Fn::new(neon::avg_8bpc_neon);
             self.w_avg = w_avg::Fn::new(neon::w_avg_8bpc_neon);
             self.mask = mask::Fn::new(neon::mask_8bpc_neon);
