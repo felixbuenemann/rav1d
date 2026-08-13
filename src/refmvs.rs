@@ -2291,6 +2291,119 @@ mod sse2 {
     }
 }
 
+#[cfg(all(
+    feature = "rust_simd",
+    any(target_arch = "arm", target_arch = "aarch64")
+))]
+mod neon {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::{
+        vextq_u8, vget_low_u8, vgetq_lane_u32, vld1q_u8, vreinterpretq_u32_u8, vst1_u8, vst1q_u8,
+    };
+    #[cfg(target_arch = "arm")]
+    use std::arch::arm::{
+        vextq_u8, vget_low_u8, vgetq_lane_u32, vld1q_u8, vreinterpretq_u32_u8, vst1_u8, vst1q_u8,
+    };
+    use std::ptr;
+
+    use super::{Align16, RefMvsBlock};
+
+    /// # Safety
+    ///
+    /// Implements the `splat_mv` raw-pointer memory contract.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn splat_mv_neon(
+        rr: *mut *mut RefMvsBlock,
+        rmv: &Align16<RefMvsBlock>,
+        bx4: i32,
+        bw4: i32,
+        bh4: i32,
+    ) {
+        assert!(bx4 >= 0 && bw4 >= 0 && bh4 >= 0);
+        let [bx4, bw4, bh4] = [bx4, bw4, bh4].map(|value| value as usize);
+        let src = ptr::from_ref(&rmv.0).cast::<u8>();
+        // `Align16<RefMvsBlock>` rounds the 12-byte payload up to a 16-byte
+        // object, making the source load exactly the same width as NEON asm.
+        let pixels = unsafe { vld1q_u8(src) };
+        let rotated = vextq_u8::<12>(pixels, pixels);
+        let pattern0 = vextq_u8::<4>(rotated, pixels);
+        let pattern1 = vextq_u8::<8>(rotated, pixels);
+        let pattern2 = vextq_u8::<12>(rotated, pixels);
+        let lo = vget_low_u8(pixels);
+        let hi = vgetq_lane_u32::<2>(vreinterpretq_u32_u8(pixels));
+
+        for y in 0..bh4 {
+            let row = unsafe { rr.add(y).read() };
+            if row.is_null() {
+                continue;
+            }
+            let dst = unsafe { row.add(bx4).cast::<u8>() };
+            let mut x = 0;
+            while x + 4 <= bw4 {
+                let block = unsafe { dst.add(x * core::mem::size_of::<RefMvsBlock>()) };
+                unsafe {
+                    vst1q_u8(block, pattern0);
+                    vst1q_u8(block.add(16), pattern1);
+                    vst1q_u8(block.add(32), pattern2);
+                }
+                x += 4;
+            }
+            while x < bw4 {
+                let block = unsafe { dst.add(x * core::mem::size_of::<RefMvsBlock>()) };
+                unsafe { vst1_u8(block, lo) };
+                unsafe { block.add(8).cast::<u32>().write_unaligned(hi) };
+                x += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::slice;
+
+        use super::*;
+        use crate::levels::{BlockSize, Mv};
+        use crate::refmvs::{RefMvsMvPair, RefMvsRefPair};
+
+        #[test]
+        fn splat_mv_neon_copies_all_twelve_source_bytes() {
+            let source = Align16(RefMvsBlock {
+                mv: RefMvsMvPair {
+                    mv: [Mv { y: -719, x: 321 }, Mv { y: 541, x: -123 }],
+                },
+                r#ref: RefMvsRefPair { r#ref: [2, 6] },
+                bs: BlockSize::Bs16x8,
+                mf: 0xa5,
+            });
+            let source_bytes = unsafe {
+                slice::from_raw_parts(
+                    ptr::from_ref(&source.0).cast::<u8>(),
+                    core::mem::size_of::<RefMvsBlock>(),
+                )
+            };
+            let mut rows = [[0u8; 6 * core::mem::size_of::<RefMvsBlock>()]; 3];
+            let mut ptrs = rows
+                .each_mut()
+                .map(|row| row.as_mut_ptr().cast::<RefMvsBlock>());
+
+            // Exercise both the four-block vector stores and the short-row
+            // tail stores.
+            unsafe { splat_mv_neon(ptrs.as_mut_ptr(), &source, 1, 4, 3) };
+            unsafe { splat_mv_neon(ptrs.as_mut_ptr(), &source, 0, 3, 3) };
+
+            for row in rows {
+                for block in 0..5 {
+                    let start = block * core::mem::size_of::<RefMvsBlock>();
+                    assert_eq!(
+                        &row[start..start + core::mem::size_of::<RefMvsBlock>()],
+                        source_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl Rav1dRefmvsDSPContext {
     pub const fn default() -> Self {
         Self {
@@ -2320,6 +2433,18 @@ impl Rav1dRefmvsDSPContext {
         self
     }
 
+    #[cfg(all(
+        feature = "rust_simd",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
+    #[inline(always)]
+    const fn init_rust_simd_arm(mut self, flags: CpuFlags) -> Self {
+        if flags.contains(CpuFlags::NEON) {
+            self.splat_mv = splat_mv::Fn::new(neon::splat_mv_neon);
+        }
+        self
+    }
+
     #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
     #[inline(always)]
     const fn init_arm(mut self, flags: CpuFlags) -> Self {
@@ -2333,7 +2458,6 @@ impl Rav1dRefmvsDSPContext {
         }
 
         self.save_tmvs = save_tmvs::decl_fn!(fn dav1d_save_tmvs_neon);
-        self.splat_mv = splat_mv::decl_fn!(fn dav1d_splat_mv_neon);
 
         self
     }
@@ -2356,7 +2480,13 @@ impl Rav1dRefmvsDSPContext {
             }
             #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
             {
-                return self.init_arm(flags);
+                let context = self.init_arm(flags);
+                #[cfg(feature = "rust_simd")]
+                {
+                    return context.init_rust_simd_arm(flags);
+                }
+                #[allow(unreachable_code)]
+                return context;
             }
         }
 
@@ -2367,6 +2497,15 @@ impl Rav1dRefmvsDSPContext {
         ))]
         {
             return self.init_rust_simd_x86_64(flags);
+        }
+
+        #[cfg(all(
+            not(feature = "asm"),
+            feature = "rust_simd",
+            any(target_arch = "arm", target_arch = "aarch64")
+        ))]
+        {
+            return self.init_rust_simd_arm(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.

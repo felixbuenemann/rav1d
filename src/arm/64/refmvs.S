@@ -31,69 +31,6 @@
 
 #define INVALID_MV 0x80008000
 
-// void dav1d_splat_mv_neon(refmvs_block **rr, const refmvs_block *rmv,
-//                          int bx4, int bw4, int bh4)
-
-function splat_mv_neon, export=1
-        ld1             {v3.16b},  [x1]
-        clz             w3,  w3
-        movrel          x5,  splat_tbl
-        sub             w3,  w3,  #26
-        ext             v2.16b,  v3.16b,  v3.16b,  #12
-        ldrsw           x3,  [x5, w3, uxtw #2]
-        add             w2,  w2,  w2,  lsl #1
-        ext             v0.16b,  v2.16b,  v3.16b,  #4
-        add             x3,  x5,  x3
-        ext             v1.16b,  v2.16b,  v3.16b,  #8
-        lsl             w2,  w2,  #2
-        ext             v2.16b,  v2.16b,  v3.16b,  #12
-1:
-        ldr             x1,  [x0],  #8
-        subs            w4,  w4,  #1
-        add             x1,  x1,  x2
-        br              x3
-
-10:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.8b}, [x1]
-        str             s2,  [x1, #8]
-        b.gt            1b
-        ret
-20:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.16b}, [x1]
-        str             d1,  [x1, #16]
-        b.gt            1b
-        ret
-320:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-160:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-80:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.16b, v1.16b, v2.16b}, [x1], #48
-40:
-        AARCH64_VALID_JUMP_TARGET
-        st1             {v0.16b, v1.16b, v2.16b}, [x1]
-        b.gt            1b
-        ret
-endfunc
-
-jumptable splat_tbl
-        .word 320b  - splat_tbl
-        .word 160b  - splat_tbl
-        .word 80b   - splat_tbl
-        .word 40b   - splat_tbl
-        .word 20b   - splat_tbl
-        .word 10b   - splat_tbl
-endjumptable
-
 const mv_tbls, align=4
         .byte           255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
         .byte           0, 1, 2, 3, 8, 0, 1, 2, 3, 8, 0, 1, 2, 3, 8, 0
