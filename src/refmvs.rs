@@ -2830,34 +2830,7 @@ impl Rav1dRefmvsDSPContext {
 
     #[inline(always)]
     const fn init(self, flags: CpuFlags) -> Self {
-        #[cfg(feature = "asm")]
-        {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                #[cfg(all(
-                    feature = "rust_simd",
-                    any(target_arch = "x86", target_arch = "x86_64")
-                ))]
-                {
-                    return self.init_rust_simd_x86_64(flags);
-                }
-                #[allow(unreachable_code)]
-                return self;
-            }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-            {
-                let context = self;
-                #[cfg(feature = "rust_simd")]
-                {
-                    return context.init_rust_simd_arm(flags);
-                }
-                #[allow(unreachable_code)]
-                return context;
-            }
-        }
-
         #[cfg(all(
-            not(feature = "asm"),
             feature = "rust_simd",
             any(target_arch = "x86", target_arch = "x86_64")
         ))]
@@ -2866,7 +2839,6 @@ impl Rav1dRefmvsDSPContext {
         }
 
         #[cfg(all(
-            not(feature = "asm"),
             feature = "rust_simd",
             any(target_arch = "arm", target_arch = "aarch64")
         ))]
@@ -2874,7 +2846,7 @@ impl Rav1dRefmvsDSPContext {
             return self.init_rust_simd_arm(flags);
         }
 
-        #[allow(unreachable_code)] // Reachable on some #[cfg]s.
+        #[allow(unreachable_code)]
         {
             let _ = flags;
             self

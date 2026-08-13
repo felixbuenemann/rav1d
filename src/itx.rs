@@ -10815,7 +10815,6 @@ mod neon {
             }
         }
 
-        #[cfg(not(feature = "asm"))]
         #[test]
         fn wht4_neon_matches_scalar_transform() {
             #[repr(align(64))]

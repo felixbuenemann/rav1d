@@ -33,14 +33,10 @@ to_method = "1.1.0"
 zerocopy = { version = "0.7.32", features = ["derive"] }
 
 [features]
-default = ["asm", "rust_simd", "asm_arm64_dotprod", "asm_arm64_i8mm", "asm_arm64_sve2", "bitdepth_8", "bitdepth_16"]
-asm = []
+default = ["rust_simd", "bitdepth_8", "bitdepth_16"]
 # Enables reviewed Rust `core::arch` implementations in DSP dispatch. It is a
 # default feature, but can be disabled to force portable scalar Rust paths.
 rust_simd = []
-asm_arm64_dotprod = ["asm"]
-asm_arm64_i8mm = ["asm"]
-asm_arm64_sve2 = ["asm"]
 bitdepth_8 = []
 bitdepth_16 = []
 

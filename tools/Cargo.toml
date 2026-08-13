@@ -26,10 +26,8 @@ rav1d = { path = "../", version = "1.1.1", default-features = false }
 cc = "1.0.79"
 
 [features]
-default = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm", "bitdepth_8", "bitdepth_16"]
-asm = ["rav1d/asm"]
-asm_arm64_dotprod = ["rav1d/asm_arm64_dotprod"]
-asm_arm64_i8mm = ["rav1d/asm_arm64_i8mm"]
+default = ["rust_simd", "bitdepth_8", "bitdepth_16"]
+rust_simd = ["rav1d/rust_simd"]
 bitdepth_8 = ["rav1d/bitdepth_8"]
 bitdepth_16 = ["rav1d/bitdepth_16"]
 

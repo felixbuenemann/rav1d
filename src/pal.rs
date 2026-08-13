@@ -576,12 +576,6 @@ impl Rav1dPalDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-    #[inline(always)]
-    const fn init_arm(self, _flags: CpuFlags) -> Self {
-        self
-    }
-
     #[inline(always)]
     const fn init(self, flags: CpuFlags) -> Self {
         #[cfg(all(
@@ -590,11 +584,6 @@ impl Rav1dPalDSPContext {
         ))]
         {
             return self.init_rust_simd_x86(flags);
-        }
-
-        #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
-        {
-            return self.init_arm(flags);
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.

@@ -2077,49 +2077,23 @@ impl Rav1dCdefDSPContext {
 
     #[inline(always)]
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
-        #[cfg(feature = "asm")]
-        {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                #[cfg(all(
-                    feature = "rust_simd",
-                    any(target_arch = "x86", target_arch = "x86_64")
-                ))]
-                return self.init_rust_simd_x86_64::<BD>(flags);
-                #[cfg(not(all(
-                    feature = "rust_simd",
-                    any(target_arch = "x86", target_arch = "x86_64")
-                )))]
-                return self;
-            }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-            {
-                #[cfg(feature = "rust_simd")]
-                {
-                    return self.init_rust_simd_arm::<BD>(flags);
-                }
-                #[cfg(not(feature = "rust_simd"))]
-                {
-                    return self;
-                }
-            }
-        }
-
         #[cfg(all(
-            not(feature = "asm"),
             feature = "rust_simd",
             any(target_arch = "x86", target_arch = "x86_64")
         ))]
-        return self.init_rust_simd_x86_64::<BD>(flags);
+        {
+            return self.init_rust_simd_x86_64::<BD>(flags);
+        }
 
         #[cfg(all(
-            not(feature = "asm"),
             feature = "rust_simd",
             any(target_arch = "arm", target_arch = "aarch64")
         ))]
-        return self.init_rust_simd_arm::<BD>(flags);
+        {
+            return self.init_rust_simd_arm::<BD>(flags);
+        }
 
-        #[allow(unreachable_code)] // Reachable on some #[cfg]s.
+        #[allow(unreachable_code)]
         {
             let _ = flags;
             self
