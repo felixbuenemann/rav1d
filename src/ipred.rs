@@ -3515,6 +3515,153 @@ mod neon_intrinsics {
 
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
     #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    unsafe fn ipred_z2_neon<BD: BitDepth>(
+        dst: Rav1dPictureDataComponentOffset,
+        topleft_in: &[BD::Pixel; SCRATCH_EDGE_LEN],
+        topleft_in_off: usize,
+        width: c_int,
+        height: c_int,
+        mut angle: c_int,
+        max_width: c_int,
+        max_height: c_int,
+        bd: BD,
+    ) {
+        let is_sm = (angle >> 9) & 1 != 0;
+        let enable_intra_edge_filter = angle >> 10;
+        angle &= 511;
+        let mut dy = dav1d_dr_intra_derivative[((angle - 90) >> 1) as usize] as c_int;
+        let mut dx = dav1d_dr_intra_derivative[((180 - angle) >> 1) as usize] as c_int;
+        let upsample_left =
+            enable_intra_edge_filter != 0 && get_upsample(width + height, 180 - angle, is_sm);
+        let upsample_above =
+            enable_intra_edge_filter != 0 && get_upsample(width + height, angle - 90, is_sm);
+        let mut edge = [0.into(); 64 + 64 + 1];
+        let topleft = 64;
+        if upsample_above {
+            upsample_edge::<BD>(
+                &mut edge[topleft..],
+                width + 1,
+                topleft_in,
+                topleft_in_off,
+                0,
+                width + 1,
+                bd,
+            );
+            dx <<= 1;
+        } else {
+            let strength = if enable_intra_edge_filter != 0 {
+                get_filter_strength(width + height, angle - 90, is_sm)
+            } else {
+                0
+            };
+            if strength != 0 {
+                filter_edge::<BD>(
+                    &mut edge[topleft + 1..],
+                    width,
+                    0,
+                    max_width,
+                    topleft_in,
+                    topleft_in_off + 1,
+                    -1,
+                    width,
+                    strength,
+                );
+            } else {
+                let width = width as usize;
+                BD::pixel_copy(
+                    &mut edge[topleft + 1..][..width],
+                    &topleft_in[topleft_in_off + 1..][..width],
+                    width,
+                );
+            }
+        }
+        if upsample_left {
+            upsample_edge::<BD>(
+                &mut edge[topleft - height as usize * 2..],
+                height + 1,
+                topleft_in,
+                topleft_in_off - height as usize,
+                0,
+                height + 1,
+                bd,
+            );
+            dy <<= 1;
+        } else {
+            let strength = if enable_intra_edge_filter != 0 {
+                get_filter_strength(width + height, 180 - angle, is_sm)
+            } else {
+                0
+            };
+            if strength != 0 {
+                filter_edge::<BD>(
+                    &mut edge[topleft - height as usize..],
+                    height,
+                    height - max_height,
+                    height,
+                    topleft_in,
+                    topleft_in_off - height as usize,
+                    0,
+                    height + 1,
+                    strength,
+                );
+            } else {
+                let height = height as usize;
+                BD::pixel_copy(
+                    &mut edge[topleft - height..][..height],
+                    &topleft_in[topleft_in_off - height..][..height],
+                    height,
+                );
+            }
+        }
+        edge[topleft] = topleft_in[topleft_in_off];
+        let base_inc_x = 1 + upsample_above as usize;
+        let left = topleft - (1 + upsample_left as usize);
+        let width = width as usize;
+        for y in 0..height as usize {
+            let xpos = (1 + (upsample_above as c_int) << 6) - dx * (y + 1) as c_int;
+            let base_x_start = xpos >> 6;
+            let frac_x = xpos & 0x3e;
+            let row = (dst + y as isize * dst.pixel_stride::<BD>()).as_mut_ptr::<BD>();
+            let mut x = 0;
+            while x < width {
+                let base_x = base_x_start + (base_inc_x * x) as c_int;
+                if base_x >= 0 && x + 4 <= width {
+                    let first: [i16; 4] = core::array::from_fn(|lane| {
+                        edge[topleft + base_x as usize + base_inc_x * lane].as_::<i16>()
+                    });
+                    let second: [i16; 4] = core::array::from_fn(|lane| {
+                        edge[topleft + base_x as usize + base_inc_x * lane + 1].as_::<i16>()
+                    });
+                    let values = unsafe {
+                        interpolate4_neon(
+                            vld1_s16(first.as_ptr()),
+                            vld1_s16(second.as_ptr()),
+                            frac_x,
+                        )
+                    };
+                    unsafe { store4_pixels_i16::<BD>(row.add(x), values) };
+                    x += 4;
+                    continue;
+                }
+                let ypos = (y << (6 + upsample_left as usize)) as c_int - dy * (x + 1) as c_int;
+                let value = if base_x >= 0 {
+                    edge[topleft + base_x as usize].as_::<c_int>() * (64 - frac_x)
+                        + edge[topleft + base_x as usize + 1].as_::<c_int>() * frac_x
+                } else {
+                    let base_y = ypos >> 6;
+                    let frac_y = ypos & 0x3e;
+                    edge[left.wrapping_add_signed(-base_y as isize)].as_::<c_int>() * (64 - frac_y)
+                        + edge[left.wrapping_add_signed(-(base_y + 1) as isize)].as_::<c_int>()
+                            * frac_y
+                };
+                unsafe { row.add(x).write(((value + 32) >> 6).as_::<BD::Pixel>()) };
+                x += 1;
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
     unsafe fn ipred_filter_neon<BD: BitDepth>(
         mut dst: Rav1dPictureDataComponentOffset,
         topleft_in: &[BD::Pixel; SCRATCH_EDGE_LEN],
@@ -4031,6 +4178,41 @@ mod neon_intrinsics {
                 width,
                 height,
                 angle,
+                BD::from_c(bitdepth_max),
+            )
+        };
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`angular_ipred::Fn::call`].
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    #[cfg_attr(target_arch = "arm", target_feature(enable = "neon,v7"))]
+    pub(super) unsafe extern "C" fn ipred_z2_neon_erased<BD: BitDepth>(
+        _dst_ptr: *mut DynPixel,
+        _stride: ptrdiff_t,
+        topleft_in: *const DynPixel,
+        width: c_int,
+        height: c_int,
+        angle: c_int,
+        max_width: c_int,
+        max_height: c_int,
+        bitdepth_max: c_int,
+        topleft_off: usize,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        let topleft_in = unsafe { reconstruct_topleft::<BD>(topleft_in, topleft_off) };
+        unsafe {
+            ipred_z2_neon::<BD>(
+                dst,
+                topleft_in,
+                topleft_off,
+                width,
+                height,
+                angle,
+                max_width,
+                max_height,
                 BD::from_c(bitdepth_max),
             )
         };
@@ -4628,6 +4810,63 @@ mod neon_intrinsics {
         #[test]
         fn ipred_z3_neon_matches_scalar_16bpc() {
             ipred_z3_neon_matches_scalar::<BitDepth16>();
+        }
+
+        fn ipred_z2_neon_matches_scalar<BD: BitDepth>() {
+            const STRIDE: usize = 64;
+            const OFFSET: usize = 128;
+            #[repr(align(64))]
+            struct Aligned<T>(T);
+            let mut topleft = [0u16.as_::<BD::Pixel>(); SCRATCH_EDGE_LEN];
+            for i in 0..64 {
+                topleft[OFFSET + 1 + i] = (((i * 83 + 17) & 1023) as u16).as_::<BD::Pixel>();
+                topleft[OFFSET - 1 - i] = (((i * 47 + 11) & 1023) as u16).as_::<BD::Pixel>();
+            }
+            let bitdepth_max = match BD::BPC {
+                BPC::BPC8 => 255,
+                BPC::BPC16 => 1023,
+            };
+            let bd = BD::from_c(bitdepth_max);
+            let mut expected = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+            let mut actual = Aligned([0u16.as_::<BD::Pixel>(); STRIDE * STRIDE]);
+            let expected_component =
+                Rav1dPictureDataComponent::wrap_buf::<BD>(&mut expected.0, STRIDE);
+            let actual_component = Rav1dPictureDataComponent::wrap_buf::<BD>(&mut actual.0, STRIDE);
+            ipred_z2_rust(
+                expected_component.with_offset::<BD>(),
+                &topleft,
+                OFFSET,
+                32,
+                32,
+                135,
+                32,
+                32,
+                bd,
+            );
+            unsafe {
+                ipred_z2_neon(
+                    actual_component.with_offset::<BD>(),
+                    &topleft,
+                    OFFSET,
+                    32,
+                    32,
+                    135,
+                    32,
+                    32,
+                    bd,
+                )
+            };
+            assert!(actual.0 == expected.0);
+        }
+
+        #[test]
+        fn ipred_z2_neon_matches_scalar_8bpc() {
+            ipred_z2_neon_matches_scalar::<BitDepth8>();
+        }
+
+        #[test]
+        fn ipred_z2_neon_matches_scalar_16bpc() {
+            ipred_z2_neon_matches_scalar::<BitDepth16>();
         }
     }
 }
@@ -6348,6 +6587,8 @@ impl Rav1dIntraPredDSPContext {
             self.pal_pred = pal_pred::Fn::new(neon_intrinsics::pal_pred_neon_erased::<BD>);
             self.intra_pred[Z1_PRED as usize] =
                 angular_ipred::Fn::new(neon_intrinsics::ipred_z1_neon_erased::<BD>);
+            self.intra_pred[Z2_PRED as usize] =
+                angular_ipred::Fn::new(neon_intrinsics::ipred_z2_neon_erased::<BD>);
             self.intra_pred[Z3_PRED as usize] =
                 angular_ipred::Fn::new(neon_intrinsics::ipred_z3_neon_erased::<BD>);
         }
