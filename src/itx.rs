@@ -2496,6 +2496,71 @@ mod neon {
     ///
     /// Must be called by [`itxfm::Fn::call`].
     #[target_feature(enable = "neon")]
+    pub(super) unsafe extern "C" fn inv_txfm_add_v_adst_8x16_neon_erased<
+        BD: BitDepth,
+        const FLIP: bool,
+    >(
+        _dst_ptr: *mut DynPixel,
+        _stride: isize,
+        coeff: *mut DynCoef,
+        _eob: i32,
+        bitdepth_max: i32,
+        coeff_len: u16,
+        dst: FFISafeRav1dPictureDataComponentOffset,
+    ) {
+        // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `itxfm::Fn::call`.
+        let dst = unsafe { FFISafe::from_with_offset(dst) };
+        // SAFETY: `itxfm::Fn::call` passes the actual coefficient length.
+        let coeff =
+            unsafe { slice::from_raw_parts_mut(coeff.cast::<BD::Coef>(), coeff_len.into()) };
+        let coeff = &mut coeff[..128];
+        let bd = BD::from_c(bitdepth_max);
+        let col_clip_min = if BD::BITDEPTH == 8 {
+            i16::MIN as i32
+        } else {
+            (!bitdepth_max) << 5
+        };
+        let col_clip_max = !col_clip_min;
+
+        let rows: [[i32; 8]; 16] = core::array::from_fn(|y| {
+            core::array::from_fn(|x| coeff[y + x * 16].as_::<i32>() * 181 + 128 >> 8)
+        });
+        let mut left = unsafe { rows.map(|row| vld1q_s32(row[..4].as_ptr())) };
+        let mut right = unsafe { rows.map(|row| vld1q_s32(row[4..].as_ptr())) };
+        let round = vdupq_n_s32(1);
+        let col_min = vdupq_n_s32(col_clip_min);
+        let col_max = vdupq_n_s32(col_clip_max);
+        left = left.map(|value| vshrq_n_s32::<1>(vaddq_s32(vaddq_s32(value, value), round)));
+        right = right.map(|value| vshrq_n_s32::<1>(vaddq_s32(vaddq_s32(value, value), round)));
+        left = left.map(|value| vminq_s32(vmaxq_s32(value, col_min), col_max));
+        right = right.map(|value| vminq_s32(vmaxq_s32(value, col_min), col_max));
+        left = unsafe { adst16_neon(left, col_min, col_max) };
+        right = unsafe { adst16_neon(right, col_min, col_max) };
+        if FLIP {
+            left.reverse();
+            right.reverse();
+        }
+        coeff.fill(0.into());
+
+        for (y, (left, right)) in left.into_iter().zip(right).enumerate() {
+            let mut values = [0i32; 8];
+            // SAFETY: Each destination chunk has exactly four writable i32 lanes.
+            unsafe {
+                vst1q_s32(values[..4].as_mut_ptr(), left);
+                vst1q_s32(values[4..].as_mut_ptr(), right);
+            }
+            let row = dst + (y as isize * dst.pixel_stride::<BD>());
+            let row = &mut *row.slice_mut::<BD>(8);
+            for (dst, value) in row.iter_mut().zip(values) {
+                *dst = bd.iclip_pixel((*dst).as_::<i32>() + (value + 8 >> 4));
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Must be called by [`itxfm::Fn::call`].
+    #[target_feature(enable = "neon")]
     pub(super) unsafe extern "C" fn inv_txfm_add_h_adst_8x16_neon_erased<
         BD: BitDepth,
         const FLIP: bool,
@@ -4537,6 +4602,78 @@ mod neon {
         }
 
         #[test]
+        fn vertical_adst8x16_neon_matches_scalar_transform() {
+            macro_rules! check {
+                ($bd_ty:ty, $pixel_ty:ty, $coef_ty:ty, $bd:expr, $type:expr, $flip:expr, $pixels:expr, $coeff:expr $(,)?) => {{
+                    #[repr(align(64))]
+                    struct Aligned([$pixel_ty; 256]);
+                    let mut scalar_pixels = Aligned($pixels);
+                    let mut neon_pixels = Aligned(scalar_pixels.0);
+                    let scalar_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<$bd_ty>(&mut scalar_pixels.0, 8);
+                    let neon_dst =
+                        Rav1dPictureDataComponent::wrap_buf::<$bd_ty>(&mut neon_pixels.0, 8);
+                    let coeff: [$coef_ty; 128] = $coeff;
+                    let mut scalar_coeff = coeff;
+                    let mut neon_coeff = coeff;
+                    let bd = $bd;
+
+                    inv_txfm_add_rust::<8, 16, $type, $bd_ty>(
+                        scalar_dst.with_offset::<$bd_ty>(),
+                        &mut scalar_coeff,
+                        1,
+                        bd,
+                    );
+                    itxfm::Fn::new(inv_txfm_add_v_adst_8x16_neon_erased::<$bd_ty, $flip>)
+                        .call::<$bd_ty>(neon_dst.with_offset::<$bd_ty>(), &mut neon_coeff, 1, bd);
+                    assert_eq!(scalar_pixels.0, neon_pixels.0, stringify!($type));
+                    assert_eq!(scalar_coeff, neon_coeff, stringify!($type));
+                }};
+            }
+
+            check!(
+                BitDepth8,
+                u8,
+                i16,
+                BitDepth8::new(()),
+                V_ADST,
+                false,
+                core::array::from_fn(|i| 64 + (i % 128) as u8),
+                core::array::from_fn(|i| (i as i16 * 13) - 768)
+            );
+            check!(
+                BitDepth8,
+                u8,
+                i16,
+                BitDepth8::new(()),
+                V_FLIPADST,
+                true,
+                core::array::from_fn(|i| 64 + (i % 128) as u8),
+                core::array::from_fn(|i| (i as i16 * 13) - 768)
+            );
+            check!(
+                BitDepth16,
+                u16,
+                i32,
+                BitDepth16::new(1023),
+                V_ADST,
+                false,
+                core::array::from_fn(|i| 768 + i as u16),
+                core::array::from_fn(|i| (i as i32 * 131) - 7680)
+            );
+            check!(
+                BitDepth16,
+                u16,
+                i32,
+                BitDepth16::new(1023),
+                V_FLIPADST,
+                true,
+                core::array::from_fn(|i| 768 + i as u16),
+                core::array::from_fn(|i| (i as i32 * 131) - 7680)
+            );
+        }
+
+        #[test]
         fn horizontal_adst8x16_neon_matches_scalar_transform() {
             macro_rules! check {
                 ($bd_ty:ty, $pixel_ty:ty, $coef_ty:ty, $bd:expr, $type:expr, $flip:expr, $pixels:expr, $coeff:expr $(,)?) => {{
@@ -5670,6 +5807,10 @@ impl Rav1dInvTxfmDSPContext {
                 itxfm::Fn::new(neon::inv_txfm_add_h_adst_8x16_neon_erased::<BD, false>);
             self.itxfm_add[tx][H_FLIPADST as usize] =
                 itxfm::Fn::new(neon::inv_txfm_add_h_adst_8x16_neon_erased::<BD, true>);
+            self.itxfm_add[tx][V_ADST as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_v_adst_8x16_neon_erased::<BD, false>);
+            self.itxfm_add[tx][V_FLIPADST as usize] =
+                itxfm::Fn::new(neon::inv_txfm_add_v_adst_8x16_neon_erased::<BD, true>);
             let tx = TxfmSize::from_wh(8, 32) as usize;
             self.itxfm_add[tx][IDTX as usize] =
                 itxfm::Fn::new(neon::inv_txfm_add_idtx_8x32_neon_erased::<BD>);
