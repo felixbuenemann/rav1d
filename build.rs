@@ -71,10 +71,10 @@ mod asm {
         let Ok(arch) = arch.parse::<Arch>() else {
             return;
         };
-        // All x86 DSP dispatch now resolves to Rust implementations. Keep the
-        // `asm` feature for the ARM .S backends, but do not require an external
-        // assembler on x86.
-        if matches!(arch, Arch::X86(..)) {
+        // DSP dispatch resolves to Rust intrinsics on every supported Rust
+        // architecture, so the compatibility `asm` feature has no external
+        // assembler work to perform.
+        if matches!(arch, Arch::X86(..) | Arch::Arm(..)) {
             return;
         }
         let os = os.as_str();
@@ -202,11 +202,11 @@ mod asm {
 
         let arm_generic: &[&str] = &[];
         let arm64_generic: &[&str] = &[];
-        let arm_dotprod = &["mc_dotprod"][..];
-        let arm_sve_bpc16 = &["mc16_sve"][..];
-        let arm_bpc8 = &["mc"][..];
-        let arm_bpc16 = &["mc16"][..];
-        let arm64_bpc16 = &["mc16"][..];
+        let arm_dotprod: &[&str] = &[];
+        let arm_sve_bpc16: &[&str] = &[];
+        let arm_bpc8: &[&str] = &[];
+        let arm_bpc16: &[&str] = &[];
+        let arm64_bpc16: &[&str] = &[];
 
         let x86_all = &[
             x86_generic,

@@ -101,8 +101,6 @@ if is_asm_enabled
                 libdav1d_sources_asm += files(
                     'arm/64/cdef.S',
                     'arm/64/loopfilter.S',
-                    'arm/64/mc.S',
-                    'arm/64/mc_dotprod.S',
                 )
             endif
 
@@ -111,8 +109,6 @@ if is_asm_enabled
                     'arm/64/cdef16.S',
                     'arm/64/itx16.S',
                     'arm/64/loopfilter16.S',
-                    'arm/64/mc16.S',
-                    'arm/64/mc16_sve.S',
                 )
             endif
         elif host_machine.cpu_family().startswith('arm')
@@ -127,7 +123,6 @@ if is_asm_enabled
                 libdav1d_sources_asm += files(
                     'arm/32/cdef.S',
                     'arm/32/loopfilter.S',
-                    'arm/32/mc.S',
                 )
             endif
 
@@ -136,7 +131,6 @@ if is_asm_enabled
                     'arm/32/cdef16.S',
                     'arm/32/itx16.S',
                     'arm/32/loopfilter16.S',
-                    'arm/32/mc16.S',
                 )
             endif
         endif
