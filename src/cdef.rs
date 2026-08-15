@@ -1019,6 +1019,79 @@ mod sse2 {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
+
+        const DIR_STRIDE: usize = 16;
+
+        #[repr(align(64))]
+        struct AlignedDir8([u8; DIR_STRIDE * 8]);
+
+        #[repr(align(64))]
+        struct AlignedDir16([u16; DIR_STRIDE * 8]);
+
+        #[test]
+        fn find_dir_ssse3_matches_scalar() {
+            if !is_x86_feature_detected!("ssse3") {
+                return;
+            }
+
+            for seed in 0..32u32 {
+                let mut pixels = AlignedDir8([0; DIR_STRIDE * 8]);
+                for y in 0..8 {
+                    for x in 0..8 {
+                        pixels.0[y * DIR_STRIDE + x] =
+                            ((seed * 23 + y as u32 * 41 + x as u32 * 17) & 0xff) as u8;
+                    }
+                }
+                let picture =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(&mut pixels.0, DIR_STRIDE);
+                let img = picture.with_offset::<BitDepth8>();
+                let mut scalar_variance = 0;
+                let mut simd_variance = 0;
+                let bd = BitDepth8::new(());
+                let scalar = super::super::cdef_find_dir_rust(img, &mut scalar_variance, bd);
+                let simd = unsafe {
+                    cdef_find_dir_ssse3_erased::<BitDepth8>(
+                        img.as_ptr::<BitDepth8>().cast(),
+                        img.stride(),
+                        &mut simd_variance,
+                        255,
+                        img.into_ffi_safe(),
+                    )
+                };
+                assert_eq!(simd, scalar, "8-bit seed={seed}: direction");
+                assert_eq!(simd_variance, scalar_variance, "8-bit seed={seed}: variance");
+            }
+
+            for seed in 0..32u32 {
+                let mut pixels = AlignedDir16([0; DIR_STRIDE * 8]);
+                for y in 0..8 {
+                    for x in 0..8 {
+                        pixels.0[y * DIR_STRIDE + x] =
+                            ((seed * 163 + y as u32 * 239 + x as u32 * 97) & 0x3ff) as u16;
+                    }
+                }
+                let picture =
+                    Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, DIR_STRIDE);
+                let img = picture.with_offset::<BitDepth16>();
+                let mut scalar_variance = 0;
+                let mut simd_variance = 0;
+                let bd = BitDepth16::new(1023);
+                let scalar = super::super::cdef_find_dir_rust(img, &mut scalar_variance, bd);
+                let simd = unsafe {
+                    cdef_find_dir_ssse3_erased::<BitDepth16>(
+                        img.as_ptr::<BitDepth16>().cast(),
+                        img.stride(),
+                        &mut simd_variance,
+                        1023,
+                        img.into_ffi_safe(),
+                    )
+                };
+                assert_eq!(simd, scalar, "16-bit seed={seed}: direction");
+                assert_eq!(simd_variance, scalar_variance, "16-bit seed={seed}: variance");
+            }
+        }
 
         #[test]
         fn constrain_4_sse2_matches_scalar() {
