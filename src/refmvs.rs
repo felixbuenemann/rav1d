@@ -2206,8 +2206,47 @@ mod sse2 {
 
     #[cfg(test)]
     mod tests {
+        use std::slice;
+
         use super::*;
         use crate::levels::{BlockSize, Mv};
+        use crate::refmvs::{RefMvsMvPair, RefMvsRefPair};
+
+        #[test]
+        fn splat_mv_sse2_copies_all_twelve_source_bytes() {
+            let source = Align16(RefMvsBlock {
+                mv: RefMvsMvPair {
+                    mv: [Mv { y: -719, x: 321 }, Mv { y: 541, x: -123 }],
+                },
+                r#ref: RefMvsRefPair { r#ref: [2, 6] },
+                bs: BlockSize::Bs16x8,
+                mf: 0xa5,
+            });
+            let source_bytes = unsafe {
+                slice::from_raw_parts(
+                    core::ptr::from_ref(&source.0).cast::<u8>(),
+                    core::mem::size_of::<RefMvsBlock>(),
+                )
+            };
+            let mut rows = [[0u8; 6 * core::mem::size_of::<RefMvsBlock>()]; 3];
+            let mut ptrs = rows
+                .each_mut()
+                .map(|row| row.as_mut_ptr().cast::<RefMvsBlock>());
+
+            // Exercise the `.w4` vector sequence and the `.w2` tail sequence.
+            unsafe { splat_mv_sse2(ptrs.as_mut_ptr(), &source, 1, 4, 3) };
+            unsafe { splat_mv_sse2(ptrs.as_mut_ptr(), &source, 0, 2, 3) };
+
+            for row in rows {
+                for block in 0..5 {
+                    let start = block * core::mem::size_of::<RefMvsBlock>();
+                    assert_eq!(
+                        &row[start..start + core::mem::size_of::<RefMvsBlock>()],
+                        source_bytes,
+                    );
+                }
+            }
+        }
 
         fn candidate(mv0: Mv, ref0: i8, mv1: Mv, ref1: i8) -> RefMvsBlock {
             RefMvsBlock {
