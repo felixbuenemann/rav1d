@@ -2462,9 +2462,147 @@ mod sse2 {
     mod tests {
         use super::*;
         use crate::include::common::bitdepth::{BitDepth16, BitDepth8};
+        use crate::include::dav1d::picture::Rav1dPictureDataComponent;
         use crate::x86_intrinsics::{
             __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128,
         };
+
+        #[test]
+        fn axis_predictors_ssse3_match_scalar() {
+            const STRIDE: usize = 80;
+            const OFFSET: usize = 128;
+
+            let mut topleft8 = [0u8; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft8[OFFSET + 1 + x] = (x as u8).wrapping_mul(29).wrapping_add(7);
+                topleft8[OFFSET - 1 - x] = (x as u8).wrapping_mul(17).wrapping_add(11);
+            }
+            let mut topleft16 = [0u16; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft16[OFFSET + 1 + x] = (x as u16 * 97 + 211) & 1023;
+                topleft16[OFFSET - 1 - x] = (x as u16 * 61 + 173) & 1023;
+            }
+
+            for width in [4usize, 8, 16, 32, 64] {
+                for height in [4usize, 8, 16, 32, 64] {
+                    let mut pixels8 = vec![0xa5u8; STRIDE * STRIDE];
+                    {
+                        let dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(
+                            &mut pixels8,
+                            STRIDE,
+                        );
+                        // SAFETY: The reconstructed edge and output buffer have the
+                        // dimensions required by this block.
+                        unsafe {
+                            ipred_v_ssse3_erased::<BitDepth8>(
+                                core::ptr::null_mut(),
+                                0,
+                                topleft8[OFFSET..].as_ptr().cast(),
+                                width as c_int,
+                                height as c_int,
+                                0,
+                                0,
+                                0,
+                                0,
+                                OFFSET,
+                                dst.with_offset::<BitDepth8>().into_ffi_safe(),
+                            );
+                        }
+                    }
+                    for row in pixels8.chunks_exact(STRIDE).take(height) {
+                        assert_eq!(&row[..width], &topleft8[OFFSET + 1..][..width]);
+                    }
+
+                    pixels8.fill(0xa5);
+                    {
+                        let dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth8>(
+                            &mut pixels8,
+                            STRIDE,
+                        );
+                        // SAFETY: The reconstructed edge and output buffer have the
+                        // dimensions required by this block.
+                        unsafe {
+                            ipred_h_ssse3_erased::<BitDepth8>(
+                                core::ptr::null_mut(),
+                                0,
+                                topleft8[OFFSET..].as_ptr().cast(),
+                                width as c_int,
+                                height as c_int,
+                                0,
+                                0,
+                                0,
+                                0,
+                                OFFSET,
+                                dst.with_offset::<BitDepth8>().into_ffi_safe(),
+                            );
+                        }
+                    }
+                    for (y, row) in pixels8.chunks_exact(STRIDE).take(height).enumerate() {
+                        assert!(row[..width]
+                            .iter()
+                            .all(|&pixel| pixel == topleft8[OFFSET - 1 - y]));
+                    }
+
+                    let mut pixels16 = vec![0xa5a5u16; STRIDE * STRIDE];
+                    {
+                        let dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(
+                            &mut pixels16,
+                            STRIDE,
+                        );
+                        // SAFETY: The reconstructed edge and output buffer have the
+                        // dimensions required by this block.
+                        unsafe {
+                            ipred_v_ssse3_erased::<BitDepth16>(
+                                core::ptr::null_mut(),
+                                0,
+                                topleft16[OFFSET..].as_ptr().cast(),
+                                width as c_int,
+                                height as c_int,
+                                0,
+                                0,
+                                0,
+                                0,
+                                OFFSET,
+                                dst.with_offset::<BitDepth16>().into_ffi_safe(),
+                            );
+                        }
+                    }
+                    for row in pixels16.chunks_exact(STRIDE).take(height) {
+                        assert_eq!(&row[..width], &topleft16[OFFSET + 1..][..width]);
+                    }
+
+                    pixels16.fill(0xa5a5);
+                    {
+                        let dst = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(
+                            &mut pixels16,
+                            STRIDE,
+                        );
+                        // SAFETY: The reconstructed edge and output buffer have the
+                        // dimensions required by this block.
+                        unsafe {
+                            ipred_h_ssse3_erased::<BitDepth16>(
+                                core::ptr::null_mut(),
+                                0,
+                                topleft16[OFFSET..].as_ptr().cast(),
+                                width as c_int,
+                                height as c_int,
+                                0,
+                                0,
+                                0,
+                                0,
+                                OFFSET,
+                                dst.with_offset::<BitDepth16>().into_ffi_safe(),
+                            );
+                        }
+                    }
+                    for (y, row) in pixels16.chunks_exact(STRIDE).take(height).enumerate() {
+                        assert!(row[..width]
+                            .iter()
+                            .all(|&pixel| pixel == topleft16[OFFSET - 1 - y]));
+                    }
+                }
+            }
+        }
 
         #[test]
         fn pal_pred_ssse3_matches_scalar() {
