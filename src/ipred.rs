@@ -2605,6 +2605,122 @@ mod sse2 {
         }
 
         #[test]
+        fn dc_predictors_ssse3_match_scalar() {
+            const STRIDE: usize = 80;
+            const OFFSET: usize = 128;
+
+            let mut topleft8 = [0u8; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft8[OFFSET + 1 + x] = (x as u8).wrapping_mul(29).wrapping_add(7);
+                topleft8[OFFSET - 1 - x] = (x as u8).wrapping_mul(17).wrapping_add(11);
+            }
+            let mut topleft16 = [0u16; SCRATCH_EDGE_LEN];
+            for x in 0..64 {
+                topleft16[OFFSET + 1 + x] = (x as u16 * 97 + 211) & 4095;
+                topleft16[OFFSET - 1 - x] = (x as u16 * 61 + 173) & 4095;
+            }
+
+            macro_rules! check_dc {
+                ($bd:ty, $topleft:ident, $max:expr, $width:expr, $height:expr, $mode:expr) => {{
+                    let mut got = vec![0xa5 as _; STRIDE * STRIDE];
+                    let expected = $mode.call::<$bd>(
+                        &$topleft,
+                        OFFSET,
+                        $width as c_int,
+                        $height as c_int,
+                    );
+                    let dst = Rav1dPictureDataComponent::wrap_buf::<$bd>(&mut got, STRIDE);
+                    // SAFETY: The reconstructed edge and output buffer have the
+                    // dimensions required by this block.
+                    unsafe {
+                        ipred_dc_ssse3_erased::<$bd, { $mode as u8 }>(
+                            core::ptr::null_mut(),
+                            0,
+                            $topleft[OFFSET..].as_ptr().cast(),
+                            $width as c_int,
+                            $height as c_int,
+                            0,
+                            0,
+                            0,
+                            $max,
+                            OFFSET,
+                            dst.with_offset::<$bd>().into_ffi_safe(),
+                        );
+                    }
+                    for row in got.chunks_exact(STRIDE).take($height) {
+                        assert!(
+                            row[..$width].iter().all(|&pixel| pixel as u32 == expected),
+                            "{} {}x{}: expected {expected}, got {:?}",
+                            stringify!($mode),
+                            $width,
+                            $height,
+                            &row[..$width],
+                        );
+                    }
+                }};
+            }
+            macro_rules! check_dc_128 {
+                ($bd:ty, $max:expr, $width:expr, $height:expr) => {{
+                    let mut got = vec![0xa5 as _; STRIDE * STRIDE];
+                    let expected = ($max + 1) >> 1;
+                    let dst = Rav1dPictureDataComponent::wrap_buf::<$bd>(&mut got, STRIDE);
+                    // SAFETY: The output buffer has the dimensions required by this block.
+                    unsafe {
+                        ipred_dc_128_ssse3_erased::<$bd>(
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null(),
+                            $width as c_int,
+                            $height as c_int,
+                            0,
+                            0,
+                            0,
+                            $max,
+                            0,
+                            dst.with_offset::<$bd>().into_ffi_safe(),
+                        );
+                    }
+                    for row in got.chunks_exact(STRIDE).take($height) {
+                        assert!(row[..$width]
+                            .iter()
+                            .all(|&pixel| pixel as c_int == expected));
+                    }
+                }};
+            }
+
+            for width in [4usize, 8, 16, 32, 64] {
+                for height in [4usize, 8, 16, 32, 64] {
+                    if width > height * 4 || height > width * 4 {
+                        continue;
+                    }
+                    check_dc!(BitDepth8, topleft8, 255, width, height, DcGen::Top);
+                    check_dc!(BitDepth8, topleft8, 255, width, height, DcGen::Left);
+                    check_dc!(
+                        BitDepth8,
+                        topleft8,
+                        255,
+                        width,
+                        height,
+                        DcGen::TopLeft
+                    );
+                    check_dc!(BitDepth16, topleft16, 4095, width, height, DcGen::Top);
+                    check_dc!(BitDepth16, topleft16, 4095, width, height, DcGen::Left);
+                    check_dc!(
+                        BitDepth16,
+                        topleft16,
+                        4095,
+                        width,
+                        height,
+                        DcGen::TopLeft
+                    );
+                    check_dc_128!(BitDepth8, 255, width, height);
+                    check_dc_128!(BitDepth16, 1023, width, height);
+                    check_dc_128!(BitDepth16, 4095, width, height);
+                }
+            }
+        }
+
+        #[test]
         fn pal_pred_ssse3_matches_scalar() {
             for width in [4, 8, 16, 32, 64] {
                 for height in [4, 8, 16] {
